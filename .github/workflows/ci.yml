@@ -22,6 +22,20 @@ jobs:
       - run: go vet ./...
       - run: go test ./...
 
+  # The flake: catches a stale vendorHash after go.mod changes, and a version
+  # in nix/package.nix that differs from main.go.
+  nix:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+      - name: Check nix/package.nix matches main.go
+        run: |
+          v=$(sed -n 's/^const version = "\(.*\)"$/\1/p' main.go)
+          grep -q "version = \"$v\";" nix/package.nix || { echo "nix/package.nix version doesn't match main.go ($v)"; exit 1; }
+      - uses: DeterminateSystems/nix-installer-action@main
+      - run: nix build .#cast-helper .#doubletake --print-build-logs
+      - run: nix flake check
+
   # A tag vX.Y.Z publishes the helper; it has to match the version in main.go.
   # Asset names follow `uname -m`, which the download commands use.
   release:
