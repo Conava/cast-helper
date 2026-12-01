@@ -1,35 +1,45 @@
-{ config, pkgs, ... }:
+{
+  config,
+  pkgs,
+  lib,
+  ...
+}:
 
 let
-  app = config.cast-helper.package // pkgs.cast-helper;
-in {
+  cfg = config.services.cast-helper;
+in
+{
   options = {
-    enable = lib.mkEnableOption false "Whether to configure cast-helper for home-manager";
+    services.cast-helper = {
+      enable = lib.mkEnableOption "cast-helper shared helper";
 
-    package = lib.types.package pkgs.cast-helper "The Go binary package";
+      package = lib.mkOption {
+        type = lib.types.package;
+        default = pkgs.cast-helper;
+        defaultText = lib.literalExpression "pkgs.cast-helper";
+        description = "The cast-helper package to run.";
+      };
+    };
   };
 
-  config = { pkgs, ... } // config.package = pkgs.cast-helper: {
-    # User-level configuration for cast-helper
-    # This module provides home-manager integration
+  config = lib.mkIf cfg.enable {
+    # Ensure the binaries and GStreamer/PipeWire plugins are discoverable at runtime.
+    environment.systemPackages = [ cfg.package ];
 
-    # Environment variables used by cast-helper
-    home.sessionVariables = {
-      # Add any env vars cast-helper needs here
+    # The helper owns a socket in $XDG_RUNTIME_DIR; run it from a private
+    # systemd transient scope so every session picks it up without extra setup.
+    systemd.user.services.cast-helper = {
+      description = "cast-helper shared helper";
+      wantedBy = [ "default.target" ];
+      after = [ "graphical-session.target" ];
+      wants = [ "graphical-session.target" ];
+
+      serviceConfig = {
+        ExecStart = "${lib.getExe cfg.package} serve";
+        RuntimeDirectory = "cast-helper";
+        User = "%u";
+        # Inherit display variables set by the session manager.
+      };
     };
-
-    # User service for cast-helper (runs in user session)
-    # The shared helper socket is in $XDG_RUNTIME_DIR
-    # cast-helper serve runs on a socket in user's XDG_RUNTIME_DIR
-    # User can attach to it with `cast-helper attach`
-    users.user.<username>.services.cast-helper = {
-      enable = true;
-      # The binary is available in the user's environment
-      # cast-helper attach connects stdin/stdout to the shared helper
-    };
-
-    # Ensure pulseaudio or pipewire is available for sound
-    # This depends on whether sound-on-TV or sound-on-computer is desired
-    # audio.services = ...;
   };
-};
+}

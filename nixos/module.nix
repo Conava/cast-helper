@@ -1,56 +1,87 @@
-{ config, pkgs, ... }:
+{
+  config,
+  pkgs,
+  lib,
+  ...
+}:
 
 let
-  app = config.cast-helper.package // pkgs.cast-helper;
-in {
+  cfg = config.services.cast-helper;
+in
+{
   options = {
-    # Enable/disable the cast-helper service
-    enable = lib.mkEnableOption false "Whether to start cast-helper as a system service";
+    services.cast-helper = {
+      enable = lib.mkEnableOption "cast-helper shared helper service";
 
-    # The package to use; defaults to pkgs.cast-helper if not set
-    package = lib.types.package pkgs.cast-helper "The Go binary package";
+      package = lib.mkOption {
+        type = lib.types.package;
+        default = pkgs.cast-helper;
+        defaultText = lib.literalExpression "pkgs.cast-helper";
+        description = "The cast-helper package to run.";
+      };
+
+      user = lib.mkOption {
+        type = lib.types.str;
+        default = "cast-helper";
+        description = "User account under which cast-helper runs.";
+      };
+
+      group = lib.mkOption {
+        type = lib.types.str;
+        default = "cast-helper";
+        description = "Group associated with the cast-helper user.";
+      };
+    };
   };
 
-  config = { pkgs, ... } // config.package = pkgs.cast-helper: {
-    # Start the cast-helper shared helper service
-    services.cast-helper = {
-      enable = config.cast-helper.enable // true;
-      # The binary path - installed via environment.systemPackages or
-      # made available via the NixOS module's package option
-      # cast-helper runs on the shared socket in $XDG_RUNTIME_DIR
-      # It finds devices through Avahi and uses GStreamer for encoding
-    };
+  config = lib.mkIf cfg.enable {
+    # Ensure Avahi daemon is running for device discovery.
+    services.avahi.daemon.enable = true;
 
-    # Ensure Avahi daemon is running for device discovery
-    services.avahi-daemon = {
-      enable = true;
-    };
-
-    # GStreamer and other dependencies needed by cast-helper
-    # These are typically installed as system packages
+    # System packages so cast-helper's binaries are on PATH and libraries
+    # like GStreamer and PipeWire are discoverable at runtime.
     environment.systemPackages = with pkgs; [
-      # Core dependencies
+      cfg.package
       avahi
-      # GStreamer base
       gst-plugins-base
       gst-plugins-good
-      # Additional plugins
       gst-plugins-bad
       gst-libav
-      # Pipewire for sound
       pipewire
-      # HEIC support
       libheif
     ];
 
-    # Optional: for AirPlay mirroring through doubletake
-    # Uncomment if AirPlay support is needed
-    # environment.systemPackages = with pkgs; [
-    #   doubletake-bin
-    # ];
+    # Users and groups for the cast-helper socket ownership.
+    users.groups.cast-helper = { };
+    users.users.cast-helper = {
+      isSystemUser = true;
+      group = "cast-helper";
+      description = "cast-helper shared helper";
+    };
 
-    # Set up the runtime directory for cast-helper socket
-    # cast-helper creates $XDG_RUNTIME_DIR/cast-helper.sock
-    # Ensure XDG_RUNTIME_DIR is set (usually set by systemd user session)
+    systemd.services.cast-helper = {
+      description = "cast-helper shared helper for Linux-to-Chromecast/AirPlay casting";
+      wantedBy = [ "multi-user.target" ];
+      after = [
+        "network.target"
+        "avahi-daemon.service"
+      ];
+      requires = [ "avahi-daemon.service" ];
+
+      serviceConfig = {
+        ExecStart = lib.getExe cfg.package + " serve";
+        RuntimeDirectory = "cast-helper";
+        StateDirectory = "cast-helper";
+        CacheDirectory = "cast-helper";
+        LogsDirectory = "cast-helper";
+        User = cfg.user;
+        Group = cfg.group;
+        # Runtime directory is world-writable by default, which is what
+        # $XDG_RUNTIME_DIR expects. Keep it accessible to all users.
+        RuntimeDirectoryMode = "0777";
+        # No network namespace — cast-helper talks to devices on the local net.
+        PrivateNetwork = false;
+      };
+    };
   };
-};
+}

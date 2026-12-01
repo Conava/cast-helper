@@ -97,6 +97,35 @@ mkdir -p ~/.local/share/dms/cast/bin && cd ~/.local/share/dms/cast/bin \
 
 The Cast plugin can also download it for you from its settings in the background and will handle updates itself.
 
+### NixOS
+
+cast-helper ships as a Nix flake. Add the flake to your configuration and enable the service:
+
+```nix
+# In /etc/nixos/configuration.nix
+imports = [
+  (fetchTarball "https://github.com/Conava/cast-helper/archive/refs/heads/master.tar.gz" + "/nixos")
+];
+services.cast-helper.enable = true;
+```
+
+Or use it with home-manager for a user-level service:
+
+```nix
+# In ~/.config/nixpkgs/home.nix or flakes-enabled home manager config
+programs.cast-helper.enable = true;
+```
+
+To use the flake directly:
+
+```bash
+nix run github:Conava/cast-helper
+nix develop github:Conava/cast-helper
+nix build github:Conava/cast-helper
+```
+
+For development, the flake provides a structured dev shell with `gofmt`, `go vet`, `go test`, and all runtime dependencies (`avahi`, GStreamer plugins, PipeWire, libheif).
+
 ### Building from source / other distributions
 
 Install Avahi and these GStreamer packages under your distribution's names: `gstreamer`, `gst-plugins-base`, `gst-plugins-bad`, `gst-plugin-pipewire` and `gst-plugin-va`.

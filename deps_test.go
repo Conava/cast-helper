@@ -17,7 +17,7 @@ func TestFamilyOf(t *testing.T) {
 		"ID=\"rocky\"\nID_LIKE=\"rhel centos fedora\"":          "fedora",
 		"ID=\"opensuse-tumbleweed\"\nID_LIKE=\"opensuse suse\"": "opensuse",
 		"ID=gentoo": "other",
-		"ID=nixos":  "other",
+		"ID=nixos":  "nixos",
 		"ID=void":   "other",
 		"":          "other",
 	} {
