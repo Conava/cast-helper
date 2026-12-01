@@ -1,0 +1,42 @@
+{
+  config,
+  lib,
+  pkgs,
+  ...
+}:
+
+let
+  cfg = config.services.cast-helper;
+  airPlayPorts = {
+    from = 47840;
+    to = 47849;
+  };
+in
+{
+  options.services.cast-helper = {
+    enable = lib.mkEnableOption "cast-helper, casting from this desktop to Chromecast and AirPlay devices";
+
+    airPlayEnable = lib.mkEnableOption "AirPlay mirroring (through doubletake) and its firewall ports";
+
+    package = lib.mkOption {
+      type = lib.types.package;
+      default = pkgs.callPackage ./package.nix { withAirPlay = cfg.airPlayEnable; };
+      defaultText = lib.literalExpression "cast-helper built with AirPlay support when airPlayEnable is set";
+      description = "The cast-helper package.";
+    };
+  };
+
+  config = lib.mkIf cfg.enable {
+    environment.systemPackages = [ cfg.package ];
+
+    # Devices are found through Avahi.
+    services.avahi.enable = true;
+
+    networking.firewall = {
+      # The file server that the Chromecast fetches files from.
+      allowedTCPPorts = [ 47830 ];
+      allowedTCPPortRanges = lib.optional cfg.airPlayEnable airPlayPorts;
+      allowedUDPPortRanges = lib.optional cfg.airPlayEnable airPlayPorts;
+    };
+  };
+}

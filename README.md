@@ -99,22 +99,24 @@ The Cast plugin can also download it for you from its settings in the background
 
 ### NixOS
 
-cast-helper ships as a Nix flake. Add the flake to your configuration and enable the service:
+cast-helper ships as a Nix flake with a NixOS module. Add it as an input and enable it:
 
 ```nix
-# In /etc/nixos/configuration.nix
-imports = [
-  (fetchTarball "https://github.com/Conava/cast-helper/archive/refs/heads/master.tar.gz" + "/nixos")
-];
-services.cast-helper.enable = true;
+# flake.nix
+inputs.cast-helper.url = "github:Conava/cast-helper";
+
+# in your nixosSystem modules
+modules = [ inputs.cast-helper.nixosModules.default ];
+
+# in your configuration
+services.cast-helper = {
+  enable = true;
+  airPlayEnable = true; # optional: AirPlay through doubletake
+};
 ```
 
-Or use it with home-manager for a user-level service:
-
-```nix
-# In ~/.config/nixpkgs/home.nix or flakes-enabled home manager config
-programs.cast-helper.enable = true;
-```
+This installs cast-helper with everything it needs, starts Avahi, and opens TCP port 47830 in the firewall.
+With `airPlayEnable` it also opens ports 47840-47849 (TCP and UDP) for AirPlay.
 
 To use the flake directly:
 
@@ -124,7 +126,7 @@ nix develop github:Conava/cast-helper
 nix build github:Conava/cast-helper
 ```
 
-For development, the flake provides a structured dev shell with `gofmt`, `go vet`, `go test`, and all runtime dependencies (`avahi`, GStreamer plugins, PipeWire, libheif).
+`nix develop` gives you a shell with Go.
 
 ### Building from source / other distributions
 
