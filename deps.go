@@ -110,7 +110,7 @@ var dependencies = []dependency{
 	// Arch, a release binary or a source build elsewhere. Manual keeps it
 	// out of the install command.
 	{ID: "doubletake", Features: []string{"airplay"}, present: func() bool { return doubletakePath() != "" },
-		Manual: true, Packages: map[string]string{"arch": "doubletake-bin"},
+		Manual: true, Packages: map[string]string{"arch": "doubletake-bin", "nixos": "doubletake"},
 		Hints: map[string]string{"arch": "doubletakeAUR", "debian": "doubletakeRelease", "fedora": "doubletakeRelease",
 			"opensuse": "doubletakeRelease", "other": "doubletakeRelease"}},
 	// Ubuntu 24.04 ships only the older heif-convert.
