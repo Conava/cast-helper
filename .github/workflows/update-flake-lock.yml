@@ -1,0 +1,24 @@
+name: update-flake-lock
+
+on:
+  schedule:
+    - cron: "0 3 * * 0" # weekly, Sunday
+  workflow_dispatch:
+
+permissions:
+  contents: write
+  pull-requests: write
+
+jobs:
+  lockfile:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+      - uses: DeterminateSystems/nix-installer-action@main
+      - uses: DeterminateSystems/update-flake-lock@v28
+        with:
+          pr-title: "repo: update flake.lock"
+          commit-msg: "repo: update flake.lock"
+          # PRs opened with the default token don't trigger ci.yml. To get CI
+          # on them, add a personal access token as UPDATE_FLAKE_LOCK_TOKEN.
+          # token: ${{ secrets.UPDATE_FLAKE_LOCK_TOKEN }}

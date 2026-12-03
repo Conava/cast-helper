@@ -97,6 +97,37 @@ mkdir -p ~/.local/share/dms/cast/bin && cd ~/.local/share/dms/cast/bin \
 
 The Cast plugin can also download it for you from its settings in the background and will handle updates itself.
 
+### NixOS
+
+cast-helper ships as a Nix flake with a NixOS module. Add it as an input and enable it:
+
+```nix
+# flake.nix
+inputs.cast-helper.url = "github:Conava/cast-helper";
+
+# in your nixosSystem modules
+modules = [ inputs.cast-helper.nixosModules.default ];
+
+# in your configuration
+services.cast-helper = {
+  enable = true;
+  airPlayEnable = true; # optional: AirPlay through doubletake
+};
+```
+
+This installs cast-helper with everything it needs, starts Avahi, and opens TCP port 47830 in the firewall.
+With `airPlayEnable` it also opens ports 47840-47849 (TCP and UDP) for AirPlay.
+
+To use the flake directly:
+
+```bash
+nix run github:Conava/cast-helper
+nix develop github:Conava/cast-helper
+nix build github:Conava/cast-helper
+```
+
+`nix develop` gives you a shell with Go.
+
 ### Building from source / other distributions
 
 Install Avahi and these GStreamer packages under your distribution's names: `gstreamer`, `gst-plugins-base`, `gst-plugins-bad`, `gst-plugin-pipewire` and `gst-plugin-va`.

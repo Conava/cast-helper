@@ -13,14 +13,28 @@ jobs:
   test:
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
-      - uses: actions/setup-go@40f1582b2485089dde7abd97c1529aa768e1baff # v5.6.0
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
         with:
           # The newest 1.25 patch release, for its security fixes.
           go-version: "1.25"
           check-latest: true
       - run: go vet ./...
       - run: go test ./...
+
+  # The flake: catches a stale vendorHash after go.mod changes, and a version
+  # in nix/package.nix that differs from main.go.
+  nix:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - name: Check nix/package.nix matches main.go
+        run: |
+          v=$(sed -n 's/^const version = "\(.*\)"$/\1/p' main.go)
+          grep -q "version = \"$v\";" nix/package.nix || { echo "nix/package.nix version doesn't match main.go ($v)"; exit 1; }
+      - uses: DeterminateSystems/nix-installer-action@3138316df39ed29be04236d7ffc686fa525866aa # v23
+      - run: nix build .#cast-helper .#doubletake --print-build-logs
+      - run: nix flake check
 
   # A tag vX.Y.Z publishes the helper; it has to match the version in main.go.
   # Asset names follow `uname -m`, which the download commands use.
@@ -31,8 +45,8 @@ jobs:
     permissions:
       contents: write
     steps:
-      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
-      - uses: actions/setup-go@40f1582b2485089dde7abd97c1529aa768e1baff # v5.6.0
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
         with:
           go-version: "1.25"
           check-latest: true
