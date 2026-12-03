@@ -6,6 +6,7 @@
   fetchurl,
   makeWrapper,
   gst_all_1,
+  glib,
   pulseaudio,
 }:
 
@@ -20,8 +21,7 @@ let
       throw "doubletake: unsupported architecture ${stdenv.hostPlatform.system}";
   hashes = {
     x86_64 = "sha256-xjfRaChFWiEUaRFN4668DDLQdAA492U0j4EjEC1NSbw=";
-    # Build once on aarch64 and replace with the hash Nix reports.
-    arm64 = lib.fakeHash;
+    arm64 = "sha256-AaR5xg/slaODJ7TmFp9QQA+QzkNgwveMHtTaUZAzvOk=";
   };
 in
 stdenv.mkDerivation {
@@ -36,18 +36,21 @@ stdenv.mkDerivation {
 
   nativeBuildInputs = [ makeWrapper ];
 
-  # autoPatchelf and patchelf's rpath shrinking corrupt this binary, so it
-  # is left alone and wrapped with the libraries it loads at run time.
+  # autoPatchelf and rpath shrinking corrupt this binary, so only the ELF
+  # interpreter is set (its default path doesn't exist on NixOS) and the
+  # libraries come from the wrapper.
   dontPatchELF = true;
   dontStrip = true;
 
   installPhase = ''
     install -Dm755 usr/bin/doubletake $out/libexec/doubletake
+    patchelf --set-interpreter "$(cat $NIX_CC/nix-support/dynamic-linker)" $out/libexec/doubletake
     makeWrapper $out/libexec/doubletake $out/bin/doubletake \
       --prefix LD_LIBRARY_PATH : ${
         lib.makeLibraryPath [
           gst_all_1.gstreamer
           gst_all_1.gst-plugins-base
+          glib
         ]
       } \
       --prefix PATH : ${

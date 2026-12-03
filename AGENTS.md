@@ -25,6 +25,7 @@ Everything is one `main` package without subpackages.
 | `mpris.go` | The cast as an MPRIS player |
 | `gst.go` | GStreamer loaded at runtime through purego |
 | `deps.go` | The dependency table, distro detection, `check` and `install-missing` |
+| `flake.nix`, `nix/` | The Nix flake: package, doubletake package, NixOS module |
 
 ## Rules
 
@@ -50,5 +51,5 @@ For anything that reaches a device, build it through the dev script of the Cast 
 ## Shipping
 
 - Commits: `cast-helper: short lowercase summary`, or `ci:` and `repo:` for everything else.
-- Releases: a `vX.Y.Z` tag that matches `const version` in `main.go`. CI then builds `cast-helper-x86_64`, `cast-helper-aarch64` and `SHA256SUMS` and publishes the release. The asset names follow `uname -m`, because the install commands and the updater of the Cast plugin download them by that name.
+- Releases: a `vX.Y.Z` tag that matches `const version` in `main.go`. CI then builds `cast-helper-x86_64`, `cast-helper-aarch64` and `SHA256SUMS` and publishes the release. The asset names follow `uname -m`, because the install commands and the updater of the Cast plugin download them by that name. The CI nix job fails unless `version` in `nix/package.nix` matches `const version`, so a release bumps both. After a `go.mod` change, update `vendorHash` in `nix/package.nix` too.
 - AUR: after a release, `cast-helper` and `cast-helper-bin` are bumped to it. `cast-helper-git` builds `master` and needs nothing.

@@ -164,6 +164,7 @@ cast-helper install-missing
 ```
 
 `install-missing` asks to install whatever's missing through your package manager. 
+On NixOS it only lists the missing packages, because the module above already installs them.
 
 ## Network and files
 

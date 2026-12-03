@@ -258,7 +258,7 @@ const version = "0.2.1"
 
 // protocolVersion goes up when commands or events are added. Changes are
 // additive, so a client needs a helper with at least its own number.
-const protocolVersion = 4
+const protocolVersion = 5
 
 func (h *helper) handle(c command, from *client) {
 	switch c.Cmd {

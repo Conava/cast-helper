@@ -49,6 +49,7 @@ Helpers that don't report a version speak protocol 1.
 | 2 | `serve` and `attach`, `hello`, `session.owner`, `title`/`artist`/`album`/`art` on items, `version` in `check` |
 | 3 | `edit`, `repeat` and `times` for a running queue |
 | 4 | `noCast` in `state`, `debug` |
+| 5 | `nixos` as a `distro` in `check` |
 
 ## Other subcommands
 
@@ -58,6 +59,7 @@ cast-helper install-missing [all|required]   # default all
 ```
 
 `install-missing` installs everything `check` reports as missing through the distribution's package manager, or through an AUR helper for AUR packages.
+On NixOS and other distributions without a known package manager it installs nothing and prints the package names to add to the system configuration.
 It is meant to run in a terminal, so it can ask for the password and for confirmation.
 A client that offers an install button should open a terminal with it.
 
@@ -116,7 +118,7 @@ Next and previous always move on.
    "subtitles", "subtitlesOn", "index", "interval", "paused", "loop", "repeat", "times" /* 3 */,
    "queue": [{"source" /* 3: path or link */, "title", "artist", "album", "art"? /* links only */, "kind": "image|video|audio|link|youtube",
               "status": "waiting|preparing|ready|failed", "progress", "error"?, "feature"?, "missing"?}]}}
-{"event": "check", "protocol": 4, "version": "0.2.0", "distro": "arch|debian|fedora|opensuse|other",
+{"event": "check", "protocol": 5, "version": "0.2.0", "distro": "arch|debian|fedora|opensuse|nixos|other" /* 5: nixos */,
  "missing": [required ids], "deps": [{"id", "package", "required", "present", "features": […]}]}
 {"event": "restoreToken", "token": "…"}                      // keep it for the next mirroring start
 {"event": "thumbnail", "path": "…", "file": "~/.cache/dms/cast/thumbs/<hash>.jpg" | ""}

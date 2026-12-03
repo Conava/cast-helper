@@ -53,6 +53,16 @@ func TestInstallSteps(t *testing.T) {
 	}
 }
 
+func TestNixOSHasNoInstallCommand(t *testing.T) {
+	avahi := dependency{ID: "avahi", Packages: map[string]string{"nixos": "avahi"}}
+	gst := dependency{ID: "gstreamer-tools", Packages: map[string]string{"nixos": "gst_all_1.gstreamer"}}
+	lib := dependency{ID: "gstreamer", Packages: map[string]string{"nixos": "gst_all_1.gstreamer"}}
+	steps, left := installSteps("nixos", "", []dependency{avahi, gst, lib})
+	if steps != nil || !reflect.DeepEqual(left, []string{"avahi", "gst_all_1.gstreamer"}) {
+		t.Errorf("nixos: %v, left %v", steps, left)
+	}
+}
+
 func TestNoPackage(t *testing.T) {
 	heif := dependency{ID: "libheif", Packages: map[string]string{"opensuse": "heif-dec"}, NoPackage: []string{"opensuse"}}
 	if steps, left := installSteps("opensuse", "", []dependency{heif}); steps != nil || len(left) != 1 {

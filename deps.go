@@ -64,25 +64,25 @@ func onPath(name string) func() bool {
 }
 
 // Package names checked against the Arch, Debian trixie / Ubuntu noble,
-// Fedora 43 and openSUSE Tumbleweed indexes (2026-10).
+// Fedora 43, openSUSE Tumbleweed and nixpkgs (nixos-unstable) indexes (2026-10).
 var dependencies = []dependency{
 	{ID: "avahi", Required: true, Features: []string{"discovery"}, present: avahiRunning,
 		Packages: map[string]string{"debian": "avahi-daemon", "fedora": "avahi", "opensuse": "avahi", "nixos": "avahi"}},
 	{ID: "gstreamer", Required: true, Features: []string{"mirroring", "sound", "files", "mkv", "convert", "photos", "thumbnails"},
 		present:  func() bool { return loadGst() == nil },
-		Packages: map[string]string{"debian": "libgstreamer1.0-0", "fedora": "gstreamer1", "opensuse": "gstreamer", "nixos": "gstreamer"}},
+		Packages: map[string]string{"debian": "libgstreamer1.0-0", "fedora": "gstreamer1", "opensuse": "gstreamer", "nixos": "gst_all_1.gstreamer"}},
 	{ID: "gst-plugins-base-libs", Required: true, Features: []string{"mirroring", "files", "convert", "photos", "thumbnails"},
 		present: func() bool {
 			return loadDiscoverer() == nil && elements("videorate", "videoconvert", "videoscale", "audioconvert", "audioresample", "appsink", "decodebin")()
 		},
-		Packages: map[string]string{"debian": "gstreamer1.0-plugins-base", "fedora": "gstreamer1-plugins-base", "opensuse": "gstreamer-plugins-base", "nixos": "gst-plugins-base"}},
+		Packages: map[string]string{"debian": "gstreamer1.0-plugins-base", "fedora": "gstreamer1-plugins-base", "opensuse": "gstreamer-plugins-base", "nixos": "gst_all_1.gst-plugins-base"}},
 	{ID: "gst-plugins-base", Required: true, Features: []string{"sound"}, present: elements("opusenc"),
-		Packages: map[string]string{"debian": "gstreamer1.0-plugins-base", "fedora": "gstreamer1-plugins-base", "opensuse": "gstreamer-plugins-base", "nixos": "gst-plugins-base"}},
+		Packages: map[string]string{"debian": "gstreamer1.0-plugins-base", "fedora": "gstreamer1-plugins-base", "opensuse": "gstreamer-plugins-base", "nixos": "gst_all_1.gst-plugins-base"}},
 	{ID: "gst-plugin-pipewire", Required: true, Features: []string{"mirroring", "sound"}, present: elements("pipewiresrc"),
 		Packages: map[string]string{"debian": "gstreamer1.0-pipewire", "fedora": "pipewire-gstreamer", "opensuse": "gstreamer-plugin-pipewire", "nixos": "pipewire"}},
 	{ID: "gst-plugins-bad-libs", Required: true, Features: []string{"mirroring", "mkv"},
 		present:  elements("h264parse", "h265parse", "h264timestamper", "h265timestamper"),
-		Packages: map[string]string{"debian": "gstreamer1.0-plugins-bad", "fedora": "gstreamer1-plugins-bad-free", "opensuse": "gstreamer-plugins-bad", "nixos": "gst-plugins-bad"}},
+		Packages: map[string]string{"debian": "gstreamer1.0-plugins-bad", "fedora": "gstreamer1-plugins-bad-free", "opensuse": "gstreamer-plugins-bad", "nixos": "gst_all_1.gst-plugins-bad"}},
 	// The va elements only register when the VA-API driver can encode, so a
 	// missing one can also mean a missing driver, or one built without
 	// H.264/HEVC for patent reasons (Fedora's and openSUSE's Mesa).
@@ -92,18 +92,18 @@ var dependencies = []dependency{
 			_, _, hevc := vaElements("hevc")
 			return h264 || hevc
 		},
-		Packages: map[string]string{"debian": "gstreamer1.0-plugins-bad", "fedora": "gstreamer1-plugins-bad-free", "opensuse": "gstreamer-plugins-bad", "nixos": "gst-plugins-bad"},
+		Packages: map[string]string{"debian": "gstreamer1.0-plugins-bad", "fedora": "gstreamer1-plugins-bad-free", "opensuse": "gstreamer-plugins-bad", "nixos": "gst_all_1.gst-plugins-bad"},
 		Hints:    map[string]string{"fedora": "rpmfusionVA", "opensuse": "packmanVA"}},
 	{ID: "gst-plugins-good", Features: []string{"mkv", "convert", "photos"},
 		present:  elements("matroskademux", "mp4mux", "qtdemux", "aacparse", "ac3parse", "jpegdec", "jpegenc", "pngdec", "videoflip"),
-		Packages: map[string]string{"debian": "gstreamer1.0-plugins-good", "fedora": "gstreamer1-plugins-good", "opensuse": "gstreamer-plugins-good", "nixos": "gst-plugins-good"}},
+		Packages: map[string]string{"debian": "gstreamer1.0-plugins-good", "fedora": "gstreamer1-plugins-good", "opensuse": "gstreamer-plugins-good", "nixos": "gst_all_1.gst-plugins-good"}},
 	{ID: "gst-libav", Features: []string{"convert"}, present: elements("avenc_aac"),
-		Packages: map[string]string{"debian": "gstreamer1.0-libav", "fedora": "gstreamer1-plugin-libav", "opensuse": "gstreamer-plugins-libav", "nixos": "gst-libav"}},
+		Packages: map[string]string{"debian": "gstreamer1.0-libav", "fedora": "gstreamer1-plugin-libav", "opensuse": "gstreamer-plugins-libav", "nixos": "gst_all_1.gst-libav"}},
 	{ID: "pipewire", Features: []string{"tvOnlySound"}, present: onPath("pw-metadata"),
 		Packages: map[string]string{"debian": "pipewire-bin", "fedora": "pipewire-utils", "opensuse": "pipewire-tools", "nixos": "pipewire"}},
 	// doubletake runs gst-launch-1.0 and pactl itself.
 	{ID: "gstreamer-tools", Features: []string{"airplay"}, present: func() bool { return onPath("gst-launch-1.0")() && onPath("gst-inspect-1.0")() },
-		Packages: map[string]string{"arch": "gstreamer", "debian": "gstreamer1.0-tools", "fedora": "gstreamer1", "opensuse": "gstreamer-utils", "nixos": "gst-devtools"}},
+		Packages: map[string]string{"arch": "gstreamer", "debian": "gstreamer1.0-tools", "fedora": "gstreamer1", "opensuse": "gstreamer-utils", "nixos": "gst_all_1.gstreamer"}},
 	{ID: "pactl", Features: []string{"airplay"}, present: onPath("pactl"),
 		Packages: map[string]string{"arch": "libpulse", "debian": "pulseaudio-utils", "fedora": "pulseaudio-utils", "opensuse": "pulseaudio-utils", "nixos": "pulseaudio"}},
 	// doubletake isn't in the distributions' main repositories: the AUR on
@@ -129,7 +129,6 @@ func installSteps(distro, aur string, deps []dependency) (steps [][]string, manu
 		"debian":   {"sudo", "apt", "install"},
 		"fedora":   {"sudo", "dnf", "install"},
 		"opensuse": {"sudo", "zypper", "install"},
-		"nixos":    {"nix-env", "-iA", "+"},
 	}[distro]
 	var packages, fromAUR []string
 	avahi := false
@@ -142,7 +141,9 @@ func installSteps(distro, aur string, deps []dependency) (steps [][]string, manu
 		case d.Manual && distro == "arch" && aur != "":
 			fromAUR = append(fromAUR, pkg)
 		case d.manualOn(distro) || install == nil:
-			manual = append(manual, pkg)
+			if !slices.Contains(manual, pkg) {
+				manual = append(manual, pkg)
+			}
 		case !slices.Contains(packages, pkg):
 			packages = append(packages, pkg)
 		}
