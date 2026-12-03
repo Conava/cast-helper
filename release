@@ -1,0 +1,37 @@
+#!/usr/bin/env bash
+# Usage: ./release X.Y.Z
+# Bumps const version in main.go, verifies, commits, tags and pushes.
+set -euo pipefail
+cd "$(dirname "$0")"
+
+die() { echo "release: $*" >&2; exit 1; }
+fail() { git checkout -- main.go; die "$* (main.go restored)"; }
+
+[[ $# -eq 1 && $1 =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]] || die "usage: ./release X.Y.Z"
+v=$1
+tag=v$v
+
+[[ $(git symbolic-ref --short HEAD) == master ]] || die "not on master"
+[[ -z $(git status --porcelain) ]] || die "working tree is not clean"
+git fetch --quiet origin master "refs/tags/*:refs/tags/*"
+[[ $(git rev-parse HEAD) == "$(git rev-parse origin/master)" ]] || die "master differs from origin/master"
+git rev-parse -q --verify "refs/tags/$tag" >/dev/null && die "tag $tag exists"
+
+sed -i "s/^const version = \".*\"$/const version = \"$v\"/" main.go
+git diff --quiet main.go && die "main.go is already at $v"
+
+tmp=$(mktemp -d)
+trap 'rm -rf "$tmp"' EXIT
+unformatted=$(gofmt -l .)
+[[ -z $unformatted ]] || fail "gofmt: $unformatted"
+go vet ./... || fail "go vet failed"
+go test ./... || fail "go test failed"
+CGO_ENABLED=0 go build -o "$tmp/cast-helper" . || fail "build failed"
+out=$(echo '{"cmd": "check"}' | timeout 5 "$tmp/cast-helper") || fail "check run failed"
+[[ $out == *"\"version\":\"$v\""* ]] || fail "check run did not report version $v"
+
+git add main.go
+git commit -q -m "cast-helper: $v"
+git tag "$tag"
+git push --atomic origin master "$tag" ||
+  die "push failed; undo with: git tag -d $tag && git reset --hard origin/master"

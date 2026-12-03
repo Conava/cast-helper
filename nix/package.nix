@@ -24,7 +24,9 @@ let
 in
 buildGoModule {
   pname = "cast-helper";
-  version = "0.2.1";
+  version = builtins.head (
+    builtins.match ".*\nconst version = \"([^\"]+)\"\n.*" (builtins.readFile ../main.go)
+  );
 
   src = lib.cleanSource ./..;
   vendorHash = "sha256-JdnJBwV2DHo/1EZ5v6bxC1JK/5PUIZeRmjroMnZrQoQ=";

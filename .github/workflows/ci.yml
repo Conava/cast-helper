@@ -22,16 +22,11 @@ jobs:
       - run: go vet ./...
       - run: go test ./...
 
-  # The flake: catches a stale vendorHash after go.mod changes, and a version
-  # in nix/package.nix that differs from main.go.
+  # The flake: catches a stale vendorHash after go.mod changes.
   nix:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-      - name: Check nix/package.nix matches main.go
-        run: |
-          v=$(sed -n 's/^const version = "\(.*\)"$/\1/p' main.go)
-          grep -q "version = \"$v\";" nix/package.nix || { echo "nix/package.nix version doesn't match main.go ($v)"; exit 1; }
       - uses: DeterminateSystems/nix-installer-action@3138316df39ed29be04236d7ffc686fa525866aa # v23
       - run: nix build .#cast-helper .#doubletake --print-build-logs
       - run: nix flake check
