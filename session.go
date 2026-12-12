@@ -273,7 +273,7 @@ func (s *session) run() (code string, err error) {
 		}
 	}()
 
-	vpipe, err := startGstPipeline(s.videoPipeline(portal, video.codec))
+	vpipe, err := startScreenPipeline(s.videoPipeline(portal, video.codec))
 	if err != nil {
 		return stopped("pipelineFailed", err)
 	}
@@ -612,20 +612,31 @@ func (s *session) videoPipeline(portal *portalSession, codec string) string {
 	if codec == "hevc" {
 		parse, caps = "h265parse", "video/x-h265"
 	}
-	// Borders are the fallback when the screen size is unknown. Once fitted, a
-	// stream whose aspect later differs from the portal's size (a window share,
-	// a monitor change) is stretched rather than bordered.
-	borders := !s.fitted
 	raw := fmt.Sprintf("video/x-raw(memory:VAMemory),format=NV12,width=%d,height=%d,pixel-aspect-ratio=1/1", s.encW, s.encH)
 	// The portal's buffer pool is small: always copy into a fresh VA surface so
 	// the encoder's reference frames never pin a portal buffer.
-	return fmt.Sprintf("pipewiresrc fd=%d path=%d do-timestamp=true keepalive-time=%d ! "+
-		"video/x-raw(ANY),pixel-aspect-ratio=1/1 ! %s disable-passthrough=true add-borders=%t ! "+
-		"%s ! videorate skip-to-first=true ! %s,framerate=%d/1 ! "+
+	scale := fmt.Sprintf("%s disable-passthrough=true add-borders=false ! %s", postproc, raw)
+	// A window changes its aspect when it is resized, and without the portal's
+	// size the aspect is unknown, so both are letterboxed into the encode size.
+	// The borders are drawn on an RGB surface, where the zeroes AMD's Mesa
+	// leaves there are black rather than green.
+	if !s.fitted || (portal.sourceType != 0 && portal.sourceType != sourceMonitor) {
+		scale = letterbox(postproc, s.encW, s.encH) + " ! " + raw
+	}
+	// provide-clock=false: see startScreenPipeline.
+	return fmt.Sprintf("pipewiresrc name=src fd=%d path=%d do-timestamp=true keepalive-time=%d provide-clock=false ! "+
+		"video/x-raw(ANY),pixel-aspect-ratio=1/1 ! %s ! videorate skip-to-first=true ! %s,framerate=%d/1 ! "+
 		"queue max-size-buffers=1 max-size-bytes=0 max-size-time=0 leaky=downstream ! "+
 		"%s name=enc aud=true b-frames=0 key-int-max=%d rate-control=cbr bitrate=%d target-usage=4 ! %s,profile=main ! "+
 		"%s config-interval=-1 ! %s,stream-format=byte-stream,alignment=au ! appsink name=out sync=false max-buffers=4",
-		portal.fd.Fd(), portal.node, 1+999/o.FPS, postproc, borders, raw, raw, o.FPS, enc, 2*o.FPS, s.kbps, caps, parse, caps)
+		portal.fd.Fd(), portal.node, 1+999/o.FPS, scale, raw, o.FPS, enc, 2*o.FPS, s.kbps, caps, parse, caps)
+}
+
+// letterbox scales into w x h at the input's aspect ratio, bordered on an RGB
+// surface. The caller converts to the encoder's format.
+func letterbox(postproc string, w, h int) string {
+	return fmt.Sprintf("%s disable-passthrough=true add-borders=true ! "+
+		"video/x-raw(memory:VAMemory),format=BGRx,width=%d,height=%d,pixel-aspect-ratio=1/1 ! %s", postproc, w, h, postproc)
 }
 
 // codecParameter describes a stream the way Chrome's mirroring does: Main

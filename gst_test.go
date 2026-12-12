@@ -4,6 +4,8 @@ import (
 	"slices"
 	"testing"
 	"time"
+
+	"github.com/ebitengine/purego"
 )
 
 // TestEncoderControl needs GStreamer and a VA encoder; it checks that a key
@@ -87,5 +89,214 @@ func TestPickVAElements(t *testing.T) {
 		if pp != c.pp || enc != c.enc || ok != c.ok {
 			t.Errorf("%s: got %s %s %v, want %s %s %v", c.name, pp, enc, ok, c.pp, c.enc, c.ok)
 		}
+	}
+}
+
+// TestLetterboxStaysBlack needs GStreamer and a VA postproc. A window share
+// changes size mid-stream; the picture must keep its aspect inside the fixed
+// encode size, with black borders (zeroed NV12 is green).
+func TestLetterboxStaysBlack(t *testing.T) {
+	const w, h = 1280, 720
+	pp, _, ok := vaElements("h264")
+	if !ok {
+		t.Skip("no VA postproc")
+	}
+	p, err := startGstPipeline("videotestsrc is-live=true pattern=white ! video/x-raw,format=BGRx,framerate=30/1 ! " +
+		"capsfilter name=cf caps=video/x-raw,width=1280,height=720 ! video/x-raw(ANY),pixel-aspect-ratio=1/1 ! " +
+		letterbox(pp, w, h) + " ! video/x-raw(memory:VAMemory),format=NV12,width=1280,height=720 ! " +
+		pp + " ! video/x-raw,format=NV12,width=1280,height=720 ! identity name=enc ! appsink name=out sync=false max-buffers=2")
+	if err != nil {
+		t.Skip(err)
+	}
+	defer p.Stop()
+	if _, err := p.Pull(); err != nil {
+		t.Skip(err)
+	}
+	cf := gstBinGetByName(p.pipe, "cf")
+	defer gstObjectUnref(cf)
+
+	// Pixel (x, y) as Y, U, V of the newest frame.
+	pixel := func(x, y int) [3]byte {
+		var f []byte
+		for end := time.Now().Add(300 * time.Millisecond); time.Now().Before(end); {
+			b, err := p.Pull()
+			if err != nil {
+				t.Fatal(err)
+			}
+			f = b
+		}
+		if len(f) < w*h*3/2 {
+			t.Fatalf("frame of %d bytes", len(f))
+		}
+		uv := w*h + y/2*w + x&^1
+		return [3]byte{f[y*w+x], f[uv], f[uv+1]}
+	}
+	white, black := [3]byte{235, 128, 128}, [3]byte{16, 128, 128}
+	if got := pixel(100, 360); got != white {
+		t.Fatalf("full frame at the side = %v, want white %v", got, white)
+	}
+	for _, size := range []string{"360,height=720", "1280,height=360", "640,height=720"} {
+		gstUtilSetObjectArg(cf, "caps", "video/x-raw,width="+size)
+		side, top := pixel(100, 360), pixel(640, 20)
+		tall := size != "1280,height=360"
+		if tall && (side != black || top != white) || !tall && (side != white || top != black) {
+			t.Errorf("width=%s: side %v, top %v; want black borders %v around white %v", size, side, top, black, white)
+		}
+	}
+}
+
+// TestScreenPipelineZeroBaseTime needs GStreamer. Running time must equal clock
+// time for the keepalive stamps of pipewiresrc, so the pipeline's base time
+// has to stay 0 once it is PLAYING; a plain pipeline picks the clock's time.
+func TestScreenPipelineZeroBaseTime(t *testing.T) {
+	const desc = "videotestsrc is-live=true ! identity name=enc ! appsink name=out sync=false"
+	p, err := startScreenPipeline(desc)
+	if err != nil {
+		t.Skip(err)
+	}
+	defer p.Stop()
+	if _, err := p.Pull(); err != nil {
+		t.Fatal(err)
+	}
+	var getBase func(el uintptr) uint64
+	lib, err := purego.Dlopen("libgstreamer-1.0.so.0", purego.RTLD_NOW|purego.RTLD_GLOBAL)
+	if err != nil {
+		t.Skip(err)
+	}
+	purego.RegisterLibFunc(&getBase, lib, "gst_element_get_base_time")
+	if got := getBase(p.pipe); got != 0 {
+		t.Errorf("screen pipeline base time = %d, want 0", got)
+	}
+
+	plain, err := startGstPipeline(desc)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer plain.Stop()
+	if _, err := plain.Pull(); err != nil {
+		t.Fatal(err)
+	}
+	if getBase(plain.pipe) == 0 {
+		t.Error("plain pipeline base time is 0, so the check above proves nothing")
+	}
+}
+
+func TestSourceWatchObserve(t *testing.T) {
+	t0 := time.Unix(1000, 0)
+	const capsA, capsB = 0xa, 0xb
+	steps := []struct {
+		name      string
+		caps, mem uintptr
+		pass      bool
+		release   uintptr
+		waiting   bool
+	}{
+		{"first frame", capsA, 0x10, true, 0, false},
+		{"new memory passes", capsA, 0x20, true, capsA, false},
+		{"repeat with unchanged caps passes", capsA, 0x20, true, capsA, false},
+		{"repeat after a caps change is dropped", capsB, 0x20, false, capsA, true},
+		{"and stays dropped", capsB, 0x20, false, capsB, true},
+		{"a new frame ends the wait", capsB, 0x30, true, capsB, false},
+		{"its repeats pass again", capsB, 0x30, true, capsB, false},
+	}
+	w := &sourceWatch{}
+	for i, s := range steps {
+		pass, release := w.observe(s.caps, s.mem, t0.Add(time.Duration(i)*time.Millisecond))
+		if waiting := !w.waitSince.IsZero(); pass != s.pass || release != s.release || waiting != s.waiting {
+			t.Errorf("%s: pass %v release %#x waiting %v; want %v %#x %v", s.name, pass, release, waiting, s.pass, s.release, s.waiting)
+		}
+	}
+
+	w = &sourceWatch{}
+	w.observe(capsA, 0x10, t0)
+	w.observe(capsB, 0x10, t0.Add(time.Second))
+	w.observe(capsB, 0x10, t0.Add(2*time.Second))
+	if !w.waitSince.Equal(t0.Add(time.Second)) {
+		t.Errorf("waitSince = %v, want the time of the caps change", w.waitSince)
+	}
+}
+
+func TestSourceWatchStale(t *testing.T) {
+	t0 := time.Unix(1000, 0)
+	w := &sourceWatch{}
+	w.observe(1, 1, t0)
+	if w.stale(t0.Add(time.Hour)) {
+		t.Error("stale without a format change")
+	}
+	w.observe(2, 1, t0)
+	if w.stale(t0.Add(staleAfter - 1)) {
+		t.Error("stale before staleAfter")
+	}
+	if !w.stale(t0.Add(staleAfter)) {
+		t.Error("not stale after staleAfter")
+	}
+	if w.stale(t0.Add(2*staleAfter - 1)) {
+		t.Error("stale again before another staleAfter")
+	}
+	if !w.stale(t0.Add(2 * staleAfter)) {
+		t.Error("not stale again after another staleAfter")
+	}
+	w.observe(2, 2, t0.Add(2*staleAfter)) // a new frame ends the wait
+	if w.stale(t0.Add(time.Hour)) {
+		t.Error("stale after a new frame")
+	}
+}
+
+func sourceCount() (n int) {
+	sources.Range(func(_, _ any) bool { n++; return true })
+	return
+}
+
+// TestStopWaitsForReconnect needs GStreamer: Stop must wait for a reconnect
+// that holds the lock, and no reconnect may change state once Stop returned.
+func TestStopWaitsForReconnect(t *testing.T) {
+	p, err := startScreenPipeline("videotestsrc is-live=true name=src ! identity name=enc ! appsink name=out sync=false")
+	if err != nil {
+		t.Skip(err)
+	}
+	defer p.Stop()
+	if p.watch == nil {
+		t.Fatal("no source watch")
+	}
+	w := p.watch
+	w.reconnect.Lock()
+	done := make(chan struct{})
+	go func() { p.Stop(); close(done) }()
+	select {
+	case <-done:
+		t.Fatal("Stop returned while a reconnect held the lock")
+	case <-time.After(100 * time.Millisecond):
+	}
+	if p.stopped.Load() {
+		t.Error("stopped set before the reconnect finished")
+	}
+	w.reconnect.Unlock()
+	select {
+	case <-done:
+	case <-time.After(5 * time.Second):
+		t.Fatal("Stop did not return after the reconnect finished")
+	}
+	if !p.stopped.Load() {
+		t.Error("stopped not set after Stop")
+	}
+	if w.reconnectSource(&p.stopped) {
+		t.Error("reconnect ran after Stop")
+	}
+	if sourceCount() != 0 {
+		t.Error("source watch still registered after Stop")
+	}
+}
+
+// TestFailedStartReleasesWatch needs GStreamer: a pipeline that refuses to
+// start must not leave its source watch registered.
+func TestFailedStartReleasesWatch(t *testing.T) {
+	before := sourceCount()
+	p, err := startScreenPipeline("filesrc location=/nonexistent/none name=src ! identity name=enc ! appsink name=out")
+	if err == nil {
+		p.Stop()
+		t.Skip("pipeline started")
+	}
+	if got := sourceCount(); got != before {
+		t.Errorf("%d source watches registered after a failed start, want %d", got, before)
 	}
 }

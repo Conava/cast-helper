@@ -24,9 +24,12 @@ type portalSession struct {
 	conn    *dbus.Conn
 	session dbus.ObjectPath
 	node    uint32
-	width   int // size of the shared monitor from the Start response, 0 when the portal omits it
+	width   int // size of the shared monitor or window from the Start response, 0 when the portal omits it
 	height  int
-	fd      *os.File
+	// What was picked: sourceMonitor, a window (2) or a region (4), 0 when the
+	// portal omits it. Some portals offer windows although types asks for monitors.
+	sourceType uint32
+	fd         *os.File
 }
 
 func (p *portalSession) Close() {
@@ -100,6 +103,7 @@ func requestScreencast(ctx context.Context, restoreToken string) (*portalSession
 		return nil, "", errors.New("Start: bad stream node")
 	}
 	p.width, p.height = streamSize(streams[0])
+	p.sourceType = streamSourceType(streams[0])
 
 	var fd dbus.UnixFD
 	if err := portal.CallWithContext(ctx, scIface+".OpenPipeWireRemote", 0, p.session,
@@ -127,6 +131,19 @@ func streamSize(stream []any) (w, h int) {
 		return 0, 0
 	}
 	return int(sw), int(sh)
+}
+
+// The "source_type" of a shared monitor.
+const sourceMonitor = 1
+
+// streamSourceType reads the "source_type" (u) entry of a stream's properties.
+func streamSourceType(stream []any) uint32 {
+	if len(stream) < 2 {
+		return 0
+	}
+	props, _ := stream[1].(map[string]dbus.Variant)
+	t, _ := props["source_type"].Value().(uint32)
+	return t
 }
 
 func token(prefix string) string {

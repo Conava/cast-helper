@@ -6,6 +6,7 @@ import (
 	"log"
 	"sync"
 	"sync/atomic"
+	"time"
 	"unsafe"
 
 	"github.com/ebitengine/purego"
@@ -18,6 +19,13 @@ var (
 	gstParseLaunch          func(desc string, err unsafe.Pointer) uintptr
 	gstBinGetByName         func(bin uintptr, name string) uintptr
 	gstElementSetState      func(el uintptr, state int32) int32
+	gstElementSetStartTime  func(el uintptr, t uint64)
+	gstElementSetBaseTime   func(el uintptr, t uint64)
+	gstElementSyncState     func(el uintptr) bool
+	gstPadAddProbe          func(pad uintptr, mask uint32, cb, data, destroy uintptr) uint64
+	gstProbeInfoGetBuffer   func(info uintptr) uintptr
+	gstPadGetCurrentCaps    func(pad uintptr) uintptr
+	gstBufferPeekMemory     func(buf uintptr, idx uint32) uintptr
 	gstElementGetStaticPad  func(el uintptr, name string) uintptr
 	gstElementGetBus        func(el uintptr) uintptr
 	gstPadSendEvent         func(pad, event uintptr) bool
@@ -49,7 +57,11 @@ var loadGst = sync.OnceValue(func() error {
 		"libgstreamer-1.0.so.0": {
 			"gst_init": &gstInit, "gst_parse_launch": &gstParseLaunch, "gst_bin_get_by_name": &gstBinGetByName,
 			"gst_element_set_state": &gstElementSetState, "gst_element_get_static_pad": &gstElementGetStaticPad,
-			"gst_element_get_bus": &gstElementGetBus, "gst_pad_send_event": &gstPadSendEvent,
+			"gst_element_set_start_time": &gstElementSetStartTime, "gst_element_set_base_time": &gstElementSetBaseTime,
+			"gst_element_sync_state_with_parent": &gstElementSyncState, "gst_pad_add_probe": &gstPadAddProbe,
+			"gst_pad_probe_info_get_buffer": &gstProbeInfoGetBuffer, "gst_pad_get_current_caps": &gstPadGetCurrentCaps,
+			"gst_buffer_peek_memory": &gstBufferPeekMemory,
+			"gst_element_get_bus":    &gstElementGetBus, "gst_pad_send_event": &gstPadSendEvent,
 			"gst_bus_timed_pop_filtered": &gstBusTimedPopFiltered, "gst_message_get_structure": &gstMessageGetStructure,
 			"gst_message_parse_error": &gstMessageParseError, "gst_sample_get_buffer": &gstSampleGetBuffer,
 			"gst_buffer_get_size": &gstBufferGetSize, "gst_buffer_extract": &gstBufferExtract,
@@ -85,9 +97,22 @@ type gstPipeline struct {
 	once            sync.Once
 	stopped         atomic.Bool
 	failed          chan string // receives the error message if the pipeline fails
+	watch           *sourceWatch
 }
 
 func startGstPipeline(desc string) (*gstPipeline, error) {
+	return startPipeline(desc, false)
+}
+
+// startScreenPipeline: pipewiresrc must have provide-clock=false. PipeWire's
+// clock restarts near 0 on renegotiation (every window resize) and the live
+// source then stalls until it catches up. Base time 0 on the system clock makes
+// running time equal clock time, which is also how keepalive copies are stamped.
+func startScreenPipeline(desc string) (*gstPipeline, error) {
+	return startPipeline(desc, true)
+}
+
+func startPipeline(desc string, zeroBase bool) (*gstPipeline, error) {
 	if err := loadGst(); err != nil {
 		return nil, fmt.Errorf("loading GStreamer: %w", err)
 	}
@@ -101,10 +126,24 @@ func startGstPipeline(desc string) (*gstPipeline, error) {
 	if p.enc == 0 || p.sink == 0 {
 		return nil, fmt.Errorf("pipeline needs elements named enc and out")
 	}
+	if zeroBase {
+		gstElementSetStartTime(pipe, gstClockNone) // keeps PLAYING from picking its own base time
+		gstElementSetBaseTime(pipe, 0)
+		if src := gstBinGetByName(pipe, "src"); src != 0 {
+			p.watch = watchSource(src)
+		}
+	}
 	if gstElementSetState(pipe, gstStatePlaying) == 0 {
+		gstElementSetState(pipe, gstStateNull)
+		if p.watch != nil {
+			p.watch.close()
+		}
 		return nil, fmt.Errorf("pipeline refused to start")
 	}
 	go p.watchBus()
+	if p.watch != nil {
+		go p.watch.run(&p.stopped)
+	}
 	return p, nil
 }
 
@@ -173,9 +212,144 @@ func (p *gstPipeline) SetBitrate(kbps int) {
 
 func (p *gstPipeline) Stop() {
 	p.once.Do(func() {
+		if p.watch != nil {
+			p.watch.reconnect.Lock() // waits out a reconnect in progress
+			defer p.watch.reconnect.Unlock()
+		}
 		p.stopped.Store(true)
 		gstElementSetState(p.pipe, gstStateNull)
+		if p.watch != nil {
+			p.watch.close()
+		}
 	})
+}
+
+// xdg-desktop-portal-hyprland renegotiates a window share on every step of a
+// resize and can stop sending frames after the last one. pipewiresrc then
+// repeats its last frame, still of the old size, as keepalive. sourceWatch
+// drops those repeats once the caps have changed, and when no new frame
+// follows a format change within staleAfter it reconnects pipewiresrc. The
+// portal sees its stream pause and resume, and on resuming it requests frames
+// from the compositor afresh.
+type sourceWatch struct {
+	id, src, pad uintptr
+	reconnect    sync.Mutex // held while pipewiresrc changes state
+
+	mu        sync.Mutex
+	caps      uintptr // ref to the caps of the newest buffer
+	capsGen   int     // counts caps changes
+	frameGen  int     // capsGen when the newest new frame came
+	mem       uintptr // memory of the newest new frame, which keepalive repeats share
+	waitSince time.Time
+}
+
+const staleAfter = time.Second
+
+var (
+	sources     sync.Map // id -> *sourceWatch
+	sourceIDs   atomic.Uintptr
+	sourceProbe = sync.OnceValue(func() uintptr {
+		return purego.NewCallback(func(pad, info, id uintptr) uintptr {
+			w, ok := sources.Load(id)
+			if !ok || w.(*sourceWatch).buffer(gstProbeInfoGetBuffer(info)) {
+				return 1 // GST_PAD_PROBE_OK
+			}
+			return 0 // GST_PAD_PROBE_DROP
+		})
+	})
+)
+
+func watchSource(src uintptr) *sourceWatch {
+	w := &sourceWatch{id: sourceIDs.Add(1), src: src, pad: gstElementGetStaticPad(src, "src")}
+	sources.Store(w.id, w)
+	gstPadAddProbe(w.pad, 1<<4 /* GST_PAD_PROBE_TYPE_BUFFER */, sourceProbe(), w.id, 0)
+	return w
+}
+
+// buffer runs on the streaming thread for each buffer pipewiresrc pushes and
+// reports whether to pass it on.
+func (w *sourceWatch) buffer(buf uintptr) bool {
+	pass, release := w.observe(gstPadGetCurrentCaps(w.pad), gstBufferPeekMemory(buf, 0), time.Now())
+	if release != 0 {
+		gstMiniObjectUnref(release)
+	}
+	return pass
+}
+
+// observe decides whether a buffer with these caps (a ref the watch takes
+// over) and first memory passes. mem is an identity token, never dereferenced:
+// after a pool rebuild a reused address can make one new frame look like a
+// repeat, which only costs that frame. release is a caps ref for the caller to
+// drop, or 0.
+func (w *sourceWatch) observe(caps, mem uintptr, now time.Time) (pass bool, release uintptr) {
+	w.mu.Lock()
+	defer w.mu.Unlock()
+	if caps != w.caps {
+		release = w.caps
+		w.caps = caps
+		w.capsGen++
+		if w.capsGen > 1 && w.waitSince.IsZero() {
+			w.waitSince = now
+		}
+	} else {
+		release = caps
+	}
+	if mem != w.mem {
+		w.mem, w.frameGen, w.waitSince = mem, w.capsGen, time.Time{}
+		return true, release
+	}
+	return w.frameGen == w.capsGen, release
+}
+
+// stale reports whether a format change has waited staleAfter for a new frame,
+// and restarts the wait so it fires once per staleAfter.
+func (w *sourceWatch) stale(now time.Time) bool {
+	w.mu.Lock()
+	defer w.mu.Unlock()
+	if w.waitSince.IsZero() || now.Sub(w.waitSince) < staleAfter {
+		return false
+	}
+	w.waitSince = now
+	return true
+}
+
+func (w *sourceWatch) run(stopped *atomic.Bool) {
+	t := time.NewTicker(staleAfter / 4)
+	defer t.Stop()
+	for range t.C {
+		if stopped.Load() {
+			return
+		}
+		if w.stale(time.Now()) {
+			w.reconnectSource(stopped)
+		}
+	}
+}
+
+// reconnectSource restarts pipewiresrc unless the pipeline was stopped. It
+// checks under the lock Stop takes, so no state change follows Stop.
+func (w *sourceWatch) reconnectSource(stopped *atomic.Bool) bool {
+	w.reconnect.Lock()
+	defer w.reconnect.Unlock()
+	if stopped.Load() {
+		return false
+	}
+	log.Printf("no new video frame since a format change, reconnecting to the screen cast")
+	gstElementSetState(w.src, gstStateNull)
+	gstElementSyncState(w.src)
+	return true
+}
+
+func (w *sourceWatch) close() {
+	sources.Delete(w.id)
+	gstObjectUnref(w.pad)
+	gstObjectUnref(w.src)
+	w.mu.Lock()
+	if w.caps != 0 {
+		gstMiniObjectUnref(w.caps)
+		w.caps = 0
+	}
+	w.mu.Unlock()
 }
 
 type gError struct {

@@ -89,14 +89,43 @@ func TestVideoOfferUsesFittedSize(t *testing.T) {
 func TestVideoPipelineBorders(t *testing.T) {
 	p := &portalSession{}
 	s := newSession(nil, device{}, castOptions{})
-	if !strings.Contains(s.videoPipeline(p, "h264"), "add-borders=true") {
-		t.Error("unknown screen size should keep the letterboxing fallback")
+	letterboxed := "add-borders=true ! video/x-raw(memory:VAMemory),format=BGRx,"
+	if got := s.videoPipeline(p, "h264"); !strings.Contains(got, letterboxed) {
+		t.Errorf("unknown screen size should letterbox on an RGB surface: %s", got)
 	}
 	s.fitToScreen(1536, 960)
-	got := s.videoPipeline(p, "h264")
-	if strings.Contains(got, "add-borders=true") || !strings.Contains(got, "width=1728,height=1080") ||
-		!strings.Contains(got, fmt.Sprintf("bitrate=%d", s.kbps)) {
-		t.Errorf("fitted pipeline = %s", got)
+	for _, st := range []uint32{0, sourceMonitor} {
+		p.sourceType = st
+		got := s.videoPipeline(p, "h264")
+		if strings.Contains(got, "add-borders=true") || strings.Contains(got, "BGRx") ||
+			!strings.Contains(got, "width=1728,height=1080") || !strings.Contains(got, fmt.Sprintf("bitrate=%d", s.kbps)) {
+			t.Errorf("monitor pipeline (source type %d) = %s", st, got)
+		}
+	}
+	p.sourceType = 2 // a window
+	if got := s.videoPipeline(p, "h264"); !strings.Contains(got, letterboxed+"width=1728,height=1080") {
+		t.Errorf("window pipeline should letterbox into the offered size: %s", got)
+	}
+}
+
+// A renegotiation restarts PipeWire's clock, and a pipeline running on it
+// stalls; see startScreenPipeline.
+func TestVideoPipelineAvoidsPipeWireClock(t *testing.T) {
+	s := newSession(nil, device{}, castOptions{})
+	// name=src attaches startScreenPipeline's sourceWatch.
+	if got := s.videoPipeline(&portalSession{}, "h264"); !strings.Contains(got, "pipewiresrc name=src ") ||
+		!strings.Contains(got, "provide-clock=false") {
+		t.Errorf("pipeline = %s", got)
+	}
+}
+
+func TestStreamSourceType(t *testing.T) {
+	props := map[string]dbus.Variant{"source_type": dbus.MakeVariant(uint32(2))}
+	if got := streamSourceType([]any{uint32(7), props}); got != 2 {
+		t.Errorf("got %d", got)
+	}
+	if got := streamSourceType([]any{uint32(7), map[string]dbus.Variant{}}); got != 0 {
+		t.Errorf("missing source_type: got %d", got)
 	}
 }
 
