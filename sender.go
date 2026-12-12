@@ -17,6 +17,8 @@ const (
 	rtpHeaderSize = 12 + 7        // RTP header + Cast header
 	maxPayload    = maxPacketSize - rtpHeaderSize
 	maxUnacked    = 100 // frames in flight before deltas get dropped
+	// Only gates the "no receiver feedback" log line, not flow control.
+	feedbackGrace = 3 * time.Second
 	ntpUnixOffset = 2208988800
 )
 
@@ -30,6 +32,11 @@ type sentFrame struct {
 // stream sends one media stream in Cast Streaming's RTP profile: each frame is
 // AES-128-CTR encrypted, split into packets and kept until the receiver's
 // checkpoint passes it, so NACKed packets can be resent.
+//
+// Some receivers (AirReceiver on Android) never send RTCP. Without feedback
+// the in-flight count only grows, so until the first feedback arrives the
+// stream sends every frame, leaves the bitrate alone and retains only the
+// newest maxUnacked frames. Feedback at any time returns it to normal.
 type stream struct {
 	name     string
 	conn     *net.UDPConn
@@ -58,6 +65,9 @@ type stream struct {
 	acked, nack int
 
 	lastStuckLog time.Time
+	firstSent    time.Time // first frame; the grace period starts here
+	heard        bool      // the receiver has sent feedback
+	silentLogged bool
 }
 
 func newStream(name string, conn *net.UDPConn, ssrc uint32, pt byte, rate int, key, ivMask [16]byte, start time.Time, isVideo bool) *stream {
@@ -80,7 +90,10 @@ func (s *stream) rtpNow(now time.Time) uint32 {
 func (s *stream) enqueue(data []byte, key bool, rtp uint32) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	if s.isVideo {
+	if s.firstSent.IsZero() {
+		s.firstSent = time.Now()
+	}
+	if s.isVideo && s.heard {
 		if s.nextID-1-s.checkpoint > maxUnacked && !key {
 			if !s.waitKey {
 				log.Printf("%s: %d frames unacked, dropping until next key frame", s.name, s.nextID-1-s.checkpoint)
@@ -136,6 +149,9 @@ func (s *stream) enqueue(data []byte, key bool, rtp uint32) {
 		f.packets[i] = append(p, chunk...)
 	}
 	s.frames[id] = f
+	if !s.heard {
+		delete(s.frames, id-maxUnacked)
+	}
 	s.lastRTP, s.lastRTPTime = rtp, time.Now()
 	for i := range f.packets {
 		s.sendPacketLocked(f, i)
@@ -179,6 +195,7 @@ func expandAbove(low byte, base int64) int64 {
 func (s *stream) onFeedback(checkpoint byte, losses [][3]int, received []int64) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
+	s.hearLocked()
 	ck := expandAtMost(checkpoint, s.nextID-1)
 	if ck == s.checkpoint && time.Since(s.lastStuckLog) > time.Second && s.nextID-1 > ck {
 		s.lastStuckLog = time.Now()
@@ -227,7 +244,18 @@ func (s *stream) onFeedback(checkpoint byte, losses [][3]int, received []int64) 
 	}
 }
 
+// hearLocked records that the receiver sends feedback.
+func (s *stream) hearLocked() {
+	if s.silentLogged {
+		log.Printf("%s: receiver feedback arrived, back to normal flow control", s.name)
+		s.silentLogged = false
+	}
+	s.heard = true
+}
+
 func (s *stream) onPictureLoss() {
+	// Not counted as feedback: flow control is ack-driven, and a receiver
+	// that only sends picture loss never acks.
 	log.Printf("%s: receiver reports picture loss", s.name)
 	if s.keyframe != nil {
 		s.keyframe()
@@ -257,10 +285,16 @@ func (s *stream) tick(now time.Time, report bool) {
 			log.Printf("%s: sender report: %v", s.name, err)
 		}
 	}
-	if f := s.frames[s.checkpoint+1]; f != nil && s.bitrate != nil {
-		s.bitrate.update(now, now.Sub(f.sent))
-	} else if s.bitrate != nil {
-		s.bitrate.update(now, 0)
+	if !s.heard && !s.silentLogged && now.Sub(s.firstSent) > feedbackGrace {
+		s.silentLogged = true
+		log.Printf("%s: no receiver feedback after %v, sending without flow control", s.name, feedbackGrace)
+	}
+	if s.bitrate != nil && s.heard {
+		if f := s.frames[s.checkpoint+1]; f != nil {
+			s.bitrate.update(now, now.Sub(f.sent))
+		} else {
+			s.bitrate.update(now, 0)
+		}
 	}
 	newest := s.nextID - 1
 	if f := s.frames[newest]; f != nil && newest > s.checkpoint && now.Sub(s.lastSend) > 250*time.Millisecond {
