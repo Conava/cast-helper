@@ -31,6 +31,45 @@ type castOptions struct {
 	AirplayPorts string `json:"airplayPorts"` // doubletake's UDP port range, e.g. "47840-47849"
 }
 
+// autoKbps: 12 Mbit/s held up at 1080p30; scale by pixels, and half again for 60 fps.
+func autoKbps(w, h, fps int) int {
+	k := 12000 * w * h / (1920 * 1080)
+	if fps > 30 {
+		k = k * 3 / 2
+	}
+	return k
+}
+
+// fitSize returns the largest even size with the aspect ratio of srcW x srcH
+// that fits in boxW x boxH. An unknown source (0) keeps the box.
+func fitSize(boxW, boxH, srcW, srcH int) (w, h int) {
+	if srcW <= 0 || srcH <= 0 {
+		return boxW, boxH
+	}
+	if boxW*srcH <= boxH*srcW {
+		w, h = boxW, boxW*srcH/srcW
+	} else {
+		w, h = boxH*srcW/srcH, boxH
+	}
+	return max(2, w&^1), max(2, h&^1)
+}
+
+// fitToScreen shrinks the encode size to the screen's aspect ratio, so the
+// picture needs no borders: where the encoder surface is padded, AMD's Mesa
+// leaves it zeroed, and zeroed NV12 shows as green. s.opts stays the client's
+// request, because a device switch builds the next session from it. It runs
+// on the run goroutine before anything reads encW, encH or kbps.
+func (s *session) fitToScreen(srcW, srcH int) {
+	if srcW <= 0 || srcH <= 0 {
+		return
+	}
+	s.encW, s.encH = fitSize(s.opts.Width, s.opts.Height, srcW, srcH)
+	s.fitted = true
+	if s.opts.Kbps == 0 {
+		s.kbps = autoKbps(s.encW, s.encH, s.opts.FPS)
+	}
+}
+
 func (o *castOptions) defaults() {
 	if o.Width == 0 || o.Height == 0 {
 		o.Width, o.Height = 1920, 1080
@@ -39,11 +78,7 @@ func (o *castOptions) defaults() {
 		o.FPS = 30
 	}
 	if o.Kbps == 0 {
-		// 12 Mbit/s held up at 1080p30; scale by pixels, and half again for 60 fps.
-		o.Kbps = 12000 * o.Width * o.Height / (1920 * 1080)
-		if o.FPS > 30 {
-			o.Kbps = o.Kbps * 3 / 2
-		}
+		o.Kbps = autoKbps(o.Width, o.Height, o.FPS)
 	}
 	if o.Delay == 0 {
 		o.Delay = 200
@@ -60,6 +95,12 @@ type session struct {
 	dev  device
 	opts castOptions
 
+	// What is actually encoded: opts.Width x Height shrunk to the screen's
+	// aspect ratio, and opts.Kbps or, when the client left it at 0, a rate that
+	// follows the size.
+	encW, encH, kbps int
+	fitted           bool // encW x encH match the screen's aspect ratio
+
 	ctx    context.Context
 	cancel context.CancelFunc
 	done   chan struct{}
@@ -75,10 +116,13 @@ type session struct {
 }
 
 func newSession(h *helper, d device, opts castOptions) *session {
+	requested := opts.Kbps
 	opts.defaults()
-	ctx, cancel := context.WithCancel(context.Background())
-	return &session{h: h, dev: d, opts: opts, ctx: ctx, cancel: cancel, done: make(chan struct{}),
-		phase: "starting", since: time.Now()}
+	s := &session{h: h, dev: d, opts: opts, encW: opts.Width, encH: opts.Height, kbps: opts.Kbps,
+		done: make(chan struct{}), phase: "starting", since: time.Now()}
+	s.opts.Kbps = requested // 0 stays auto for the session a device switch creates
+	s.ctx, s.cancel = context.WithCancel(context.Background())
+	return s
 }
 
 func (s *session) deviceID() string { return s.dev.ID }
@@ -169,6 +213,7 @@ func (s *session) run() (code string, err error) {
 		return stopped("portalDenied", err)
 	}
 	undo.add(portal.Close)
+	s.fitToScreen(portal.width, portal.height)
 	if token != "" && token != s.opts.RestoreToken {
 		s.h.emit(map[string]any{"event": "restoreToken", "token": token})
 		s.h.mu.Lock()
@@ -234,7 +279,7 @@ func (s *session) run() (code string, err error) {
 	}
 	undo.add(vpipe.Stop)
 	video.keyframe = vpipe.KeyFrame
-	video.bitrate = newBitrate(s.opts.Kbps, max(1000, s.opts.Kbps/4), vpipe.SetBitrate)
+	video.bitrate = newBitrate(s.kbps, max(1000, s.kbps/4), vpipe.SetBitrate)
 	videoEnded := make(chan error, 1)
 	go func() {
 		first := true
@@ -498,16 +543,7 @@ func (s *session) negotiate(cast *castConn, transport string, codecs []string) (
 	for i, c := range codecs {
 		v := offered{index: 1 + i, codec: c, ssrc: randSSRC(), keys: newKeys()}
 		videoOffers = append(videoOffers, v)
-		streams = append(streams, map[string]any{
-			"index": v.index, "type": "video_source", "codecName": c, "channels": 1,
-			"rtpProfile": "cast", "rtpPayloadType": videoPT, "ssrc": v.ssrc,
-			"targetDelay": o.Delay, "aesKey": hex.EncodeToString(v.keys.key[:]),
-			"aesIvMask": hex.EncodeToString(v.keys.iv[:]), "receiverRtcpEventLog": false,
-			"timeBase": "1/90000", "codecParameter": codecParameter(c, o.Width, o.Height, o.FPS),
-			"maxFrameRate": fmt.Sprint(o.FPS), "maxBitRate": o.Kbps * 1000, "protection": "",
-			"profile": "", "level": "", "errorRecoveryMode": "",
-			"resolutions": []any{map[string]int{"width": o.Width, "height": o.Height}},
-		})
+		streams = append(streams, s.videoOffer(c, v.index, videoPT, v.ssrc, v.keys))
 	}
 	if err := cast.send(transport, nsWebrtc, map[string]any{
 		"type": "OFFER", "seqNum": 2,
@@ -555,6 +591,20 @@ func (s *session) negotiate(cast *castConn, transport string, codecs []string) (
 	return audio, video, conn, nil
 }
 
+// videoOffer describes one offered video stream at the fitted encode size.
+func (s *session) videoOffer(codec string, index, payloadType int, ssrc uint32, k keys) map[string]any {
+	return map[string]any{
+		"index": index, "type": "video_source", "codecName": codec, "channels": 1,
+		"rtpProfile": "cast", "rtpPayloadType": payloadType, "ssrc": ssrc,
+		"targetDelay": s.opts.Delay, "aesKey": hex.EncodeToString(k.key[:]),
+		"aesIvMask": hex.EncodeToString(k.iv[:]), "receiverRtcpEventLog": false,
+		"timeBase": "1/90000", "codecParameter": codecParameter(codec, s.encW, s.encH, s.opts.FPS),
+		"maxFrameRate": fmt.Sprint(s.opts.FPS), "maxBitRate": s.kbps * 1000, "protection": "",
+		"profile": "", "level": "", "errorRecoveryMode": "",
+		"resolutions": []any{map[string]int{"width": s.encW, "height": s.encH}},
+	}
+}
+
 func (s *session) videoPipeline(portal *portalSession, codec string) string {
 	o := s.opts
 	postproc, enc, _ := vaElements(codec)
@@ -562,16 +612,20 @@ func (s *session) videoPipeline(portal *portalSession, codec string) string {
 	if codec == "hevc" {
 		parse, caps = "h265parse", "video/x-h265"
 	}
-	raw := fmt.Sprintf("video/x-raw(memory:VAMemory),format=NV12,width=%d,height=%d,pixel-aspect-ratio=1/1", o.Width, o.Height)
+	// Borders are the fallback when the screen size is unknown. Once fitted, a
+	// stream whose aspect later differs from the portal's size (a window share,
+	// a monitor change) is stretched rather than bordered.
+	borders := !s.fitted
+	raw := fmt.Sprintf("video/x-raw(memory:VAMemory),format=NV12,width=%d,height=%d,pixel-aspect-ratio=1/1", s.encW, s.encH)
 	// The portal's buffer pool is small: always copy into a fresh VA surface so
 	// the encoder's reference frames never pin a portal buffer.
 	return fmt.Sprintf("pipewiresrc fd=%d path=%d do-timestamp=true keepalive-time=%d ! "+
-		"video/x-raw(ANY),pixel-aspect-ratio=1/1 ! %s disable-passthrough=true add-borders=true ! "+
+		"video/x-raw(ANY),pixel-aspect-ratio=1/1 ! %s disable-passthrough=true add-borders=%t ! "+
 		"%s ! videorate skip-to-first=true ! %s,framerate=%d/1 ! "+
 		"queue max-size-buffers=1 max-size-bytes=0 max-size-time=0 leaky=downstream ! "+
 		"%s name=enc aud=true b-frames=0 key-int-max=%d rate-control=cbr bitrate=%d target-usage=4 ! %s,profile=main ! "+
 		"%s config-interval=-1 ! %s,stream-format=byte-stream,alignment=au ! appsink name=out sync=false max-buffers=4",
-		portal.fd.Fd(), portal.node, 1+999/o.FPS, postproc, raw, raw, o.FPS, enc, 2*o.FPS, o.Kbps, caps, parse, caps)
+		portal.fd.Fd(), portal.node, 1+999/o.FPS, postproc, borders, raw, raw, o.FPS, enc, 2*o.FPS, s.kbps, caps, parse, caps)
 }
 
 // codecParameter describes a stream the way Chrome's mirroring does: Main

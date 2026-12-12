@@ -24,6 +24,8 @@ type portalSession struct {
 	conn    *dbus.Conn
 	session dbus.ObjectPath
 	node    uint32
+	width   int // size of the shared monitor from the Start response, 0 when the portal omits it
+	height  int
 	fd      *os.File
 }
 
@@ -97,6 +99,7 @@ func requestScreencast(ctx context.Context, restoreToken string) (*portalSession
 		p.Close()
 		return nil, "", errors.New("Start: bad stream node")
 	}
+	p.width, p.height = streamSize(streams[0])
 
 	var fd dbus.UnixFD
 	if err := portal.CallWithContext(ctx, scIface+".OpenPipeWireRemote", 0, p.session,
@@ -106,6 +109,24 @@ func requestScreencast(ctx context.Context, restoreToken string) (*portalSession
 	}
 	p.fd = os.NewFile(uintptr(fd), "pipewire-remote")
 	return p, newToken, nil
+}
+
+// streamSize reads the "size" (ii) entry of a stream's properties.
+func streamSize(stream []any) (w, h int) {
+	if len(stream) < 2 {
+		return 0, 0
+	}
+	props, _ := stream[1].(map[string]dbus.Variant)
+	sz, _ := props["size"].Value().([]any)
+	if len(sz) != 2 {
+		return 0, 0
+	}
+	sw, ok1 := sz[0].(int32)
+	sh, ok2 := sz[1].(int32)
+	if !ok1 || !ok2 {
+		return 0, 0
+	}
+	return int(sw), int(sh)
 }
 
 func token(prefix string) string {
