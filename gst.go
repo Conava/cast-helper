@@ -100,19 +100,29 @@ type gstPipeline struct {
 	watch           *sourceWatch
 }
 
+// Lost is closed when the screen source stopped delivering frames for good
+// (see sourceWatch), which is how a closed shared window shows up. It is nil
+// for pipelines without a watched source, so selecting on it never fires.
+func (p *gstPipeline) Lost() <-chan struct{} {
+	if p.watch == nil {
+		return nil
+	}
+	return p.watch.lost
+}
+
 func startGstPipeline(desc string) (*gstPipeline, error) {
-	return startPipeline(desc, false)
+	return startPipeline(desc, false, false)
 }
 
 // startScreenPipeline: pipewiresrc must have provide-clock=false. PipeWire's
 // clock restarts near 0 on renegotiation (every window resize) and the live
 // source then stalls until it catches up. Base time 0 on the system clock makes
 // running time equal clock time, which is also how keepalive copies are stamped.
-func startScreenPipeline(desc string) (*gstPipeline, error) {
-	return startPipeline(desc, true)
+func startScreenPipeline(desc string, bounded bool) (*gstPipeline, error) {
+	return startPipeline(desc, true, bounded)
 }
 
-func startPipeline(desc string, zeroBase bool) (*gstPipeline, error) {
+func startPipeline(desc string, zeroBase, bounded bool) (*gstPipeline, error) {
 	if err := loadGst(); err != nil {
 		return nil, fmt.Errorf("loading GStreamer: %w", err)
 	}
@@ -130,7 +140,7 @@ func startPipeline(desc string, zeroBase bool) (*gstPipeline, error) {
 		gstElementSetStartTime(pipe, gstClockNone) // keeps PLAYING from picking its own base time
 		gstElementSetBaseTime(pipe, 0)
 		if src := gstBinGetByName(pipe, "src"); src != 0 {
-			p.watch = watchSource(src)
+			p.watch = watchSource(src, bounded)
 		}
 	}
 	if gstElementSetState(pipe, gstStatePlaying) == 0 {
@@ -230,7 +240,9 @@ func (p *gstPipeline) Stop() {
 // drops those repeats once the caps have changed, and when no new frame
 // follows a format change within staleAfter it reconnects pipewiresrc. The
 // portal sees its stream pause and resume, and on resuming it requests frames
-// from the compositor afresh.
+// from the compositor afresh. After maxReconnects reconnects without a new
+// frame a bound watch (window sources) considers the source gone
+// and closes lost.
 type sourceWatch struct {
 	id, src, pad uintptr
 	reconnect    sync.Mutex // held while pipewiresrc changes state
@@ -241,9 +253,17 @@ type sourceWatch struct {
 	frameGen  int     // capsGen when the newest new frame came
 	mem       uintptr // memory of the newest new frame, which keepalive repeats share
 	waitSince time.Time
+	attempts  int  // stale reports since the last new frame
+	bounded   bool // give up after maxReconnects, see exhausted
+
+	lost     chan struct{}
+	lostOnce sync.Once
 }
 
-const staleAfter = time.Second
+const (
+	staleAfter    = time.Second
+	maxReconnects = 5
+)
 
 var (
 	sources     sync.Map // id -> *sourceWatch
@@ -259,8 +279,8 @@ var (
 	})
 )
 
-func watchSource(src uintptr) *sourceWatch {
-	w := &sourceWatch{id: sourceIDs.Add(1), src: src, pad: gstElementGetStaticPad(src, "src")}
+func watchSource(src uintptr, bounded bool) *sourceWatch {
+	w := &sourceWatch{bounded: bounded, id: sourceIDs.Add(1), src: src, lost: make(chan struct{}), pad: gstElementGetStaticPad(src, "src")}
 	sources.Store(w.id, w)
 	gstPadAddProbe(w.pad, 1<<4 /* GST_PAD_PROBE_TYPE_BUFFER */, sourceProbe(), w.id, 0)
 	return w
@@ -295,7 +315,7 @@ func (w *sourceWatch) observe(caps, mem uintptr, now time.Time) (pass bool, rele
 		release = caps
 	}
 	if mem != w.mem {
-		w.mem, w.frameGen, w.waitSince = mem, w.capsGen, time.Time{}
+		w.mem, w.frameGen, w.waitSince, w.attempts = mem, w.capsGen, time.Time{}, 0
 		return true, release
 	}
 	return w.frameGen == w.capsGen, release
@@ -310,7 +330,16 @@ func (w *sourceWatch) stale(now time.Time) bool {
 		return false
 	}
 	w.waitSince = now
+	w.attempts++
 	return true
+}
+
+// exhausted reports whether the last stale call was past the reconnect budget.
+// A watch that isn't bound never is.
+func (w *sourceWatch) exhausted() bool {
+	w.mu.Lock()
+	defer w.mu.Unlock()
+	return w.bounded && w.attempts > maxReconnects
 }
 
 func (w *sourceWatch) run(stopped *atomic.Bool) {
@@ -321,6 +350,11 @@ func (w *sourceWatch) run(stopped *atomic.Bool) {
 			return
 		}
 		if w.stale(time.Now()) {
+			if w.exhausted() {
+				log.Printf("no new video frame after %d reconnects, the shared window is gone", maxReconnects)
+				w.lostOnce.Do(func() { close(w.lost) })
+				return
+			}
 			w.reconnectSource(stopped)
 		}
 	}
@@ -387,4 +421,12 @@ func hasElement(name string) bool {
 // the screen's aspect ratio.
 func isWindowOrRegion(sourceType uint32) bool {
 	return sourceType != 0 && sourceType != sourceMonitor
+}
+
+// reconnectsBounded reports whether a source of this type gives up after
+// maxReconnects. Only a window can go away for good. A monitor can sit still
+// after a mode change and deliver nothing new, and a region is a crop of a
+// monitor with nothing that can close, so both keep reconnecting.
+func reconnectsBounded(sourceType uint32) bool {
+	return sourceType == sourceWindow
 }

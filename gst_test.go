@@ -150,7 +150,7 @@ func TestLetterboxStaysBlack(t *testing.T) {
 // has to stay 0 once it is PLAYING; a plain pipeline picks the clock's time.
 func TestScreenPipelineZeroBaseTime(t *testing.T) {
 	const desc = "videotestsrc is-live=true ! identity name=enc ! appsink name=out sync=false"
-	p, err := startScreenPipeline(desc)
+	p, err := startScreenPipeline(desc, false)
 	if err != nil {
 		t.Skip(err)
 	}
@@ -250,7 +250,7 @@ func sourceCount() (n int) {
 // TestStopWaitsForReconnect needs GStreamer: Stop must wait for a reconnect
 // that holds the lock, and no reconnect may change state once Stop returned.
 func TestStopWaitsForReconnect(t *testing.T) {
-	p, err := startScreenPipeline("videotestsrc is-live=true name=src ! identity name=enc ! appsink name=out sync=false")
+	p, err := startScreenPipeline("videotestsrc is-live=true name=src ! identity name=enc ! appsink name=out sync=false", false)
 	if err != nil {
 		t.Skip(err)
 	}
@@ -291,7 +291,7 @@ func TestStopWaitsForReconnect(t *testing.T) {
 // start must not leave its source watch registered.
 func TestFailedStartReleasesWatch(t *testing.T) {
 	before := sourceCount()
-	p, err := startScreenPipeline("filesrc location=/nonexistent/none name=src ! identity name=enc ! appsink name=out")
+	p, err := startScreenPipeline("filesrc location=/nonexistent/none name=src ! identity name=enc ! appsink name=out", false)
 	if err == nil {
 		p.Stop()
 		t.Skip("pipeline started")
@@ -301,10 +301,90 @@ func TestFailedStartReleasesWatch(t *testing.T) {
 	}
 }
 
-func TestIsWindowOrRegion(t *testing.T) {
+// A source that never delivers a new frame after a format change is given up
+// on after maxReconnects reconnects; a new frame restarts the count.
+func TestSourceWatchGivesUpAfterBoundedReconnects(t *testing.T) {
+	t0 := time.Unix(1000, 0)
+	w := &sourceWatch{bounded: true}
+	w.observe(1, 1, t0)
+	w.observe(2, 1, t0) // format change, only keepalive repeats follow
+	now := t0
+	fire := func() bool {
+		now = now.Add(staleAfter)
+		return w.stale(now)
+	}
+	for i := 1; i <= maxReconnects; i++ {
+		if !fire() || w.exhausted() {
+			t.Fatalf("reconnect %d: stale and not exhausted expected", i)
+		}
+	}
+	if !fire() || !w.exhausted() {
+		t.Errorf("reconnect %d should exhaust the watch", maxReconnects+1)
+	}
+
+	w = &sourceWatch{bounded: true}
+	w.observe(1, 1, t0)
+	w.observe(2, 1, t0)
+	now = t0
+	for i := 0; i < maxReconnects; i++ {
+		fire()
+	}
+	w.observe(2, 2, now) // a frame arrives after the last reconnect
+	w.observe(3, 2, now) // the next resize stalls again
+	for i := 1; i <= maxReconnects; i++ {
+		if !fire() || w.exhausted() {
+			t.Fatalf("after a new frame, reconnect %d: count should have restarted", i)
+		}
+	}
+}
+
+// A monitor with a static screen can sit without new frames after a mode
+// change, and a region is a crop of a monitor with nothing that can close, so
+// only a lost window is given up on.
+func TestSourceWatchUnboundedForMonitors(t *testing.T) {
+	t0 := time.Unix(1000, 0)
+	w := &sourceWatch{}
+	w.observe(1, 1, t0)
+	w.observe(2, 1, t0)
+	now := t0
+	for i := 0; i <= 3*maxReconnects; i++ {
+		now = now.Add(staleAfter)
+		w.stale(now)
+	}
+	if w.exhausted() {
+		t.Error("a watch not bound to a window gave up")
+	}
+	for st, want := range map[uint32]bool{0: false, sourceMonitor: false, sourceWindow: true, 4: false} {
+		if got := reconnectsBounded(st); got != want {
+			t.Errorf("reconnectsBounded(%d) = %v, want %v", st, got, want)
+		}
+	}
 	for st, want := range map[uint32]bool{0: false, sourceMonitor: false, sourceWindow: true, 4: true} {
 		if got := isWindowOrRegion(st); got != want {
 			t.Errorf("isWindowOrRegion(%d) = %v, want %v", st, got, want)
 		}
+	}
+}
+
+// TestSourceWatchLostSignals needs GStreamer: a source that stops sending new
+// frames after a format change ends up on the lost channel.
+func TestSourceWatchLostSignals(t *testing.T) {
+	p, err := startScreenPipeline("videotestsrc is-live=true num-buffers=1 name=src ! identity name=enc ! appsink name=out sync=false", true)
+	if err != nil {
+		t.Skip(err)
+	}
+	defer p.Stop()
+	if p.Lost() == nil {
+		t.Fatal("no lost channel for a watched source")
+	}
+	time.Sleep(300 * time.Millisecond) // the single frame has passed
+	p.watch.mu.Lock()
+	p.watch.waitSince = time.Now().Add(-time.Hour) // as if a format change went unanswered
+	p.watch.attempts = maxReconnects
+	p.watch.mu.Unlock()
+	select {
+	case <-p.Lost():
+	case <-time.After(5 * time.Second):
+		t.Fatal("watch never reported the source lost")
 	}
 }

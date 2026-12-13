@@ -18,6 +18,7 @@ Everything is one `main` package without subpackages.
 | `castv2.go` | Cast v2 control channel (TLS, protobuf framing, JSON payloads) |
 | `session.go`, `sender.go`, `source.go`, `vui.go` | Chromecast mirroring: portal, GStreamer pipelines, Cast Streaming RTP |
 | `portal.go`, `audio.go` | ScreenCast portal, PipeWire sound routing |
+| `hyprland.go` | Hyprland event socket: finds the shared window and reports when it closes |
 | `airplay.go` | AirPlay mirroring through the control socket of doubletake |
 | `queue.go`, `media.go`, `music.go` | Files, links and queues on the media player of the receiver |
 | `convert.go`, `remux.go`, `thumbs.go` | GPU conversion, MKV remuxing, thumbnails |

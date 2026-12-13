@@ -179,7 +179,7 @@ func (c cleanups) run() {
 }
 
 // run casts until stopped or until something breaks, and returns an error
-// code for the plugin ("" when the user stopped it).
+// code for the plugin ("" when the user stopped it or the shared source went away).
 func (s *session) run() (code string, err error) {
 	defer close(s.done)
 	defer s.cancel() // also when the device ends the session
@@ -276,7 +276,15 @@ func (s *session) run() (code string, err error) {
 		}
 	}()
 
-	vpipe, err := startScreenPipeline(s.videoPipeline(portal, video.codec))
+	var windowClosed <-chan struct{}
+	debugf("portal stream: %dx%d, source type %d", portal.width, portal.height, portal.sourceType)
+	if portal.sourceType == sourceWindow {
+		var stopWatch func()
+		windowClosed, stopWatch = watchHyprlandWindow(portal.width, portal.height)
+		undo.add(stopWatch)
+	}
+
+	vpipe, err := startScreenPipeline(s.videoPipeline(portal, video.codec), reconnectsBounded(portal.sourceType))
 	if err != nil {
 		return stopped("pipelineFailed", err)
 	}
@@ -339,6 +347,13 @@ func (s *session) run() (code string, err error) {
 		return "", nil
 	case reason := <-ended:
 		return stopped(reason, errors.New("the receiver ended the session"))
+	case <-portal.closed:
+		debugf("the portal closed the screen cast session")
+		return "", nil
+	case <-windowClosed:
+		return "", nil
+	case <-vpipe.Lost():
+		return "", nil
 	case msg := <-vpipe.failed:
 		return stopped("pipelineFailed", errors.New(msg))
 	case msg := <-audioFailed:

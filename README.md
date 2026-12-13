@@ -170,13 +170,16 @@ On NixOS it only lists the missing packages, because the module above already in
 
 cast-helper talks to the cast devices on your network. 
 Beyond that it contacts any server that hosts a file you want to cast when a link is provided, and youtube.com to control the YouTube app on the cast device when a YouTube link is provided.
-It never sends your files to the internet and opens no other connections.
+It never sends your files to the internet.
+It also talks to the portal of your desktop over D-Bus to pick what to share, and, when you cast a window on Hyprland, to Hyprland on your computer to notice when that window closes.
+It opens no other connections.
 Your files are served to the cast device and nothing else.
 
 | Path | Description |
 |---|---|
 | `~/.cache/dms/cast` | Converted files while they are playing, thumbnails, the log |
 | `~/.local/share/dms/cast` | AirPlay pairings, a downloaded cast-helper or doubletake |
+| `$XDG_RUNTIME_DIR/hypr/<signature>/` | Hyprland's own sockets, read and written (window list and close events) during a window cast, nothing is created there |
 | `$XDG_RUNTIME_DIR` | `cast-helper.sock` and `cast-helper.lock`, and `dms-cast/` during an AirPlay cast |
 
 ## Issues and questions

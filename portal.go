@@ -30,6 +30,7 @@ type portalSession struct {
 	// portal omits it. Some portals offer windows although types asks for monitors.
 	sourceType uint32
 	fd         *os.File
+	closed     chan struct{} // closed when the portal ends the session, e.g. the shared window went away
 }
 
 func (p *portalSession) Close() {
@@ -42,6 +43,35 @@ func (p *portalSession) Close() {
 	p.conn.Close()
 }
 
+const sessionClosedSignal = "org.freedesktop.portal.Session.Closed"
+
+// watchClosed closes p.closed when the portal reports Session.Closed. The
+// portal sends it when it ends a session itself, as opposed to us closing it.
+func (p *portalSession) watchClosed() error {
+	if err := p.conn.AddMatchSignal(dbus.WithMatchObjectPath(p.session), dbus.WithMatchInterface("org.freedesktop.portal.Session"), dbus.WithMatchMember("Closed")); err != nil {
+		return err
+	}
+	ch := make(chan *dbus.Signal, 4)
+	p.conn.Signal(ch)
+	go p.closeOnSignal(ch)
+	return nil
+}
+
+// closeOnSignal closes p.closed on the session's Closed signal. It ends when
+// ch closes, which the connection does when it closes.
+func (p *portalSession) closeOnSignal(ch <-chan *dbus.Signal) {
+	for sig := range ch {
+		if isSessionClosed(sig, p.session) {
+			close(p.closed)
+			return
+		}
+	}
+}
+
+func isSessionClosed(sig *dbus.Signal, session dbus.ObjectPath) bool {
+	return sig != nil && sig.Path == session && sig.Name == sessionClosedSignal
+}
+
 // requestScreencast opens a ScreenCast portal session for one monitor with an
 // embedded cursor and returns it with the token that skips the share dialog
 // next time. Shows the dialog unless restoreToken is still valid.
@@ -50,7 +80,7 @@ func requestScreencast(ctx context.Context, restoreToken string) (*portalSession
 	if err != nil {
 		return nil, "", err
 	}
-	p := &portalSession{conn: conn}
+	p := &portalSession{conn: conn, closed: make(chan struct{})}
 	sender := strings.ReplaceAll(strings.TrimPrefix(conn.Names()[0], ":"), ".", "_")
 	portal := conn.Object(portalBus, portalPath)
 
@@ -68,6 +98,10 @@ func requestScreencast(ctx context.Context, restoreToken string) (*portalSession
 		return nil, "", errors.New("CreateSession: no session_handle")
 	}
 	p.session = dbus.ObjectPath(handle)
+	if err := p.watchClosed(); err != nil {
+		p.Close()
+		return nil, "", fmt.Errorf("watching the session: %w", err)
+	}
 
 	opts := map[string]dbus.Variant{
 		"handle_token": dbus.MakeVariant(token("req")),
