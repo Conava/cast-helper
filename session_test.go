@@ -38,7 +38,7 @@ func TestFitSize(t *testing.T) {
 func TestFitToScreenScalesAutoBitrate(t *testing.T) {
 	s := newSession(nil, device{}, castOptions{})
 	full := s.kbps
-	s.fitToScreen(1536, 960)
+	s.fitToScreen(1536, 960, sourceMonitor)
 	if s.encW != 1728 || s.encH != 1080 {
 		t.Fatalf("size = %dx%d", s.encW, s.encH)
 	}
@@ -49,7 +49,7 @@ func TestFitToScreenScalesAutoBitrate(t *testing.T) {
 
 func TestFitToScreenKeepsExplicitBitrate(t *testing.T) {
 	s := newSession(nil, device{}, castOptions{Kbps: 8000})
-	s.fitToScreen(1536, 960)
+	s.fitToScreen(1536, 960, sourceMonitor)
 	if s.kbps != 8000 {
 		t.Errorf("kbps = %d, want 8000", s.kbps)
 	}
@@ -59,20 +59,34 @@ func TestFitToScreenKeepsExplicitBitrate(t *testing.T) {
 // the client's request alone.
 func TestFitToScreenLeavesRequestedOptions(t *testing.T) {
 	s := newSession(nil, device{}, castOptions{})
-	s.fitToScreen(1536, 960)
+	s.fitToScreen(1536, 960, sourceMonitor)
 	if s.opts.Width != 1920 || s.opts.Height != 1080 || s.opts.Kbps != 0 {
 		t.Errorf("opts = %dx%d %d kbps, want the request 1920x1080 and auto", s.opts.Width, s.opts.Height, s.opts.Kbps)
 	}
 	next := newSession(nil, device{}, s.opts)
-	next.fitToScreen(2560, 1440)
+	next.fitToScreen(2560, 1440, sourceMonitor)
 	if next.encW != 1920 || next.encH != 1080 || next.kbps != autoKbps(1920, 1080, 30) {
 		t.Errorf("next = %dx%d %d kbps", next.encW, next.encH, next.kbps)
 	}
 }
 
+// A window changes shape after the cast starts, so its encode size stays the
+// whole box and every frame is letterboxed into it.
+func TestWindowSourceEncodesAtTheBox(t *testing.T) {
+	s := newSession(nil, device{}, castOptions{})
+	s.fitToScreen(1901, 2076, sourceWindow)
+	if s.encW != 1920 || s.encH != 1080 || s.kbps != autoKbps(1920, 1080, 30) {
+		t.Errorf("window = %dx%d %d kbps, want the box 1920x1080", s.encW, s.encH, s.kbps)
+	}
+	s.fitToScreen(1536, 960, sourceMonitor)
+	if s.encW != 1728 || s.encH != 1080 {
+		t.Errorf("monitor = %dx%d, want it fitted to 1728x1080", s.encW, s.encH)
+	}
+}
+
 func TestVideoOfferUsesFittedSize(t *testing.T) {
 	s := newSession(nil, device{}, castOptions{})
-	s.fitToScreen(1536, 960)
+	s.fitToScreen(1536, 960, sourceMonitor)
 	o := s.videoOffer("h264", 1, 101, 7, newKeys())
 	res := o["resolutions"].([]any)[0].(map[string]int)
 	if res["width"] != 1728 || res["height"] != 1080 {
@@ -93,7 +107,7 @@ func TestVideoPipelineBorders(t *testing.T) {
 	if got := s.videoPipeline(p, "h264"); !strings.Contains(got, letterboxed) {
 		t.Errorf("unknown screen size should letterbox on an RGB surface: %s", got)
 	}
-	s.fitToScreen(1536, 960)
+	s.fitToScreen(1536, 960, sourceMonitor)
 	for _, st := range []uint32{0, sourceMonitor} {
 		p.sourceType = st
 		got := s.videoPipeline(p, "h264")
@@ -102,9 +116,11 @@ func TestVideoPipelineBorders(t *testing.T) {
 			t.Errorf("monitor pipeline (source type %d) = %s", st, got)
 		}
 	}
-	p.sourceType = 2 // a window
-	if got := s.videoPipeline(p, "h264"); !strings.Contains(got, letterboxed+"width=1728,height=1080") {
-		t.Errorf("window pipeline should letterbox into the offered size: %s", got)
+	w := newSession(nil, device{}, castOptions{})
+	p.sourceType = sourceWindow
+	w.fitToScreen(1901, 2076, p.sourceType)
+	if got := w.videoPipeline(p, "h264"); !strings.Contains(got, letterboxed+"width=1920,height=1080") {
+		t.Errorf("window pipeline should letterbox into the whole box: %s", got)
 	}
 }
 

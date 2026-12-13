@@ -69,7 +69,7 @@ A client that offers an install button should open a terminal with it.
 {"cmd": "hello", "client": "dplayer", "name": "Dux Player"}   // 2: names this client for session.owner
 {"cmd": "check"}
 {"cmd": "discover", "on": true}                                // while a device list is on screen
-{"cmd": "start", "device": "<id>", "audio": "tv|both|local", "width": 1920, "height": 1080 /* box the picture fits in, keeps the screen aspect */, "fps": 30,
+{"cmd": "start", "device": "<id>", "audio": "tv|both|local", "width": 1920, "height": 1080 /* box the picture fits in; a monitor cast shrinks to the screen's aspect, a window or region is letterboxed into the whole box */, "fps": 30,
  "kbps": 0 /* auto */, "codec": "auto|h264|hevc", "delay": 200, "restoreToken": "…",
  "protocol": "chromecast|airplay" /* where a device has both */, "airplayPorts": "47840-47849"}
 {"cmd": "pair", "pin": "1234"}                                 // AirPlay PIN or password

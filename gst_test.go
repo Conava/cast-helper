@@ -300,3 +300,11 @@ func TestFailedStartReleasesWatch(t *testing.T) {
 		t.Errorf("%d source watches registered after a failed start, want %d", got, before)
 	}
 }
+
+func TestIsWindowOrRegion(t *testing.T) {
+	for st, want := range map[uint32]bool{0: false, sourceMonitor: false, sourceWindow: true, 4: true} {
+		if got := isWindowOrRegion(st); got != want {
+			t.Errorf("isWindowOrRegion(%d) = %v, want %v", st, got, want)
+		}
+	}
+}

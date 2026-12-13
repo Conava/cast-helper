@@ -26,7 +26,7 @@ type portalSession struct {
 	node    uint32
 	width   int // size of the shared monitor or window from the Start response, 0 when the portal omits it
 	height  int
-	// What was picked: sourceMonitor, a window (2) or a region (4), 0 when the
+	// What was picked: sourceMonitor, sourceWindow or a region (4), 0 when the
 	// portal omits it. Some portals offer windows although types asks for monitors.
 	sourceType uint32
 	fd         *os.File
@@ -133,8 +133,11 @@ func streamSize(stream []any) (w, h int) {
 	return int(sw), int(sh)
 }
 
-// The "source_type" of a shared monitor.
-const sourceMonitor = 1
+// The "source_type" of a shared monitor and of a shared window.
+const (
+	sourceMonitor = 1
+	sourceWindow  = 2
+)
 
 // streamSourceType reads the "source_type" (u) entry of a stream's properties.
 func streamSourceType(stream []any) uint32 {

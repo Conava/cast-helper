@@ -54,13 +54,16 @@ func fitSize(boxW, boxH, srcW, srcH int) (w, h int) {
 	return max(2, w&^1), max(2, h&^1)
 }
 
-// fitToScreen shrinks the encode size to the screen's aspect ratio, so the
+// fitToScreen shrinks the encode size to a monitor's aspect ratio, so the
 // picture needs no borders: where the encoder surface is padded, AMD's Mesa
-// leaves it zeroed, and zeroed NV12 shows as green. s.opts stays the client's
-// request, because a device switch builds the next session from it. It runs
-// on the run goroutine before anything reads encW, encH or kbps.
-func (s *session) fitToScreen(srcW, srcH int) {
-	if srcW <= 0 || srcH <= 0 {
+// leaves it zeroed, and zeroed NV12 shows as green. A window keeps the whole
+// box instead: it changes shape while it is cast, and a size fitted to its
+// first shape would shrink the picture for every later one. A region is
+// letterboxed the same way. s.opts stays the client's request, because a
+// device switch builds the next session from it. It runs on the run goroutine
+// before anything reads encW, encH or kbps.
+func (s *session) fitToScreen(srcW, srcH int, sourceType uint32) {
+	if srcW <= 0 || srcH <= 0 || isWindowOrRegion(sourceType) {
 		return
 	}
 	s.encW, s.encH = fitSize(s.opts.Width, s.opts.Height, srcW, srcH)
@@ -213,7 +216,7 @@ func (s *session) run() (code string, err error) {
 		return stopped("portalDenied", err)
 	}
 	undo.add(portal.Close)
-	s.fitToScreen(portal.width, portal.height)
+	s.fitToScreen(portal.width, portal.height, portal.sourceType)
 	if token != "" && token != s.opts.RestoreToken {
 		s.h.emit(map[string]any{"event": "restoreToken", "token": token})
 		s.h.mu.Lock()
@@ -591,7 +594,7 @@ func (s *session) negotiate(cast *castConn, transport string, codecs []string) (
 	return audio, video, conn, nil
 }
 
-// videoOffer describes one offered video stream at the fitted encode size.
+// videoOffer describes one offered video stream at the encode size.
 func (s *session) videoOffer(codec string, index, payloadType int, ssrc uint32, k keys) map[string]any {
 	return map[string]any{
 		"index": index, "type": "video_source", "codecName": codec, "channels": 1,
@@ -620,7 +623,7 @@ func (s *session) videoPipeline(portal *portalSession, codec string) string {
 	// size the aspect is unknown, so both are letterboxed into the encode size.
 	// The borders are drawn on an RGB surface, where the zeroes AMD's Mesa
 	// leaves there are black rather than green.
-	if !s.fitted || (portal.sourceType != 0 && portal.sourceType != sourceMonitor) {
+	if !s.fitted {
 		scale = letterbox(postproc, s.encW, s.encH) + " ! " + raw
 	}
 	// provide-clock=false: see startScreenPipeline.

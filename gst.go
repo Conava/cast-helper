@@ -381,3 +381,10 @@ func hasElement(name string) bool {
 	gstObjectUnref(f)
 	return true
 }
+
+// isWindowOrRegion reports whether the portal source type is a window or a
+// region, which are letterboxed into the full box instead of being fitted to
+// the screen's aspect ratio.
+func isWindowOrRegion(sourceType uint32) bool {
+	return sourceType != 0 && sourceType != sourceMonitor
+}
