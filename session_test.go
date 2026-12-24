@@ -1,7 +1,9 @@
 package main
 
 import (
+	"errors"
 	"fmt"
+	"regexp"
 	"slices"
 	"strings"
 	"testing"
@@ -104,15 +106,16 @@ func TestVideoOfferUsesFittedSize(t *testing.T) {
 func TestVideoPipelineBorders(t *testing.T) {
 	p := &portalSession{}
 	s := newSession(nil, device{}, castOptions{})
-	letterboxed := "add-borders=true ! video/x-raw(memory:VAMemory),format=BGRx,"
-	if got := s.videoPipeline(p, "h264"); !strings.Contains(got, letterboxed) {
+	// Borders are only black on an RGB surface; which RGB format depends on the GPU.
+	letterboxed := regexp.MustCompile(`add-borders=true ! video/x-raw\(memory:VAMemory\),format=(BGRx|BGRA),width=1920,height=1080,`)
+	if got := s.videoPipeline(p, "h264"); !letterboxed.MatchString(got) {
 		t.Errorf("unknown screen size should letterbox on an RGB surface: %s", got)
 	}
 	s.fitToScreen(1536, 960, sourceMonitor)
 	for _, st := range []uint32{0, sourceMonitor} {
 		p.sourceType = st
 		got := s.videoPipeline(p, "h264")
-		if strings.Contains(got, "add-borders=true") || strings.Contains(got, "BGRx") ||
+		if strings.Contains(got, "add-borders=true") || strings.Contains(got, "format=BGR") ||
 			!strings.Contains(got, "width=1728,height=1080") || !strings.Contains(got, fmt.Sprintf("bitrate=%d", s.kbps)) {
 			t.Errorf("monitor pipeline (source type %d) = %s", st, got)
 		}
@@ -120,7 +123,7 @@ func TestVideoPipelineBorders(t *testing.T) {
 	w := newSession(nil, device{}, castOptions{})
 	p.sourceType = sourceWindow
 	w.fitToScreen(1901, 2076, p.sourceType)
-	if got := w.videoPipeline(p, "h264"); !strings.Contains(got, letterboxed+"width=1920,height=1080") {
+	if got := w.videoPipeline(p, "h264"); !letterboxed.MatchString(got) {
 		t.Errorf("window pipeline should letterbox into the whole box: %s", got)
 	}
 }
@@ -171,5 +174,103 @@ func TestStreamSize(t *testing.T) {
 	}
 	if w, h := streamSize([]any{uint32(7)}); w != 0 || h != 0 {
 		t.Errorf("no properties: got %dx%d", w, h)
+	}
+}
+
+func TestUnlistedBGRx(t *testing.T) {
+	for _, c := range []struct {
+		name, caps, modifier string
+		ok                   bool
+	}{
+		{"iHD", `video/x-raw(memory:DMABuf), format=(string)DMA_DRM, drm-format=(string){ NV12:0x0100000000000002, AR24:0x0100000000000002, XB24:0x0100000000000002 }; video/x-raw, format=(string){ NV12, BGRA, BGRx }`, ":0x0100000000000002", true},
+		{"linear", `video/x-raw(memory:DMABuf), drm-format=(string){ NV12, AR24, XB24 }`, "", true},
+		{"radeonsi", `video/x-raw(memory:DMABuf), drm-format=(string){ NV12, AR24, XB24, XR24 }`, "", false},
+		{"no DMA-BUF", `video/x-raw, format=(string){ NV12, BGRA, BGRx }`, "", false},
+	} {
+		if modifier, ok := unlistedBGRx(c.caps); modifier != c.modifier || ok != c.ok {
+			t.Errorf("%s: got %q, %v", c.name, modifier, ok)
+		}
+	}
+}
+
+func TestRelabelBGRx(t *testing.T) {
+	desc := newSession(nil, device{}, castOptions{}).videoPipeline(&portalSession{}, "h264")
+	got := relabelBGRx(desc, ":0x0100000000000002")
+	want := "drm-format=XR24:0x0100000000000002,pixel-aspect-ratio=1/1 ! capssetter caps=video/x-raw,drm-format=AR24:0x0100000000000002 ! "
+	if strings.Contains(got, captureCaps) || !strings.Contains(got, want) {
+		t.Errorf("pipeline = %s", got)
+	}
+}
+
+func TestLacksVABGRx(t *testing.T) {
+	const dmabuf = `video/x-raw(memory:DMABuf), drm-format=(string){ NV12, AR24, XB24 }; video/x-raw, format=(string){ NV12, BGRA, BGRx }`
+	for _, c := range []struct {
+		name, caps string
+		want       bool
+	}{
+		{"not listed for VAMemory", `video/x-raw(memory:VAMemory), width=(int)[ 1, 16384 ], format=(string){ NV12, RGBA, BGRA, RGBx }; ` + dmabuf, true},
+		{"listed for VAMemory", `video/x-raw(memory:VAMemory), width=(int)[ 1, 16384 ], format=(string){ NV12, BGRA, BGRx }; ` + dmabuf, false},
+		{"listed in a later VAMemory structure", `video/x-raw(memory:VAMemory), format=(string)NV12; video/x-raw(memory:VAMemory), format=(string)BGRx`, false},
+		{"no VAMemory caps", dmabuf, false},
+		{"no element", "", false},
+	} {
+		if got := lacksVABGRx(c.caps); got != c.want {
+			t.Errorf("%s: got %v", c.name, got)
+		}
+	}
+}
+
+func TestRetryRelabelled(t *testing.T) {
+	refused := errors.New("pipeline refused to start: stream error: no more input formats; Internal data stream error.")
+	second := errors.New("pipeline refused to start: second")
+	desc := newSession(nil, device{}, castOptions{}).videoPipeline(&portalSession{}, "h264")
+	for _, c := range []struct {
+		name                 string
+		first                error
+		unlisted, capssetter bool
+		retryErr             error
+		retried              bool
+		code                 string
+		causes               []error
+	}{
+		{"GPU that lists BGRx", refused, false, true, nil, false, "pipelineFailed", []error{refused}},
+		{"parse error", errors.New(`parse: no element "vah264enc"`), true, true, nil, false, "pipelineFailed", nil},
+		{"dead portal stream", errors.New("pipeline refused to start: stream error: target not found"), true, true, nil, false, "pipelineFailed", nil},
+		{"failure without a reason", errors.New("pipeline refused to start"), true, false, nil, false, "pipelineFailed", nil},
+		{"no capssetter", refused, true, false, nil, false, "missingDependency", nil},
+		{"retry works", refused, true, true, nil, true, "", nil},
+		{"retry fails too", refused, true, true, second, true, "pipelineFailed", []error{refused, second}},
+	} {
+		var started []string
+		p, code, err := retryRelabelled(c.first, desc, ":0x1", c.unlisted, c.capssetter, func(d string) (*gstPipeline, error) {
+			started = append(started, d)
+			if c.retryErr != nil {
+				return nil, c.retryErr
+			}
+			return &gstPipeline{}, nil
+		})
+		var want []string
+		if c.retried {
+			want = []string{relabelBGRx(desc, ":0x1")}
+		}
+		if !slices.Equal(started, want) || code != c.code || (p != nil) != (c.code == "") || (err == nil) != (c.code == "") {
+			t.Errorf("%s: started %d, pipeline %v, code %q, err %v", c.name, len(started), p != nil, code, err)
+		}
+		for _, cause := range c.causes {
+			if !errors.Is(err, cause) {
+				t.Errorf("%s: %v lost %v", c.name, err, cause)
+			}
+		}
+		var missing *missingError
+		switch {
+		case c.code == "missingDependency":
+			if !errors.As(err, &missing) || !slices.Equal(missing.missing, []string{"gst-plugins-good"}) {
+				t.Errorf("%s: err %v", c.name, err)
+			}
+		case c.code == "pipelineFailed" && c.causes == nil:
+			if err != c.first {
+				t.Errorf("%s: err %v, want the first one unchanged", c.name, err)
+			}
+		}
 	}
 }

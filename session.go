@@ -10,6 +10,7 @@ import (
 	"log"
 	"net"
 	"path/filepath"
+	"regexp"
 	"strconv"
 	"strings"
 	"sync"
@@ -284,9 +285,9 @@ func (s *session) run() (code string, err error) {
 		undo.add(stopWatch)
 	}
 
-	vpipe, err := startScreenPipeline(s.videoPipeline(portal, video.codec), reconnectsBounded(portal.sourceType))
+	vpipe, code, err := s.startVideo(portal, video.codec)
 	if err != nil {
-		return stopped("pipelineFailed", err)
+		return stopped(code, err)
 	}
 	undo.add(vpipe.Stop)
 	video.keyframe = vpipe.KeyFrame
@@ -623,6 +624,89 @@ func (s *session) videoOffer(codec string, index, payloadType int, ssrc uint32, 
 	}
 }
 
+// startVideo starts the screen pipeline. Intel's iHD driver leaves BGRx out of
+// the surface formats it lists, so vapostproc refuses BGRx DMA-BUFs, and niri
+// up to 26.04 shares a monitor as nothing else. When the format negotiation
+// fails on such a driver, a second pipeline passes the frames on as BGRA, which
+// has the same layout. code is the error code that goes with err.
+func (s *session) startVideo(portal *portalSession, codec string) (p *gstPipeline, code string, err error) {
+	desc, bounded := s.videoPipeline(portal, codec), reconnectsBounded(portal.sourceType)
+	start := func(desc string) (*gstPipeline, error) { return startScreenPipeline(desc, bounded) }
+	if p, err = start(desc); err == nil {
+		return p, "", nil
+	}
+	if s.ctx.Err() != nil {
+		return nil, "pipelineFailed", err
+	}
+	postproc, _, _ := vaElements(codec)
+	modifier, unlisted := unlistedBGRx(sinkTemplateCaps(postproc))
+	return retryRelabelled(err, desc, modifier, unlisted, hasElement("capssetter"), start)
+}
+
+// formatRefused is PipeWire's error when two sides of a link share no format.
+const formatRefused = "no more input formats"
+
+// retryRelabelled follows up the failed start of desc. unlisted and modifier
+// come from unlistedBGRx, capssetter says whether that element is installed.
+func retryRelabelled(first error, desc, modifier string, unlisted, capssetter bool,
+	start func(string) (*gstPipeline, error)) (*gstPipeline, string, error) {
+	if !unlisted || !strings.Contains(first.Error(), formatRefused) {
+		return nil, "pipelineFailed", first
+	}
+	if !capssetter {
+		log.Print(first)
+		return nil, "missingDependency", &missingError{"mirroring", []string{"gst-plugins-good"}}
+	}
+	log.Printf("%v, retrying with BGRx frames passed on as BGRA", first)
+	p, err := start(relabelBGRx(desc, modifier))
+	if err != nil {
+		return nil, "pipelineFailed", fmt.Errorf("%w, then with BGRx passed on as BGRA: %w", first, err)
+	}
+	return p, "", nil
+}
+
+// captureCaps is what the normal pipeline takes from pipewiresrc.
+const captureCaps = "video/x-raw(ANY),pixel-aspect-ratio=1/1"
+
+var (
+	drmBGR   = regexp.MustCompile(`\b(AR24|XR24)\b(:0x[0-9a-f]+)?`)
+	bgrxWord = regexp.MustCompile(`\bBGRx\b`)
+)
+
+// unlistedBGRx reports whether vapostproc's sink caps take DMA-BUFs in BGRA but
+// not in BGRx, and returns the modifier suffix of BGRA ("" is linear).
+func unlistedBGRx(caps string) (modifier string, ok bool) {
+	for _, m := range drmBGR.FindAllStringSubmatch(caps, -1) {
+		if m[1] == "XR24" {
+			return "", false
+		}
+		modifier, ok = m[2], true
+	}
+	return modifier, ok
+}
+
+// lacksVABGRx reports whether vapostproc's caps list formats for VAMemory and
+// BGRx is not one of them.
+func lacksVABGRx(caps string) bool {
+	lacks := false
+	for _, structure := range strings.Split(caps, ";") {
+		if strings.HasPrefix(strings.TrimSpace(structure), "video/x-raw(memory:VAMemory)") {
+			if bgrxWord.MatchString(structure) {
+				return false
+			}
+			lacks = true
+		}
+	}
+	return lacks
+}
+
+// relabelBGRx makes a screen pipeline take BGRx DMA-BUFs with this modifier and
+// hand them on as BGRA.
+func relabelBGRx(desc, modifier string) string {
+	return strings.Replace(desc, captureCaps, "video/x-raw(memory:DMABuf),format=DMA_DRM,drm-format=XR24"+modifier+
+		",pixel-aspect-ratio=1/1 ! capssetter caps=video/x-raw,drm-format=AR24"+modifier, 1)
+}
+
 func (s *session) videoPipeline(portal *portalSession, codec string) string {
 	o := s.opts
 	postproc, enc, _ := vaElements(codec)
@@ -642,18 +726,22 @@ func (s *session) videoPipeline(portal *portalSession, codec string) string {
 		scale = letterbox(postproc, s.encW, s.encH) + " ! " + raw
 	}
 	return fmt.Sprintf("pipewiresrc name=src fd=%d path=%d do-timestamp=true keepalive-time=%d ! "+
-		"video/x-raw(ANY),pixel-aspect-ratio=1/1 ! %s ! videorate skip-to-first=true ! %s,framerate=%d/1 ! "+
+		"%s ! %s ! videorate skip-to-first=true ! %s,framerate=%d/1 ! "+
 		"queue max-size-buffers=1 max-size-bytes=0 max-size-time=0 leaky=downstream ! "+
 		"%s name=enc aud=true b-frames=0 key-int-max=%d rate-control=cbr bitrate=%d target-usage=4 ! %s,profile=main ! "+
 		"%s config-interval=-1 ! %s,stream-format=byte-stream,alignment=au ! appsink name=out sync=false max-buffers=4",
-		portal.fd.Fd(), portal.node, 1+999/o.FPS, scale, raw, o.FPS, enc, 2*o.FPS, s.kbps, caps, parse, caps)
+		portal.fd.Fd(), portal.node, 1+999/o.FPS, captureCaps, scale, raw, o.FPS, enc, 2*o.FPS, s.kbps, caps, parse, caps)
 }
 
 // letterbox scales into w x h at the input's aspect ratio, bordered on an RGB
 // surface. The caller converts to the encoder's format.
 func letterbox(postproc string, w, h int) string {
+	rgb := "BGRx"
+	if lacksVABGRx(sinkTemplateCaps(postproc)) {
+		rgb = "BGRA" // Intel, see startVideo
+	}
 	return fmt.Sprintf("%s disable-passthrough=true add-borders=true ! "+
-		"video/x-raw(memory:VAMemory),format=BGRx,width=%d,height=%d,pixel-aspect-ratio=1/1 ! %s", postproc, w, h, postproc)
+		"video/x-raw(memory:VAMemory),format=%s,width=%d,height=%d,pixel-aspect-ratio=1/1 ! %s", postproc, rgb, w, h, postproc)
 }
 
 // codecParameter describes a stream the way Chrome's mirroring does: Main

@@ -2,6 +2,7 @@ package main
 
 import (
 	"slices"
+	"strings"
 	"testing"
 	"time"
 	"unsafe"
@@ -107,11 +108,11 @@ func TestLetterboxStaysBlack(t *testing.T) {
 		letterbox(pp, w, h) + " ! video/x-raw(memory:VAMemory),format=NV12,width=1280,height=720 ! " +
 		pp + " ! video/x-raw,format=NV12,width=1280,height=720 ! identity name=enc ! appsink name=out sync=false max-buffers=2")
 	if err != nil {
-		t.Skip(err)
+		t.Fatal(err)
 	}
 	defer p.Stop()
 	if _, err := p.Pull(); err != nil {
-		t.Skip(err)
+		t.Fatal(err)
 	}
 	cf := gstBinGetByName(p.pipe, "cf")
 	defer gstObjectUnref(cf)
@@ -143,6 +144,35 @@ func TestLetterboxStaysBlack(t *testing.T) {
 		if tall && (side != black || top != white) || !tall && (side != white || top != black) {
 			t.Errorf("width=%s: side %v, top %v; want black borders %v around white %v", size, side, top, black, white)
 		}
+	}
+}
+
+// TestRefusedStartSaysWhy needs GStreamer: the reason on the bus belongs to the
+// error, because what follows a failed start depends on it.
+func TestRefusedStartSaysWhy(t *testing.T) {
+	if err := loadGst(); err != nil {
+		t.Skip(err)
+	}
+	p, err := startScreenPipeline("filesrc location=/nonexistent/none name=src ! identity name=enc ! appsink name=out", false)
+	if err == nil {
+		p.Stop()
+		t.Fatal("pipeline started")
+	}
+	if got := err.Error(); !strings.HasPrefix(got, "pipeline refused to start: Resource not found.") {
+		t.Errorf("err = %q", got)
+	}
+}
+
+// TestSinkTemplateCaps needs GStreamer.
+func TestSinkTemplateCaps(t *testing.T) {
+	if !hasElement("videoconvert") {
+		t.Skip("no videoconvert")
+	}
+	if got := sinkTemplateCaps("videoconvert"); !strings.HasPrefix(got, "video/x-raw") || !strings.Contains(got, "BGRx") {
+		t.Errorf("caps = %.200q", got)
+	}
+	if got := sinkTemplateCaps("nosuchelement"); got != "" {
+		t.Errorf("caps of a missing element = %q", got)
 	}
 }
 

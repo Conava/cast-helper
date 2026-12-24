@@ -29,6 +29,7 @@ A TV that speaks both Chromecast and AirPlay allows to select the connection pro
 
 cast-helper runs on Linux, on x86_64 and aarch64. 
 It finds devices through Avahi and uses GStreamer to encode and convert, and mirroring requires a GPU driver that can encode H.264 or HEVC through VA-API.
+Mirroring from niri on an Intel GPU also needs `gst-plugins-good` (`gstreamer1.0-plugins-good` on Debian and Ubuntu), which is listed as optional below.
 
 ### Arch Linux
 

@@ -4,6 +4,7 @@ import (
 	"fmt"
 	"io"
 	"log"
+	"strings"
 	"sync"
 	"sync/atomic"
 	"time"
@@ -41,6 +42,11 @@ var (
 	gstObjectUnref          func(obj uintptr)
 	gstUtilSetObjectArg     func(obj uintptr, name, value string)
 	gstElementFactoryFind   func(name string) uintptr
+	gstElementFactoryMake   func(factory string, name uintptr) uintptr
+	gstPadGetTemplateCaps   func(pad uintptr) uintptr
+	gstCapsToString         func(caps uintptr) *byte
+	gstFree                 func(p unsafe.Pointer) // g_free
+	gstErrorFree            func(gerr *gError)
 	gstAppSinkTryPullSample func(sink uintptr, timeout uint64) uintptr
 	gstAppSinkIsEOS         func(sink uintptr) bool
 	gstForceKeyUnit         func(runningTime uint64, allHeaders bool, count uint32) uintptr
@@ -70,7 +76,10 @@ var loadGst = sync.OnceValue(func() error {
 			"gst_buffer_get_size": &gstBufferGetSize, "gst_buffer_extract": &gstBufferExtract,
 			"gst_mini_object_unref": &gstMiniObjectUnref, "gst_object_unref": &gstObjectUnref,
 			"gst_util_set_object_arg":  &gstUtilSetObjectArg,
-			"gst_element_factory_find": &gstElementFactoryFind,
+			"gst_element_factory_find": &gstElementFactoryFind, "gst_element_factory_make": &gstElementFactoryMake,
+			"gst_pad_get_pad_template_caps": &gstPadGetTemplateCaps, "gst_caps_to_string": &gstCapsToString,
+			// From glib, a dependency of this library. The Nix package has no path to open glib by name.
+			"g_free": &gstFree, "g_error_free": &gstErrorFree,
 		},
 		"libgstapp-1.0.so.0": {
 			"gst_app_sink_try_pull_sample": &gstAppSinkTryPullSample, "gst_app_sink_is_eos": &gstAppSinkIsEOS,
@@ -152,11 +161,15 @@ func startPipeline(desc string, zeroBase, bounded bool) (*gstPipeline, error) {
 		}
 	}
 	if gstElementSetState(pipe, gstStatePlaying) == 0 {
+		reason := busErrors(pipe) // going to NULL flushes the bus
 		gstElementSetState(pipe, gstStateNull)
 		if p.watch != nil {
 			p.watch.close()
 		}
-		return nil, fmt.Errorf("pipeline refused to start")
+		if reason == "" {
+			return nil, fmt.Errorf("pipeline refused to start")
+		}
+		return nil, fmt.Errorf("pipeline refused to start: %s", reason)
 	}
 	go p.watchBus()
 	if p.watch != nil {
@@ -176,11 +189,36 @@ func (p *gstPipeline) watchBus() {
 	if gstMessageGetStructure(msg) == 0 {
 		return // EOS carries no structure
 	}
+	reason := errorMessage(msg)
+	log.Printf("pipeline error: %s", reason)
+	p.failed <- reason
+}
+
+// errorMessage is the text of an error message from the bus.
+func errorMessage(msg uintptr) string {
 	var gerr *gError
-	var debug uintptr
+	var debug *byte
 	gstMessageParseError(msg, unsafe.Pointer(&gerr), unsafe.Pointer(&debug))
-	log.Printf("pipeline error: %s", gerrorMessage(gerr))
-	p.failed <- gerrorMessage(gerr)
+	defer gstFree(unsafe.Pointer(debug))
+	if gerr != nil {
+		defer gstErrorFree(gerr)
+	}
+	return gerrorMessage(gerr)
+}
+
+// busErrors takes the errors waiting on a pipeline's bus, "" when there are none.
+func busErrors(pipe uintptr) string {
+	bus := gstElementGetBus(pipe)
+	defer gstObjectUnref(bus)
+	var reasons []string
+	for {
+		msg := gstBusTimedPopFiltered(bus, 0, gstMsgError)
+		if msg == 0 {
+			return strings.Join(reasons, "; ")
+		}
+		reasons = append(reasons, errorMessage(msg))
+		gstMiniObjectUnref(msg)
+	}
 }
 
 // Pull returns the next buffer from the appsink, one encoded frame or packet.
@@ -404,11 +442,19 @@ func gerrorMessage(gerr *gError) string {
 	if gerr == nil || gerr.message == nil {
 		return "unknown error"
 	}
+	return goString(gerr.message)
+}
+
+// goString copies a NUL-terminated C string.
+func goString(s *byte) string {
+	if s == nil {
+		return ""
+	}
 	n := 0
-	for *(*byte)(unsafe.Add(unsafe.Pointer(gerr.message), n)) != 0 {
+	for *(*byte)(unsafe.Add(unsafe.Pointer(s), n)) != 0 {
 		n++
 	}
-	return string(unsafe.Slice(gerr.message, n))
+	return string(unsafe.Slice(s, n))
 }
 
 // hasElement reports whether a GStreamer element is installed.
@@ -422,6 +468,29 @@ func hasElement(name string) bool {
 	}
 	gstObjectUnref(f)
 	return true
+}
+
+// sinkTemplateCaps describes what an element's sink pad can take, "" when the
+// element is missing.
+func sinkTemplateCaps(element string) string {
+	if loadGst() != nil {
+		return ""
+	}
+	el := gstElementFactoryMake(element, 0)
+	if el == 0 {
+		return ""
+	}
+	defer gstObjectUnref(el)
+	pad := gstElementGetStaticPad(el, "sink")
+	if pad == 0 {
+		return ""
+	}
+	defer gstObjectUnref(pad)
+	caps := gstPadGetTemplateCaps(pad)
+	defer gstMiniObjectUnref(caps)
+	s := gstCapsToString(caps)
+	defer gstFree(unsafe.Pointer(s))
+	return goString(s)
 }
 
 // isWindowOrRegion reports whether the portal source type is a window or a
