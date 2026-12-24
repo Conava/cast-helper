@@ -2,6 +2,7 @@ package main
 
 import (
 	"fmt"
+	"slices"
 	"strings"
 	"testing"
 
@@ -124,14 +125,29 @@ func TestVideoPipelineBorders(t *testing.T) {
 	}
 }
 
-// A renegotiation restarts PipeWire's clock, and a pipeline running on it
-// stalls; see startScreenPipeline.
-func TestVideoPipelineAvoidsPipeWireClock(t *testing.T) {
-	s := newSession(nil, device{}, castOptions{})
+// gst_parse_launch fails on a property the element doesn't have, and Debian 13
+// and Ubuntu 24.04 ship PipeWire 1.4 and 1.0.
+func TestPipeWireSourcesSuitOldPipeWire(t *testing.T) {
+	video := newSession(nil, device{}, castOptions{}).videoPipeline(&portalSession{}, "h264")
 	// name=src attaches startScreenPipeline's sourceWatch.
-	if got := s.videoPipeline(&portalSession{}, "h264"); !strings.Contains(got, "pipewiresrc name=src ") ||
-		!strings.Contains(got, "provide-clock=false") {
-		t.Errorf("pipeline = %s", got)
+	if !strings.HasPrefix(video, "pipewiresrc name=src ") {
+		t.Errorf("video pipeline = %s", video)
+	}
+	inPipeWire1_0 := []string{"name", "fd", "path", "do-timestamp", "keepalive-time", "stream-properties"}
+	for name, desc := range map[string]string{
+		"video": video, "audio both": audioPipelineFor("both"), "audio tv": audioPipelineFor("tv"),
+	} {
+		src, _, _ := strings.Cut(desc, " ! ")
+		fields := strings.Fields(src)
+		if fields[0] != "pipewiresrc" {
+			t.Errorf("%s: source = %s", name, src)
+			continue
+		}
+		for _, f := range fields[1:] {
+			if prop, _, _ := strings.Cut(f, "="); !slices.Contains(inPipeWire1_0, prop) {
+				t.Errorf("%s: %s may be missing from the pipewiresrc of PipeWire 1.0", name, prop)
+			}
+		}
 	}
 }
 

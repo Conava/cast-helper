@@ -22,6 +22,8 @@ var (
 	gstElementSetStartTime  func(el uintptr, t uint64)
 	gstElementSetBaseTime   func(el uintptr, t uint64)
 	gstElementSyncState     func(el uintptr) bool
+	gstPipelineUseClock     func(pipe, clock uintptr)
+	gstSystemClockObtain    func() uintptr
 	gstPadAddProbe          func(pad uintptr, mask uint32, cb, data, destroy uintptr) uint64
 	gstProbeInfoGetBuffer   func(info uintptr) uintptr
 	gstPadGetCurrentCaps    func(pad uintptr) uintptr
@@ -59,6 +61,7 @@ var loadGst = sync.OnceValue(func() error {
 			"gst_element_set_state": &gstElementSetState, "gst_element_get_static_pad": &gstElementGetStaticPad,
 			"gst_element_set_start_time": &gstElementSetStartTime, "gst_element_set_base_time": &gstElementSetBaseTime,
 			"gst_element_sync_state_with_parent": &gstElementSyncState, "gst_pad_add_probe": &gstPadAddProbe,
+			"gst_pipeline_use_clock": &gstPipelineUseClock, "gst_system_clock_obtain": &gstSystemClockObtain,
 			"gst_pad_probe_info_get_buffer": &gstProbeInfoGetBuffer, "gst_pad_get_current_caps": &gstPadGetCurrentCaps,
 			"gst_buffer_peek_memory": &gstBufferPeekMemory,
 			"gst_element_get_bus":    &gstElementGetBus, "gst_pad_send_event": &gstPadSendEvent,
@@ -114,10 +117,12 @@ func startGstPipeline(desc string) (*gstPipeline, error) {
 	return startPipeline(desc, false, false)
 }
 
-// startScreenPipeline: pipewiresrc must have provide-clock=false. PipeWire's
-// clock restarts near 0 on renegotiation (every window resize) and the live
-// source then stalls until it catches up. Base time 0 on the system clock makes
-// running time equal clock time, which is also how keepalive copies are stamped.
+// startScreenPipeline runs on the system clock instead of the one pipewiresrc
+// provides. PipeWire's clock restarts near 0 on renegotiation (every window
+// resize) and the live source then stalls until it catches up. Base time 0 on
+// the system clock makes running time equal clock time, which is also how
+// keepalive copies are stamped. The pipeline forces the clock because
+// pipewiresrc's provide-clock property only exists since PipeWire 1.6.
 func startScreenPipeline(desc string, bounded bool) (*gstPipeline, error) {
 	return startPipeline(desc, true, bounded)
 }
@@ -137,6 +142,9 @@ func startPipeline(desc string, zeroBase, bounded bool) (*gstPipeline, error) {
 		return nil, fmt.Errorf("pipeline needs elements named enc and out")
 	}
 	if zeroBase {
+		clock := gstSystemClockObtain()
+		gstPipelineUseClock(pipe, clock)
+		gstObjectUnref(clock)
 		gstElementSetStartTime(pipe, gstClockNone) // keeps PLAYING from picking its own base time
 		gstElementSetBaseTime(pipe, 0)
 		if src := gstBinGetByName(pipe, "src"); src != 0 {

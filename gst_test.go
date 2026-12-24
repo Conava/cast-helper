@@ -4,6 +4,7 @@ import (
 	"slices"
 	"testing"
 	"time"
+	"unsafe"
 
 	"github.com/ebitengine/purego"
 )
@@ -178,6 +179,41 @@ func TestScreenPipelineZeroBaseTime(t *testing.T) {
 	}
 	if getBase(plain.pipe) == 0 {
 		t.Error("plain pipeline base time is 0, so the check above proves nothing")
+	}
+}
+
+// TestScreenPipelineForcesSystemClock needs GStreamer. No element here provides
+// a clock, so both pipelines end up on the system clock; the flag tells whether
+// one that does, like pipewiresrc, could replace it.
+func TestScreenPipelineForcesSystemClock(t *testing.T) {
+	const desc = "videotestsrc is-live=true ! identity name=enc ! appsink name=out sync=false"
+	p, err := startScreenPipeline(desc, false)
+	if err != nil {
+		t.Skip(err)
+	}
+	defer p.Stop()
+	plain, err := startGstPipeline(desc)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer plain.Stop()
+	lib, err := purego.Dlopen("libgstreamer-1.0.so.0", purego.RTLD_NOW|purego.RTLD_GLOBAL)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var ref func(obj uintptr) unsafe.Pointer
+	purego.RegisterLibFunc(&ref, lib, "gst_object_ref")
+	fixedClock := func(pipe uintptr) bool {
+		const flagsOffset = 48         // GstObject.flags, in the public ABI for 64-bit
+		const fixedClockFlag = 1 << 19 // GST_PIPELINE_FLAG_FIXED_CLOCK
+		defer gstObjectUnref(pipe)
+		return *(*uint32)(unsafe.Add(ref(pipe), flagsOffset))&fixedClockFlag != 0
+	}
+	if !fixedClock(p.pipe) {
+		t.Error("the screen pipeline can switch to PipeWire's clock")
+	}
+	if fixedClock(plain.pipe) {
+		t.Error("a plain pipeline has a fixed clock, so the check above proves nothing")
 	}
 }
 
