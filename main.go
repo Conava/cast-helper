@@ -17,6 +17,7 @@ import (
 	"fmt"
 	"io"
 	"log"
+	"net"
 	"os"
 	"os/signal"
 	"path/filepath"
@@ -229,6 +230,12 @@ func runStdio() error {
 	return nil
 }
 
+// maxCommand is the longest command line: a queue of tens of thousands of files.
+const maxCommand = 16 << 20
+
+// maxLogged bounds how much of a command goes into the log.
+const maxLogged = 1 << 10
+
 // serveClient reads one client's commands until it disconnects.
 func (h *helper) serveClient(c *client, r io.Reader) {
 	h.stateMu.Lock()
@@ -238,20 +245,23 @@ func (h *helper) serveClient(c *client, r io.Reader) {
 	c.send(h.stateEvent())
 	h.stateMu.Unlock()
 	sc := bufio.NewScanner(r)
-	sc.Buffer(make([]byte, 64<<10), 1<<20)
+	sc.Buffer(make([]byte, 64<<10), maxCommand)
 	for sc.Scan() {
 		var cmd command
 		if err := json.Unmarshal(sc.Bytes(), &cmd); err != nil {
-			log.Printf("bad command %q: %v", sc.Text(), err)
+			log.Printf("bad command %.*q: %.*v", maxLogged, sc.Bytes(), maxLogged, err)
 			continue
 		}
 		// Bug reports include this log: pair carries a PIN, start the portal's restore token.
 		if cmd.Cmd == "pair" || cmd.Cmd == "start" {
 			debugf("command from %s: %s", cmp.Or(c.owner.ID, "client"), cmd.Cmd)
 		} else {
-			debugf("command from %s: %s", cmp.Or(c.owner.ID, "client"), sc.Bytes())
+			debugf("command from %s: %.*s", cmp.Or(c.owner.ID, "client"), maxLogged, sc.Bytes())
 		}
 		h.handle(cmd, c)
+	}
+	if err := sc.Err(); err != nil && !errors.Is(err, net.ErrClosed) {
+		log.Printf("reading commands from %s: %v", cmp.Or(c.owner.ID, "client"), err)
 	}
 	h.cmu.Lock()
 	delete(h.clients, c)
@@ -348,7 +358,7 @@ func (h *helper) handle(c command, from *client) {
 		debug.Store(c.On)
 		log.Printf("detailed logging: %v", c.On)
 	default:
-		log.Printf("unknown command %q", c.Cmd)
+		log.Printf("unknown command %.*q", maxLogged, c.Cmd)
 	}
 }
 

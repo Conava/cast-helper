@@ -2,6 +2,8 @@ package main
 
 import (
 	"bytes"
+	"io"
+	"log"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -206,5 +208,62 @@ func TestClientsGetStatesInOrder(t *testing.T) {
 				t.Fatalf("a client ended on an older state: %v", lines)
 			}
 		}
+	}
+}
+
+func TestLongCommandLines(t *testing.T) {
+	for name, c := range map[string]struct {
+		size     int
+		answered bool
+		logged   string
+	}{
+		"a queue of thousands of files is read": {4 << 20, true, ""},
+		"one past the limit is logged":          {17 << 20, false, "token too long"},
+	} {
+		t.Run(name, func(t *testing.T) {
+			logs := &syncBuffer{}
+			orig := log.Writer()
+			log.SetOutput(logs)
+			t.Cleanup(func() { log.SetOutput(orig) })
+			replies := &syncBuffer{}
+			long := `{"cmd":"hello","name":"` + strings.Repeat("x", c.size) + `"}`
+			in := io.MultiReader(strings.NewReader(long+"\n"), strings.NewReader(`{"cmd":"check"}`+"\n"))
+
+			newHelper().serveClient(newClient(replies, nil), in)
+
+			if got := strings.Contains(replies.String(), `"event":"check"`); got != c.answered {
+				t.Errorf("command after the long one answered: %v, want %v", got, c.answered)
+			}
+			if !strings.Contains(logs.String(), c.logged) {
+				t.Errorf("log %.300q lacks %q", logs.String(), c.logged)
+			}
+		})
+	}
+}
+
+// serve.log is kept for bug reports; one command must not fill it.
+func TestLongCommandsAreCutInTheLog(t *testing.T) {
+	was := debug.Load()
+	debug.Store(true)
+	t.Cleanup(func() { debug.Store(was) })
+	long := strings.Repeat("7", 1<<20)
+	for name, line := range map[string]string{
+		"bad JSON":        `{"cmd":` + long,
+		"number overflow": `{"index":` + long + `}`,
+		"valid command":   `{"cmd":"hello","name":"` + long + `"}`,
+		"unknown command": `{"cmd":"` + long + `"}`,
+	} {
+		t.Run(name, func(t *testing.T) {
+			logs := &syncBuffer{}
+			orig := log.Writer()
+			log.SetOutput(logs)
+			t.Cleanup(func() { log.SetOutput(orig) })
+
+			newHelper().serveClient(newClient(io.Discard, nil), strings.NewReader(line+"\n"))
+
+			if got := logs.String(); got == "" || len(got) > 4<<10 {
+				t.Errorf("logged %d bytes: %.200q", len(got), got)
+			}
+		})
 	}
 }

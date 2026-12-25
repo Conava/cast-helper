@@ -34,6 +34,7 @@ Every following `state` event shows the session moving from `starting` to `casti
 - `cast-helper attach`: what a client runs. It connects its stdin and stdout to the shared helper on `$XDG_RUNTIME_DIR/cast-helper.sock` and starts `cast-helper serve` first if none is running. It exits with 0 when its stdin closes and with 1 when the helper is gone. Clients can also connect to the socket directly.
 - Shared helper: sends every client a `state` event right after it connects, then one on every change. A cast keeps running when the client that started it disconnects. The helper exits a few seconds after the last client is gone and nothing is casting.
 - Plain `cast-helper`: speaks the same protocol on its own stdin and stdout for a single client, and stops its cast when stdin closes.
+- A command line can be up to 16 MiB. A longer one ends the connection.
 - Replies to `check`, `thumbnail` and `playlist`, and errors about the command itself (`busy`, `unsupportedLink`), only go to the client that sent the command. Everything else goes to all clients.
 
 ## Versions
