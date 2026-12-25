@@ -1,11 +1,17 @@
 package main
 
 import (
+	"context"
+	"errors"
 	"fmt"
 	"os"
+	"path/filepath"
+	"regexp"
+	"slices"
 	"strconv"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/godbus/dbus/v5"
 )
@@ -209,5 +215,220 @@ func TestStreamSize(t *testing.T) {
 	}
 	if w, h := streamSize([]any{uint32(7)}); w != 0 || h != 0 {
 		t.Errorf("no properties: got %dx%d", w, h)
+	}
+}
+
+// fakeEncoders replaces this machine's GStreamer elements and the test encode.
+// failing names the encoder that fails it. tested receives each one tested.
+func fakeEncoders(t *testing.T, failing string, elements ...string) (tested *[]string) {
+	set(t, &pickEncoder, func(codec string) (videoEncoder, bool) {
+		return chooseEncoder(codec, nil, func(n string) bool { return slices.Contains(elements, n) }, 28)
+	})
+	set(t, &encoderTests, map[string]error{})
+	tested = new([]string)
+	set(t, &testEncode, func(desc string, _ time.Duration) error {
+		name := regexp.MustCompile(`(\w+) name=enc`).FindStringSubmatch(desc)[1]
+		*tested = append(*tested, name)
+		if name == failing {
+			return errors.New("no device")
+		}
+		return nil
+	})
+	captureLog(t)
+	return tested
+}
+
+func TestOfferHasOnlyWorkingEncoders(t *testing.T) {
+	va, nv := []string{"vapostproc", "vah264enc", "vah265enc"}, []string{"nvh264enc", "nvh265enc"}
+	for _, c := range []struct {
+		name, codec, failing string
+		elements             []string
+		want, tested         []string
+		err                  string
+	}{
+		{"NVENC, HEVC preferred", "auto", "", nv, []string{"hevc", "h264"}, []string{"nvh265enc", "nvh264enc"}, ""},
+		{"HEVC fails its test", "auto", "nvh265enc", nv, []string{"h264"}, []string{"nvh265enc", "nvh264enc"}, ""},
+		{"the only codec asked for fails its test", "h264", "nvh264enc", nv, nil, []string{"nvh264enc"},
+			"no working encoder for h264: nvh264enc failed its test: no device"},
+		{"no encoder", "auto", "", nil, nil, nil, "no working encoder for hevc or h264"},
+		{"VA-API needs no test", "auto", "", slices.Concat(va, nv), []string{"hevc", "h264"}, nil, ""},
+		{"NVENC adds nothing to VA-API", "auto", "", []string{"vapostproc", "vah264enc", "nvh265enc"}, []string{"h264"}, nil, ""},
+		{"unless HEVC is asked for", "hevc", "", []string{"vapostproc", "vah264enc", "nvh265enc"}, []string{"hevc"}, []string{"nvh265enc"}, ""},
+	} {
+		t.Run(c.name, func(t *testing.T) {
+			tested := fakeEncoders(t, c.failing, c.elements...)
+			got, err := newSession(nil, device{}, castOptions{Codec: c.codec}).videoCodecs()
+			if text := errText(err); text != c.err {
+				t.Errorf("error %q, want %q", text, c.err)
+			}
+			if !slices.Equal(got, c.want) || !slices.Equal(*tested, c.tested) {
+				t.Errorf("offers %v after testing %v, want %v after %v", got, *tested, c.want, c.tested)
+			}
+		})
+	}
+}
+
+func errText(err error) string {
+	if err == nil {
+		return ""
+	}
+	return err.Error()
+}
+
+// started is a pipeline startScreen asked for.
+type started struct {
+	desc    string
+	bounded bool
+}
+
+// failStarts records the pipelines instead of starting them. Each one fails.
+func failStarts(t *testing.T) *[]started {
+	all := new([]started)
+	set(t, &startScreenCast, func(desc string, bounded bool) (*gstPipeline, error) {
+		*all = append(*all, started{desc, bounded})
+		return nil, fmt.Errorf("start %d failed", len(*all))
+	})
+	return all
+}
+
+func TestVAAPIStartsAsBefore(t *testing.T) {
+	tested := fakeEncoders(t, "", "vapostproc", "vah264enc", "vah265enc")
+	logged := captureLog(t)
+	for _, sourceType := range []uint32{sourceMonitor, sourceWindow} {
+		starts := failStarts(t)
+		s := newSession(nil, device{}, castOptions{})
+		if _, err := s.videoCodecs(); err != nil {
+			t.Fatal(err)
+		}
+		portal := &portalSession{fd: os.Stdin, node: 7, sourceType: sourceType}
+		_, err := s.startScreen(t.Context(), portal, "hevc")
+		if errText(err) != "start 1 failed" {
+			t.Errorf("got %v, want the error as it is", err)
+		}
+		if want := []started{{s.videoPipeline(portal, "hevc"), sourceType == sourceWindow}}; !slices.Equal(*starts, want) {
+			t.Errorf("started %v\nwant %v", *starts, want)
+		}
+	}
+	if len(*tested) > 0 {
+		t.Errorf("tested %v", *tested)
+	}
+	if want := regexp.MustCompile(`encoder: vah265enc \(vaapi\), GStreamer \d+\.\d+\.\d+\n`); !want.MatchString(logged.String()) {
+		t.Errorf("the log lacks the encoder:\n%s", logged)
+	}
+}
+
+// A pipeline uses up its connection to PipeWire, so the second way needs a new
+// one from the portal. After a failed start the encoders are tested again.
+func TestSecondWayGetsANewConnection(t *testing.T) {
+	t.Run("screen", func(t *testing.T) { secondWay(t, sourceMonitor, 1728) })
+	t.Run("window", func(t *testing.T) { secondWay(t, sourceWindow, 1920) })
+}
+
+func secondWay(t *testing.T, sourceType uint32, width int) {
+	var files []*os.File
+	for _, name := range []string{"first", "second"} {
+		f, err := os.Create(filepath.Join(t.TempDir(), name))
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer f.Close()
+		files = append(files, f)
+	}
+	fake, portal := startFakePortal(t, files...)
+	defer portal.Close()
+	portal.sourceType = sourceType
+	first := portal.fd
+	tested := fakeEncoders(t, "", "nvh264enc", "nvh265enc")
+	t.Setenv("CAST_CAPTURE", "")
+	ways := captureWays() // both, in an order that depends on the machine
+	starts := failStarts(t)
+
+	s := newSession(nil, device{}, castOptions{Kbps: 8000, FPS: 60})
+	if _, err := s.videoCodecs(); err != nil {
+		t.Fatal(err)
+	}
+	s.fitToScreen(1536, 960, sourceType)
+	e, _ := pickEncoder("h264")
+	format := screenFormat{width, 1080, 60, 8000}
+	bounded := sourceType == sourceWindow
+	want := []started{{screenPipeline(e, ways[0], first.Fd(), 7, format), bounded}}
+	_, err := s.startScreen(s.ctx, portal, "h264")
+	want = append(want, started{screenPipeline(e, ways[1], portal.fd.Fd(), 7, format), bounded})
+	if !slices.Equal(*starts, want) {
+		t.Errorf("started %v\nwant %v", *starts, want)
+	}
+	if text := fmt.Sprintf("screen over %v failed: start 1 failed; screen over %v failed: start 2 failed", ways[0], ways[1]); errText(err) != text {
+		t.Errorf("got %v\nwant %s", err, text)
+	}
+	got, err := portal.fd.Stat()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if second, _ := files[1].Stat(); !os.SameFile(got, second) {
+		t.Fatal("the second way did not get the second connection")
+	}
+	if _, err := first.Stat(); !errors.Is(err, os.ErrClosed) {
+		t.Errorf("the first connection is still open: %v", err)
+	}
+	for i := range 2 {
+		if session := <-fake.asked; session != portal.session {
+			t.Errorf("connection %d is for session %s, want %s", i+1, session, portal.session)
+		}
+	}
+	if len(fake.asked) > 0 {
+		t.Error("more than one connection for the second way")
+	}
+
+	*tested = nil
+	s.videoCodecs()
+	if want := []string{"nvh265enc", "nvh264enc"}; !slices.Equal(*tested, want) {
+		t.Errorf("after a failed start %v were tested, want %v", *tested, want)
+	}
+	*tested = nil
+	s.cancel()
+	s.startScreen(s.ctx, portal, "h264")
+	s.videoCodecs()
+	if len(*tested) > 0 {
+		t.Errorf("after a cancelled start %v were tested again", *tested)
+	}
+}
+
+func TestShareThatEndsDuringTheStart(t *testing.T) {
+	for _, what := range []string{"portal session", "window"} {
+		t.Run(what, func(t *testing.T) {
+			f, err := os.Create(filepath.Join(t.TempDir(), "remote"))
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer f.Close()
+			fake, portal := startFakePortal(t, f)
+			defer portal.Close()
+			<-fake.asked
+			fakeEncoders(t, "", "nvh264enc")
+			t.Setenv("CAST_CAPTURE", "")
+			failStarts(t)
+			s := newSession(nil, device{}, castOptions{})
+			if _, err := s.videoCodecs(); err != nil {
+				t.Fatal(err)
+			}
+			window := make(chan struct{})
+			var ended time.Time
+			go func() {
+				<-fake.asked // for the second way. The portal never answers
+				ended = time.Now()
+				close(map[string]chan struct{}{"portal session": portal.closed, "window": window}[what])
+			}()
+			ctx, started := untilClosed(s.ctx, portal.closed, window)
+			defer started()
+			if _, err := s.startScreen(ctx, portal, "h264"); !errors.Is(err, context.Canceled) {
+				t.Errorf("got %v", err)
+			}
+			if took := time.Since(ended); took > time.Second {
+				t.Errorf("gave up after %v", took)
+			}
+			if tested, _ := lastTest("nvh264enc"); !tested {
+				t.Error("the test of the encoder is forgotten")
+			}
+		})
 	}
 }

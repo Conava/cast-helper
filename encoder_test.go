@@ -366,7 +366,6 @@ func failedWayStartsTheNext(t *testing.T) {
 			}
 			p.Stop()
 			<-read
-			p.free()
 			s.checkNothingLeft(t, before)
 		})
 	}
@@ -462,5 +461,25 @@ func TestEncoderTestRuns(t *testing.T) {
 	}
 	if n := gstUsers.Load(); n != 0 {
 		t.Errorf("%d pipelines still running", n)
+	}
+}
+
+func TestNVENCAloneIsEnoughToMirror(t *testing.T) {
+	for _, c := range []struct {
+		va, nv bool
+		fake   string
+		want   bool
+	}{
+		{true, false, "", true},
+		{false, true, "", true},
+		{false, false, "", false},
+		{true, true, "nvidia", false},
+	} {
+		set(t, &vaEncoder, func() bool { return c.va })
+		set(t, &nvEncoder, func() bool { return c.nv })
+		set(t, &fakeGPU, c.fake)
+		if got := !slices.Contains(missingFor("mirroring"), "gst-plugin-va"); got != c.want {
+			t.Errorf("VA-API %v, NVENC %v, fake GPU %q: present %v, want %v", c.va, c.nv, c.fake, got, c.want)
+		}
 	}
 }

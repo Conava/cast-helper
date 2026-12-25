@@ -104,6 +104,8 @@ type session struct {
 	encW, encH, kbps int
 	fitted           bool // encW x encH match the screen's aspect ratio
 
+	encoders map[string]videoEncoder // by codec, for each one offered to the TV
+
 	ctx    context.Context
 	cancel context.CancelFunc
 	done   chan struct{}
@@ -284,13 +286,20 @@ func (s *session) run() (code string, err error) {
 		undo.add(stopWatch)
 	}
 
-	vpipe, err := startScreenPipeline(s.videoPipeline(portal, video.codec), reconnectsBounded(portal.sourceType))
+	starting, started := untilClosed(s.ctx, portal.closed, windowClosed)
+	vpipe, err := s.startScreen(starting, portal, video.codec)
+	shareEnded := starting.Err() != nil
+	started()
+	if err != nil && shareEnded {
+		return "", nil
+	}
 	if err != nil {
 		return stopped("pipelineFailed", err)
 	}
 	undo.add(vpipe.Stop)
 	video.keyframe = vpipe.KeyFrame
-	video.bitrate = newBitrate(s.kbps, max(1000, s.kbps/4), vpipe.SetBitrate)
+	scale := s.encoders[video.codec].bitrateScale
+	video.bitrate = newBitrate(s.kbps, max(1000, s.kbps/4), func(kbps int) { vpipe.SetBitrate(kbps * scale) })
 	videoEnded := make(chan error, 1)
 	go func() {
 		first := true
@@ -364,22 +373,45 @@ func (s *session) run() (code string, err error) {
 }
 
 // videoCodecs lists the codecs to offer, in Chrome's order of preference,
-// limited to the encoders this machine has.
+// limited to those this machine can encode. Where VA-API encodes one of them,
+// it is the only one used. Other encoders have to pass a test first, because the
+// codec is fixed once the TV has picked one.
 func (s *session) videoCodecs() ([]string, error) {
 	want := []string{"hevc", "h264"}
 	if s.opts.Codec != "auto" {
 		want = []string{s.opts.Codec}
 	}
-	var have []string
+	var have, failed []string
+	picked, vaapi := map[string]videoEncoder{}, false
 	for _, c := range want {
-		if _, _, ok := vaElements(c); ok {
-			have = append(have, c)
+		if e, ok := pickEncoder(c); ok {
+			picked[c] = e
+			vaapi = vaapi || e.kind == kindVAAPI
 		}
 	}
-	if len(have) == 0 {
-		return nil, fmt.Errorf("no VA-API encoder for %s", strings.Join(want, " or "))
+	s.encoders = map[string]videoEncoder{}
+	for _, c := range want {
+		e, ok := picked[c]
+		if !ok || vaapi && e.kind != kindVAAPI {
+			continue
+		}
+		if e.kind != kindVAAPI {
+			if err := encoderWorks(e); err != nil {
+				failed = append(failed, err.Error())
+				continue
+			}
+		}
+		s.encoders[c] = e
+		have = append(have, c)
 	}
-	return have, nil
+	if len(have) > 0 {
+		return have, nil
+	}
+	reason := "no working encoder for " + strings.Join(want, " or ")
+	if len(failed) > 0 {
+		reason += ": " + strings.Join(failed, "; ")
+	}
+	return nil, errors.New(reason)
 }
 
 // vaElements names the VA-API postproc and encoder for codec, both on the
@@ -621,6 +653,48 @@ func (s *session) videoOffer(codec string, index, payloadType int, ssrc uint32, 
 		"profile": "", "level": "", "errorRecoveryMode": "",
 		"resolutions": []any{map[string]int{"width": s.encW, "height": s.encH}},
 	}
+}
+
+var startScreenCast = startScreenPipeline // tests replace it
+
+// untilClosed is ctx, cancelled as soon as the portal session or the window is
+// gone. The watch ends with the returned function.
+func untilClosed(ctx context.Context, portal, window <-chan struct{}) (context.Context, context.CancelFunc) {
+	ctx, cancel := context.WithCancel(ctx)
+	go func() {
+		defer cancel()
+		select {
+		case <-portal:
+		case <-window:
+		case <-ctx.Done():
+		}
+	}()
+	return ctx, cancel
+}
+
+// startScreen starts encoding the shared screen with the encoder videoCodecs
+// chose. A failed VA-API start is not retried in another way.
+func (s *session) startScreen(ctx context.Context, portal *portalSession, codec string) (*gstPipeline, error) {
+	e, bounded := s.encoders[codec], reconnectsBounded(portal.sourceType)
+	major, minor, micro := gstRelease()
+	log.Printf("encoder: %s (%s), GStreamer %d.%d.%d", e.element, e.kind, major, minor, micro)
+	if e.kind == kindVAAPI {
+		return startScreenCast(s.videoPipeline(portal, codec), bounded)
+	}
+	start := func(way captureWay) (*gstPipeline, error) {
+		return startScreenCast(screenPipeline(e, way, portal.fd.Fd(), portal.node,
+			screenFormat{s.encW, s.encH, s.opts.FPS, s.kbps}), bounded)
+	}
+	reconnect := func(ctx context.Context) error {
+		ctx, cancel := context.WithTimeout(ctx, 5*time.Second)
+		defer cancel()
+		return portal.openRemote(ctx)
+	}
+	p, err := startWays(ctx, captureWays(), firstPictureLimit, start, reconnect)
+	if err != nil && ctx.Err() == nil {
+		forgetTests()
+	}
+	return p, err
 }
 
 func (s *session) videoPipeline(portal *portalSession, codec string) string {

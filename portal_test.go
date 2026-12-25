@@ -1,6 +1,10 @@
 package main
 
 import (
+	"bufio"
+	"os"
+	"os/exec"
+	"path/filepath"
 	"testing"
 	"time"
 
@@ -61,4 +65,64 @@ func TestCloseOnSignal(t *testing.T) {
 		t.Fatal("closed without a Closed signal")
 	default:
 	}
+}
+
+// fakePortal hands out a file as each new connection to PipeWire, on a message
+// bus of its own. Without one left it never answers.
+type fakePortal struct {
+	remotes chan dbus.UnixFD
+	asked   chan dbus.ObjectPath // the session of each OpenPipeWireRemote
+}
+
+func (f *fakePortal) OpenPipeWireRemote(session dbus.ObjectPath, _ map[string]dbus.Variant) (dbus.UnixFD, *dbus.Error) {
+	f.asked <- session
+	return <-f.remotes, nil
+}
+
+// startFakePortal returns the portal and a session on it that already has a
+// connection to PipeWire.
+func startFakePortal(t *testing.T, remotes ...*os.File) (*fakePortal, *portalSession) {
+	t.Helper()
+	dir, err := os.MkdirTemp("", "bus") // a socket path has to stay under 108 bytes
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { os.RemoveAll(dir) })
+	config := filepath.Join(dir, "bus.conf")
+	os.WriteFile(config, []byte(`<busconfig><listen>unix:path=`+dir+`/s</listen><auth>EXTERNAL</auth><policy context="default">
+		<allow send_destination="*"/><allow eavesdrop="false"/><allow own="*"/></policy></busconfig>`), 0o600)
+	bus := exec.Command("dbus-daemon", "--nofork", "--print-address", "--config-file="+config)
+	out, err := bus.StdoutPipe()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := bus.Start(); err != nil {
+		t.Skip(err)
+	}
+	t.Cleanup(func() { bus.Process.Kill(); bus.Wait() })
+	if _, err := bufio.NewReader(out).ReadString('\n'); err != nil { // printed once it listens
+		t.Fatal(err)
+	}
+	connect := func() *dbus.Conn {
+		conn, err := dbus.Connect("unix:path=" + dir + "/s")
+		if err != nil {
+			t.Fatal(err)
+		}
+		t.Cleanup(func() { conn.Close() })
+		return conn
+	}
+	f := &fakePortal{remotes: make(chan dbus.UnixFD, len(remotes)), asked: make(chan dbus.ObjectPath, 10)}
+	for _, r := range remotes {
+		f.remotes <- dbus.UnixFD(r.Fd())
+	}
+	server := connect()
+	server.Export(f, portalPath, scIface)
+	if _, err := server.RequestName(portalBus, dbus.NameFlagDoNotQueue); err != nil {
+		t.Fatal(err)
+	}
+	p := &portalSession{conn: connect(), session: portalPath + "/session/1_2/cast_ses_1", node: 7, closed: make(chan struct{})}
+	if err := p.openRemote(t.Context()); err != nil {
+		t.Fatal(err)
+	}
+	return f, p
 }

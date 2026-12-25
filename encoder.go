@@ -33,8 +33,8 @@ type videoEncoder struct {
 	glMemory     bool   // takes the picture as an OpenGL texture
 }
 
-// pickEncoder returns the encoder for codec, VA-API before NVENC.
-func pickEncoder(codec string) (videoEncoder, bool) {
+// pickEncoder returns the encoder for codec, VA-API before NVENC. Tests replace it.
+var pickEncoder = func(codec string) (videoEncoder, bool) {
 	nodes, _ := filepath.Glob("/dev/dri/renderD*")
 	_, minor, _ := gstRelease()
 	return chooseEncoder(codec, nodes, hasElement, minor)
@@ -98,7 +98,7 @@ var (
 
 // encoderWorks encodes two frames, because an encoder can be registered and
 // still fail: after a driver update without a reboot, for example. A success
-// counts until the helper exits, a failure is tested again.
+// counts until forgetTests, a failure is tested again.
 func encoderWorks(e videoEncoder) error {
 	if tested, err := lastTest(e.element); tested && err == nil {
 		return nil
@@ -114,6 +114,14 @@ func encoderWorks(e videoEncoder) error {
 	defer encoderTestsMu.Unlock()
 	encoderTests[e.element] = err
 	return err
+}
+
+// forgetTests makes encoderWorks test every encoder again. A driver that broke
+// since, by a suspend for example, affects all of them.
+func forgetTests() {
+	encoderTestsMu.Lock()
+	defer encoderTestsMu.Unlock()
+	clear(encoderTests)
 }
 
 // lastTest is the last result of encoderWorks for an element, without running it.
@@ -259,7 +267,9 @@ func (p *gstPipeline) awaitOutput(ctx context.Context, limit time.Duration) erro
 			return ctx.Err()
 		default:
 		}
-		b, end := p.tryPull()
+		var b []byte
+		end := true // stays so when Stop has freed the pipeline
+		p.use(func() { b, end = p.tryPull() })
 		switch {
 		case len(b) > 0:
 			p.pending = b
@@ -305,7 +315,7 @@ func startWays(ctx context.Context, ways []captureWay, limit time.Duration,
 				log.Printf("screen: first picture over %v after %v", way, time.Since(began).Round(time.Millisecond))
 				return p, nil
 			}
-			p.discard()
+			p.Stop()
 		}
 		if ctx.Err() != nil {
 			break

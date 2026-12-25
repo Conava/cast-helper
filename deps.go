@@ -102,8 +102,9 @@ var dependencies = []dependency{
 		Packages: map[string]string{"debian": "gstreamer1.0-plugins-bad", "fedora": "gstreamer1-plugins-bad-free", "opensuse": "gstreamer-plugins-bad", "nixos": "gst_all_1.gst-plugins-bad"}},
 	// A missing encoder can also mean a missing driver, or one built without
 	// H.264/HEVC for patent reasons (Fedora's and openSUSE's Mesa); see va.go.
+	// Mirroring works with NVENC too.
 	{ID: "gst-plugin-va", Required: true, Features: []string{"mirroring", "convert"},
-		present:  func() bool { return fakeGPU == "" && vaEncoder() },
+		present:  func() bool { return fakeGPU == "" && (vaEncoder() || nvEncoder()) },
 		diagnose: diagnoseVA,
 		Packages: map[string]string{"debian": "gstreamer1.0-plugins-bad", "fedora": "gstreamer1-plugins-bad-free", "opensuse": "gstreamer-plugins-bad", "nixos": "gst_all_1.gst-plugins-bad"},
 		Hints:    map[string]string{"fedora": "rpmfusionVA", "opensuse": "packmanVA"}},

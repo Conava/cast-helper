@@ -1,10 +1,14 @@
 package main
 
 import (
+	"io"
+	"os"
 	"slices"
 	"strings"
+	"sync"
 	"testing"
 	"time"
+	"unsafe"
 
 	"github.com/ebitengine/purego"
 )
@@ -330,7 +334,7 @@ func TestErrorsNameTheReason(t *testing.T) {
 		if err != nil {
 			return err
 		}
-		defer p.discard()
+		defer p.Stop()
 		return p.awaitOutput(t.Context(), 10*time.Second)
 	}
 	const notNegotiated = "Internal data stream error: streaming stopped, reason not-negotiated (-4)"
@@ -436,5 +440,171 @@ func TestSourceWatchLostSignals(t *testing.T) {
 	case <-p.Lost():
 	case <-time.After(5 * time.Second):
 		t.Fatal("watch never reported the source lost")
+	}
+}
+
+var finalized sync.Map // GObject -> struct{}, filled by the weak ref callback
+
+var finalizedCallback = sync.OnceValue(func() uintptr {
+	return purego.NewCallback(func(data, object uintptr) uintptr {
+		finalized.Store(object, struct{}{})
+		return 0
+	})
+})
+
+// watchFinalize returns a check for whether GStreamer has freed the object.
+func watchFinalize(t *testing.T, object uintptr) func() bool {
+	t.Helper()
+	lib, err := purego.Dlopen("libgobject-2.0.so.0", purego.RTLD_NOW|purego.RTLD_GLOBAL)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var weakRef func(object, notify, data uintptr)
+	purego.RegisterLibFunc(&weakRef, lib, "g_object_weak_ref")
+	finalized.Delete(object)
+	weakRef(object, finalizedCallback(), 0)
+	return func() bool {
+		_, ok := finalized.Load(object)
+		return ok
+	}
+}
+
+const pictures = "videotestsrc is-live=true name=src ! identity name=enc ! appsink name=out sync=false max-buffers=1 drop=true"
+
+// What a stopped pipeline keeps, threads and GPU memory included, stays until
+// the helper exits.
+func TestStopReleasesPipeline(t *testing.T) {
+	needElements(t, "videotestsrc", "appsink")
+	for name, start := range map[string]func() (*gstPipeline, error){
+		"plain":  func() (*gstPipeline, error) { return startGstPipeline(pictures) },
+		"screen": func() (*gstPipeline, error) { return startScreenPipeline(pictures, false) },
+	} {
+		p, err := start()
+		if err != nil {
+			t.Fatal(err)
+		}
+		if _, err := p.Pull(); err != nil {
+			t.Fatal(err)
+		}
+		bus := gstElementGetBus(p.pipe)
+		freed := map[string]func() bool{"bus": watchFinalize(t, bus), "pipeline": watchFinalize(t, p.pipe),
+			"encoder": watchFinalize(t, p.enc), "sink": watchFinalize(t, p.sink)}
+		gstObjectUnref(bus)
+		if p.watch != nil {
+			freed["source"] = watchFinalize(t, p.watch.src)
+			freed["source pad"] = watchFinalize(t, p.watch.pad)
+		}
+		p.Stop()
+		for object, done := range freed {
+			if !done() {
+				t.Errorf("%s: %s still referenced after Stop", name, object)
+			}
+		}
+	}
+}
+
+func TestFailedStartReleasesPipeline(t *testing.T) {
+	needElements(t, "videotestsrc", "appsink", "filesrc")
+	run := func(desc string) error { return runGst(t.Context(), desc, nil, nil) }
+	start := func(desc string) error { _, err := startScreenPipeline(desc, false); return err }
+	for _, c := range []struct {
+		name, desc string
+		start      func(desc string) error
+	}{
+		{"no encoder", "videotestsrc ! appsink name=out", start},
+		{"refused", "filesrc location=/nonexistent/none name=src ! identity name=enc ! appsink name=out", start},
+		{"partly built", "videotestsrc ! nosuchelement ! appsink name=out", start},
+		{"partly built conversion", "videotestsrc ! nosuchelement ! appsink name=out", run},
+	} {
+		t.Run(c.name, func(t *testing.T) {
+			freed := map[string]func() bool{}
+			parse := gstParseLaunch
+			set(t, &gstParseLaunch, func(desc string, err unsafe.Pointer) uintptr {
+				pipe := parse(desc, err)
+				freed["pipeline"] = watchFinalize(t, pipe)
+				sink := gstBinGetByName(pipe, "out")
+				freed["sink"] = watchFinalize(t, sink)
+				gstObjectUnref(sink)
+				return pipe
+			})
+			users := gstUsers.Load()
+			if err := c.start(c.desc); err == nil {
+				t.Fatal("it started")
+			}
+			for object, done := range freed {
+				if !done() {
+					t.Errorf("%s still referenced", object)
+				}
+			}
+			if len(freed) == 0 || gstUsers.Load() != users {
+				t.Errorf("%d objects watched, %d pipelines running, %d before", len(freed), gstUsers.Load(), users)
+			}
+		})
+	}
+}
+
+// The senders and the bitrate control run on their own goroutines and can call
+// into a pipeline during and after Stop. A call on a freed object only logs a
+// warning, so GLib is told to abort on one.
+func TestCallsAfterStop(t *testing.T) {
+	if os.Getenv("G_DEBUG") != "fatal-criticals" {
+		runChild(t, "G_DEBUG=fatal-criticals")
+		return
+	}
+	needElements(t, "videotestsrc", "appsink")
+	for i := range 20 {
+		p, err := startScreenPipeline(pictures, false)
+		if err != nil {
+			t.Fatal(err)
+		}
+		var calls sync.WaitGroup
+		stopped := make(chan struct{})
+		for _, call := range []func(){p.KeyFrame, func() { p.SetBitrate(500) }} {
+			calls.Go(func() {
+				for {
+					select {
+					case <-stopped:
+						call() // once more, after Stop has returned
+						return
+					default:
+						call()
+					}
+				}
+			})
+		}
+		read := make(chan error, 1)
+		go func() {
+			for b := make([]byte, 1<<20); ; {
+				if _, err := p.Read(b); err != nil {
+					read <- err
+					return
+				}
+			}
+		}()
+		time.Sleep(5 * time.Millisecond) // the calls are under way
+		began := time.Now()
+		p.Stop()
+		if took := time.Since(began); took > time.Second {
+			t.Errorf("Stop took %v", took)
+		}
+		close(stopped)
+		calls.Wait()
+		select {
+		case err := <-read:
+			if err != io.EOF {
+				t.Errorf("Read ended with %v", err)
+			}
+		case <-time.After(5 * time.Second):
+			t.Fatal("Read still blocked after Stop")
+		}
+		if _, err := p.Pull(); err != io.EOF {
+			t.Errorf("Pull after Stop: %v", err)
+		}
+		if i == 0 { // takes a second, in case an error is still on its way
+			if err := p.awaitOutput(t.Context(), time.Minute); err == nil {
+				t.Error("a picture after Stop")
+			}
+		}
+		p.Stop()
 	}
 }

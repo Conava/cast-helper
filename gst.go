@@ -133,11 +133,42 @@ type gstPipeline struct {
 	pipe, enc, sink uintptr
 	pending         []byte
 	once            sync.Once
-	release         func() // see useGst
+	unuse           func() // see useGst
 	stopped         atomic.Bool
 	failed          chan string // receives the error message if the pipeline fails
 	watch           *sourceWatch
 	busDone         chan struct{} // closed when the bus goroutine has returned
+
+	mu    sync.RWMutex // held for reading while the objects are in use
+	freed bool
+}
+
+// use runs f, unless the pipeline's objects have been freed.
+func (p *gstPipeline) use(f func()) bool {
+	p.mu.RLock()
+	defer p.mu.RUnlock()
+	if p.freed {
+		return false
+	}
+	f()
+	return true
+}
+
+// release drops all references to the GStreamer objects. The pipeline has to
+// be in the NULL state, with no goroutine on its bus.
+func (p *gstPipeline) release() {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	p.freed = true
+	if p.watch != nil {
+		p.watch.close()
+	}
+	for _, obj := range []uintptr{p.enc, p.sink, p.pipe} {
+		if obj != 0 {
+			gstObjectUnref(obj)
+		}
+	}
+	p.unuse()
 }
 
 // Lost is closed when the screen source stopped delivering frames for good
@@ -167,25 +198,16 @@ func startPipeline(desc string, zeroBase, bounded bool) (*gstPipeline, error) {
 		return nil, fmt.Errorf("loading GStreamer: %w", err)
 	}
 	debugf("pipeline: %s", desc)
-	release := useGst()
-	started := false
-	defer func() {
-		if !started {
-			release()
-		}
-	}()
-	var gerr *gError
-	pipe := gstParseLaunch(desc, unsafe.Pointer(&gerr))
-	if pipe == 0 || gerr != nil {
-		if pipe != 0 {
-			gstObjectUnref(pipe)
-		}
-		return nil, fmt.Errorf("parse: %s", gerrorMessage(gerr))
+	unuse := useGst()
+	pipe, err := parseLaunch(desc)
+	if err != nil {
+		unuse()
+		return nil, fmt.Errorf("parse: %w", err)
 	}
 	p := &gstPipeline{pipe: pipe, enc: gstBinGetByName(pipe, "enc"), sink: gstBinGetByName(pipe, "out"),
-		failed: make(chan string, 1), busDone: make(chan struct{}), release: release}
+		failed: make(chan string, 1), busDone: make(chan struct{}), unuse: unuse}
 	if p.enc == 0 || p.sink == 0 {
-		p.free()
+		p.release()
 		return nil, fmt.Errorf("pipeline needs elements named enc and out")
 	}
 	if zeroBase {
@@ -198,18 +220,32 @@ func startPipeline(desc string, zeroBase, bounded bool) (*gstPipeline, error) {
 	if gstElementSetState(pipe, gstStatePlaying) == 0 {
 		err := refusedStart(pipe)
 		gstElementSetState(pipe, gstStateNull)
-		if p.watch != nil {
-			p.watch.close()
-		}
-		p.free()
+		p.release()
 		return nil, err
 	}
 	go p.watchBus()
 	if p.watch != nil {
 		go p.watch.run(&p.stopped)
 	}
-	started = true
 	return p, nil
+}
+
+// parseLaunch builds the pipeline desc describes. GStreamer can return one
+// along with an error, which is dropped here.
+func parseLaunch(desc string) (uintptr, error) {
+	var gerr *gError
+	pipe := gstParseLaunch(desc, unsafe.Pointer(&gerr))
+	if pipe != 0 && gerr == nil {
+		return pipe, nil
+	}
+	err := errors.New(gerrorMessage(gerr))
+	if gerr != nil {
+		gstErrorFree(gerr)
+	}
+	if pipe != 0 {
+		gstObjectUnref(pipe)
+	}
+	return 0, err
 }
 
 func (p *gstPipeline) watchBus() {
@@ -279,15 +315,18 @@ func busErrors(pipe uintptr) string {
 
 // Pull returns the next buffer from the appsink, one encoded frame or packet.
 func (p *gstPipeline) Pull() ([]byte, error) {
-	for {
-		b, end := p.tryPull()
-		if end {
-			return nil, io.EOF
-		}
-		if b != nil {
-			return b, nil
+	var b []byte
+	var end bool
+	for b == nil && !end {
+		// Released between tries, so that release doesn't wait for a frame.
+		if !p.use(func() { b, end = p.tryPull() }) {
+			end = true
 		}
 	}
+	if end {
+		return nil, io.EOF
+	}
+	return b, nil
 }
 
 // tryPull waits briefly for a buffer. end reports that none will follow.
@@ -321,15 +360,21 @@ func (p *gstPipeline) Read(b []byte) (int, error) {
 // KeyFrame asks the encoder for a key frame with fresh SPS/PPS. The upstream
 // event skips the encoder's stream lock, so it can't block on a full appsink.
 func (p *gstPipeline) KeyFrame() {
+	p.use(p.keyFrame)
+}
+
+func (p *gstPipeline) keyFrame() {
 	pad := gstElementGetStaticPad(p.enc, "src")
 	defer gstObjectUnref(pad)
 	gstPadSendEvent(pad, gstForceKeyUnit(gstClockNone, true, 0))
 }
 
 func (p *gstPipeline) SetBitrate(kbps int) {
-	gstUtilSetObjectArg(p.enc, "bitrate", fmt.Sprint(kbps))
+	p.use(func() { gstUtilSetObjectArg(p.enc, "bitrate", fmt.Sprint(kbps)) })
 }
 
+// Stop ends the pipeline and frees its GStreamer objects. Later calls on it do
+// nothing, and Pull returns io.EOF.
 func (p *gstPipeline) Stop() {
 	p.once.Do(func() {
 		if p.watch != nil {
@@ -344,26 +389,8 @@ func (p *gstPipeline) Stop() {
 		gstObjectUnref(bus)
 		<-p.busDone
 		gstElementSetState(p.pipe, gstStateNull)
-		if p.watch != nil {
-			p.watch.close()
-		}
 		p.release()
 	})
-}
-
-// discard stops a pipeline that nothing else uses and frees it. Stop alone
-// doesn't free it, because others may still call the stopped pipeline.
-func (p *gstPipeline) discard() {
-	p.Stop()
-	p.free()
-}
-
-func (p *gstPipeline) free() {
-	for _, obj := range []uintptr{p.enc, p.sink, p.pipe} {
-		if obj != 0 {
-			gstObjectUnref(obj)
-		}
-	}
 }
 
 // xdg-desktop-portal-hyprland renegotiates a window share on every step of a

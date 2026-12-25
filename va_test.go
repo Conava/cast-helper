@@ -82,6 +82,7 @@ func set[T any](t *testing.T, p *T, v T) {
 func fakeVA(t *testing.T, installed, encoder bool, gpus string) {
 	set(t, &vaInstalled, func() bool { return installed })
 	set(t, &vaEncoder, func() bool { return encoder })
+	set(t, &nvEncoder, func() bool { return false })
 	set(t, &fakeGPU, gpus)
 	set(t, &intelDriverInstalled, func() bool { return false })
 }
