@@ -21,6 +21,7 @@ import (
 	"os/signal"
 	"path/filepath"
 	"slices"
+	"strconv"
 	"strings"
 	"sync"
 	"syscall"
@@ -646,8 +647,9 @@ func (h *helper) shutdown() {
 	}
 }
 
-// removeStaleRemuxes deletes MP4 copies a crashed helper left in the cache.
-// Only one helper runs at a time, so none of them is in use.
+// removeStaleRemuxes deletes MP4 copies and other temporary files that a
+// crashed helper left in the cache. File names start with the PID of their
+// helper; a plain cast-helper can run next to the shared one.
 func removeStaleRemuxes() {
 	cache, err := os.UserCacheDir()
 	if err != nil {
@@ -657,6 +659,16 @@ func removeStaleRemuxes() {
 	// Helpers up to 0.0.2 named remuxes <pid>.mp4.
 	old, _ := filepath.Glob(filepath.Join(cache, "dms", "cast", "[0-9]*.mp4*"))
 	for _, f := range append(stale, old...) {
+		name := filepath.Base(f)
+		pid, _ := strconv.Atoi(name[:strings.IndexAny(name, "-.")])
+		// Our own PID can only be on a file from before it was reused.
+		if pid != os.Getpid() && ours(pid) {
+			continue
+		}
 		os.Remove(f)
 	}
 }
+
+// ours reports whether pid is a running process of this user, the only kind
+// that can own a file in the cache.
+func ours(pid int) bool { return pid > 0 && syscall.Kill(pid, 0) == nil }
