@@ -157,3 +157,54 @@ func TestMoveToAnAirPlayOnlyDeviceUsesAirPlay(t *testing.T) {
 		})
 	}
 }
+
+// gate holds up the first write to any of the clients sharing it.
+type gate struct {
+	once          sync.Once
+	held, release chan struct{}
+}
+
+type gatedClient struct {
+	syncBuffer
+	g *gate
+}
+
+func (c *gatedClient) Write(p []byte) (int, error) {
+	c.g.once.Do(func() {
+		close(c.g.held)
+		<-c.g.release
+	})
+	return c.syncBuffer.Write(p)
+}
+
+func TestClientsGetStatesInOrder(t *testing.T) {
+	for range 30 { // the order clients are written in varies
+		h := newHelper()
+		g := &gate{held: make(chan struct{}), release: make(chan struct{})}
+		clients := []*gatedClient{{g: g}, {g: g}}
+		for _, c := range clients {
+			h.clients[newClient(c, nil)] = true
+		}
+		var wg sync.WaitGroup
+		emit := func(noCast string) {
+			h.mu.Lock()
+			h.noCast = []string{noCast}
+			h.mu.Unlock()
+			wg.Add(1)
+			go func() { defer wg.Done(); h.emitState() }()
+		}
+		emit("old")
+		<-g.held
+		emit("new")
+		time.Sleep(10 * time.Millisecond)
+		close(g.release)
+		wg.Wait()
+
+		for _, c := range clients {
+			lines := strings.Split(strings.TrimSpace(c.String()), "\n")
+			if last := lines[len(lines)-1]; !strings.Contains(last, `"new"`) {
+				t.Fatalf("a client ended on an older state: %v", lines)
+			}
+		}
+	}
+}

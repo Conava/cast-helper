@@ -155,6 +155,10 @@ type helper struct {
 	serving bool          // cast-helper serve: quits when idle
 	idle    chan struct{} // nothing connected and nothing casting
 
+	// Held from taking a state snapshot until every client has it, so that an
+	// older one can't arrive last. Taken before mu.
+	stateMu sync.Mutex
+
 	mu           sync.Mutex
 	devices      map[string]device
 	noCast       []string
@@ -227,10 +231,12 @@ func runStdio() error {
 
 // serveClient reads one client's commands until it disconnects.
 func (h *helper) serveClient(c *client, r io.Reader) {
+	h.stateMu.Lock()
 	h.cmu.Lock()
 	h.clients[c] = true
 	h.cmu.Unlock()
 	c.send(h.stateEvent())
+	h.stateMu.Unlock()
 	sc := bufio.NewScanner(r)
 	sc.Buffer(make([]byte, 64<<10), 1<<20)
 	for sc.Scan() {
@@ -414,7 +420,11 @@ func need(feature string) error {
 }
 
 // emitState pushes the full state; clients keep no state of their own.
-func (h *helper) emitState() { h.emit(h.stateEvent()) }
+func (h *helper) emitState() {
+	h.stateMu.Lock()
+	defer h.stateMu.Unlock()
+	h.emit(h.stateEvent())
+}
 
 func (h *helper) stateEvent() map[string]any {
 	h.mu.Lock()
