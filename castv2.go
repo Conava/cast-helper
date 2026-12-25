@@ -24,6 +24,9 @@ const (
 	platformID   = "receiver-0"
 )
 
+// Chrome pings every 5 s and gives up after 10 s of silence.
+var castPing, castSilence = 5 * time.Second, 20 * time.Second
+
 type castMsg struct {
 	src, dst, ns string
 	payload      []byte
@@ -37,6 +40,8 @@ type castConn struct {
 	msgs chan castMsg
 	once sync.Once
 	done chan struct{}
+	// How long a receiver that takes part in the heartbeat may say nothing.
+	silence time.Duration
 }
 
 func (c *castConn) Close() {
@@ -53,10 +58,11 @@ func dialCast(addr string) (*castConn, error) {
 	if err != nil {
 		return nil, err
 	}
-	c := &castConn{conn: conn, msgs: make(chan castMsg, 64), done: make(chan struct{})}
+	c := &castConn{conn: conn, msgs: make(chan castMsg, 64), done: make(chan struct{}), silence: castSilence}
+	ping := castPing
 	go c.readLoop()
 	go func() {
-		t := time.NewTicker(5 * time.Second)
+		t := time.NewTicker(ping)
 		defer t.Stop()
 		for {
 			select {
@@ -113,7 +119,14 @@ func (c *castConn) send(dst, ns string, v any) error {
 func (c *castConn) readLoop() {
 	defer close(c.msgs)
 	r := bufio.NewReader(c.conn)
+	// A TV that lost power or Wi-Fi never closes the connection, so silence is
+	// the only sign. A receiver that never pings or pongs may be quiet for good
+	// reason and is left alone.
+	heartbeat := false
 	for {
+		if heartbeat {
+			c.conn.SetReadDeadline(time.Now().Add(c.silence))
+		}
 		var size uint32
 		if err := binary.Read(r, binary.BigEndian, &size); err != nil {
 			log.Printf("cast channel closed: %v", err)
@@ -134,6 +147,7 @@ func (c *castConn) readLoop() {
 			continue
 		}
 		if m.ns == nsHeartbeat {
+			heartbeat = true
 			var h struct{ Type string }
 			if json.Unmarshal(m.payload, &h) == nil && h.Type == "PING" {
 				c.send(m.src, nsHeartbeat, map[string]string{"type": "PONG"})
