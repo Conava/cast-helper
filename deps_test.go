@@ -69,3 +69,18 @@ func TestNoPackage(t *testing.T) {
 		t.Errorf("a package the repositories lack must not reach zypper: %v, left %v", steps, left)
 	}
 }
+
+func TestNeedPackageLooksAgain(t *testing.T) {
+	deps, look := dependencies, rescan
+	t.Cleanup(func() { dependencies, rescan = deps, look })
+	there := false
+	dependencies = []dependency{{ID: "codec", Features: []string{"convert"}, present: func() bool { return there }}}
+	rescan = func() {}
+	if needPackage("convert", "codec") == nil {
+		t.Error("a missing package is not reported")
+	}
+	rescan = func() { there = true }
+	if err := needPackage("convert", "codec"); err != nil {
+		t.Errorf("a package installed meanwhile is still missing: %v", err)
+	}
+}

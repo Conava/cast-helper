@@ -298,6 +298,11 @@ func remuxMKV(ctx context.Context, file, audioMode string, audioTrack int) (stri
 	if err != nil {
 		return "", err
 	}
+	if strings.Contains(desc, "avenc_aac") {
+		if err := needPackage("convert", "gst-libav"); err != nil {
+			return "", err
+		}
+	}
 	out, err := newCacheFile("remux.mp4")
 	if err != nil {
 		return "", err

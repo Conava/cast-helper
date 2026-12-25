@@ -253,6 +253,18 @@ func missingFor(features ...string) []string {
 	return missing
 }
 
+// needPackage is need narrowed to one of a feature's packages.
+func needPackage(feature, id string) error {
+	if !slices.Contains(missingFor(feature), id) {
+		return nil
+	}
+	rescan()
+	if !slices.Contains(missingFor(feature), id) {
+		return nil
+	}
+	return &missingError{feature: feature, missing: []string{id}}
+}
+
 // dependencyReport is the answer to "check": every package with what it's
 // for, whether it's there, and its name on this distro.
 func dependencyReport() map[string]any { return reportFor(distroFamily()) }

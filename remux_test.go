@@ -3,6 +3,11 @@ package main
 import (
 	"bufio"
 	"bytes"
+	"context"
+	"errors"
+	"os"
+	"path/filepath"
+	"slices"
 	"strings"
 	"testing"
 )
@@ -81,5 +86,27 @@ func TestParseMKVRejectsBadSizes(t *testing.T) {
 		if _, err := parseMKV(bufio.NewReader(bytes.NewReader(file))); err == nil {
 			t.Errorf("% x parsed", file)
 		}
+	}
+}
+
+func TestRemuxNamesLibavForAudioItHasToReencode(t *testing.T) {
+	fakeMissing = "gst-libav"
+	defer func() { fakeMissing = "" }()
+	t.Setenv("XDG_CACHE_HOME", t.TempDir())
+	file := filepath.Join(t.TempDir(), "dts.mkv")
+	mkv := bytes.Join([][]byte{
+		el(ebmlHeader, el(ebmlDocType, []byte("matroska"))),
+		el(mkvSegment, el(mkvTracks,
+			el(mkvEntry, el(mkvType, []byte{1}), el(mkvCodec, []byte("V_MPEG4/ISO/AVC"))),
+			el(mkvEntry, el(mkvType, []byte{2}), el(mkvCodec, []byte("A_DTS"))),
+		)),
+	}, nil)
+	if err := os.WriteFile(file, mkv, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	_, err := remuxMKV(context.Background(), file, "auto", -1)
+	var miss *missingError
+	if !errors.As(err, &miss) || miss.feature != "convert" || !slices.Equal(miss.missing, []string{"gst-libav"}) {
+		t.Errorf("err = %v", err)
 	}
 }
