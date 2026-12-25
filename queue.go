@@ -102,6 +102,12 @@ type queueItem struct {
 	code     string
 }
 
+// photo says whether the item stays on screen until the slideshow moves on. A
+// link's content type is only known once it is prepared. Called with mu held.
+func (it *queueItem) photo() bool {
+	return it.kind == "image" || strings.HasPrefix(it.media.contentType, "image/")
+}
+
 func newQueueItem(src queueSource) *queueItem {
 	source := src.Source
 	it := &queueItem{source: source, title: filepath.Base(source), status: "waiting",
@@ -431,7 +437,7 @@ func (m *mediaSession) run() (code string, err error) {
 		}
 		m.index = i
 		it := m.items[i]
-		status := it.status
+		status, photo := it.status, it.photo()
 		m.mu.Unlock()
 		debugf("showing %d of %d: %s (%s)", i+1, len(m.items), it.source, status)
 		m.prune()
@@ -442,7 +448,7 @@ func (m *mediaSession) run() (code string, err error) {
 			if m.srv != nil && it.kind != "link" && unreachable == nil && !m.srv.fetched.Load() {
 				unreachable = time.After(10 * time.Second)
 			}
-			if it.kind == "image" && m.autoAdvance() {
+			if photo && m.autoAdvance() {
 				advance = time.After(time.Duration(m.opts.Interval) * time.Second)
 			}
 		case "failed":
@@ -477,7 +483,7 @@ func (m *mediaSession) run() (code string, err error) {
 	ended := func() bool {
 		m.mu.Lock()
 		i := m.afterEnd()
-		photo := i == m.index && m.items[i].kind == "image"
+		photo := i == m.index && m.items[i].photo()
 		m.mu.Unlock()
 		if i < 0 {
 			return false
@@ -583,10 +589,10 @@ func (m *mediaSession) run() (code string, err error) {
 			case "slideshow":
 				m.mu.Lock()
 				m.opts.Interval, m.paused = c.Interval, false
-				cur := m.items[m.index]
+				photo := m.items[m.index].photo()
 				m.mu.Unlock()
 				advance = nil
-				if cur.kind == "image" && m.autoAdvance() {
+				if photo && m.autoAdvance() {
 					advance = time.After(time.Duration(c.Interval) * time.Second)
 				}
 				m.h.emitState()
@@ -600,10 +606,10 @@ func (m *mediaSession) run() (code string, err error) {
 			case "resume":
 				m.mu.Lock()
 				m.paused = false
-				cur := m.items[m.index]
+				photo := m.items[m.index].photo()
 				m.mu.Unlock()
 				m.send("PLAY", nil)
-				if cur.kind == "image" && m.autoAdvance() {
+				if photo && m.autoAdvance() {
 					advance = time.After(time.Duration(m.opts.Interval) * time.Second)
 				}
 				m.h.emitState()
@@ -635,6 +641,7 @@ func (m *mediaSession) run() (code string, err error) {
 				}
 				idle, err := m.st.update(msg.payload)
 				cur := m.items[m.index]
+				photo := cur.photo()
 				m.mu.Unlock()
 				m.player.update(m)
 				if err != nil {
@@ -650,7 +657,7 @@ func (m *mediaSession) run() (code string, err error) {
 					return "", nil // stopped on the device
 				case idle == "FINISHED" && youtube:
 					// The YouTube app idles between playlist videos.
-				case idle == "FINISHED" && cur.kind != "image":
+				case idle == "FINISHED" && !photo:
 					if !ended() {
 						if len(m.items) == 1 {
 							return "", nil

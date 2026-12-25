@@ -542,3 +542,12 @@ func TestStopWhileAnAppStarts(t *testing.T) {
 		stop(t, c, 2)
 	})
 }
+
+func TestPhotoShowOfLinksAdvances(t *testing.T) {
+	isolate(t)
+	// The server is never asked: the extension names the type.
+	c := startCast(t, queueOptions{Interval: 1}, 0, "http://127.0.0.1:1/a.jpg", "http://127.0.0.1:1/b.jpg")
+	if loads := c.waitLoads(t, 2); !slices.Equal(loads[:2], []string{"a.jpg", "b.jpg"}) {
+		t.Errorf("loaded %v", loads)
+	}
+}
