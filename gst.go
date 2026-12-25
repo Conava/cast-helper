@@ -20,24 +20,21 @@ var (
 	gstParseLaunch          func(desc string, err unsafe.Pointer) uintptr
 	gstBinGetByName         func(bin uintptr, name string) uintptr
 	gstElementSetState      func(el uintptr, state int32) int32
-	gstElementSetStartTime  func(el uintptr, t uint64)
-	gstElementSetBaseTime   func(el uintptr, t uint64)
 	gstElementSyncState     func(el uintptr) bool
 	gstPipelineUseClock     func(pipe, clock uintptr)
-	gstSystemClockObtain    func() uintptr
 	gstPadAddProbe          func(pad uintptr, mask uint32, cb, data, destroy uintptr) uint64
-	gstProbeInfoGetBuffer   func(info uintptr) uintptr
+	gstProbeInfoGetBuffer   func(info uintptr) unsafe.Pointer
 	gstPadGetCurrentCaps    func(pad uintptr) uintptr
-	gstBufferPeekMemory     func(buf uintptr, idx uint32) uintptr
+	gstBufferPeekMemory     func(buf unsafe.Pointer, idx uint32) uintptr
 	gstElementGetStaticPad  func(el uintptr, name string) uintptr
 	gstElementGetBus        func(el uintptr) uintptr
 	gstPadSendEvent         func(pad, event uintptr) bool
 	gstBusTimedPopFiltered  func(bus uintptr, timeout uint64, types uint32) uintptr
 	gstMessageGetStructure  func(msg uintptr) uintptr
 	gstMessageParseError    func(msg uintptr, gerr, debug unsafe.Pointer)
-	gstSampleGetBuffer      func(sample uintptr) uintptr
-	gstBufferGetSize        func(buf uintptr) uint64
-	gstBufferExtract        func(buf uintptr, offset uint64, dest unsafe.Pointer, size uint64) uint64
+	gstSampleGetBuffer      func(sample uintptr) unsafe.Pointer
+	gstBufferGetSize        func(buf unsafe.Pointer) uint64
+	gstBufferExtract        func(buf unsafe.Pointer, offset uint64, dest unsafe.Pointer, size uint64) uint64
 	gstMiniObjectUnref      func(obj uintptr)
 	gstObjectUnref          func(obj uintptr)
 	gstUtilSetObjectArg     func(obj uintptr, name, value string)
@@ -65,9 +62,8 @@ var loadGst = sync.OnceValue(func() error {
 		"libgstreamer-1.0.so.0": {
 			"gst_init": &gstInit, "gst_parse_launch": &gstParseLaunch, "gst_bin_get_by_name": &gstBinGetByName,
 			"gst_element_set_state": &gstElementSetState, "gst_element_get_static_pad": &gstElementGetStaticPad,
-			"gst_element_set_start_time": &gstElementSetStartTime, "gst_element_set_base_time": &gstElementSetBaseTime,
 			"gst_element_sync_state_with_parent": &gstElementSyncState, "gst_pad_add_probe": &gstPadAddProbe,
-			"gst_pipeline_use_clock": &gstPipelineUseClock, "gst_system_clock_obtain": &gstSystemClockObtain,
+			"gst_pipeline_use_clock":        &gstPipelineUseClock,
 			"gst_pad_probe_info_get_buffer": &gstProbeInfoGetBuffer, "gst_pad_get_current_caps": &gstPadGetCurrentCaps,
 			"gst_buffer_peek_memory": &gstBufferPeekMemory,
 			"gst_element_get_bus":    &gstElementGetBus, "gst_pad_send_event": &gstPadSendEvent,
@@ -126,17 +122,16 @@ func startGstPipeline(desc string) (*gstPipeline, error) {
 	return startPipeline(desc, false, false)
 }
 
-// startScreenPipeline runs on the system clock instead of the one pipewiresrc
-// provides. PipeWire's clock restarts near 0 on renegotiation (every window
-// resize) and the live source then stalls until it catches up. Base time 0 on
-// the system clock makes running time equal clock time, which is also how
-// keepalive copies are stamped. The pipeline forces the clock because
-// pipewiresrc's provide-clock property only exists since PipeWire 1.6.
+// startScreenPipeline runs without a clock, and sourceWatch stamps each frame
+// with its arrival time. On a clock the source waits until a frame's stamp is
+// due: niri up to 26.04 leaves every stamp at 0, which puts the keepalive
+// copies one uptime ahead. PipeWire's own clock restarts near 0 on every
+// renegotiation (a window resize) and stalls the source too.
 func startScreenPipeline(desc string, bounded bool) (*gstPipeline, error) {
 	return startPipeline(desc, true, bounded)
 }
 
-func startPipeline(desc string, zeroBase, bounded bool) (*gstPipeline, error) {
+func startPipeline(desc string, screen, bounded bool) (*gstPipeline, error) {
 	if err := loadGst(); err != nil {
 		return nil, fmt.Errorf("loading GStreamer: %w", err)
 	}
@@ -150,12 +145,8 @@ func startPipeline(desc string, zeroBase, bounded bool) (*gstPipeline, error) {
 	if p.enc == 0 || p.sink == 0 {
 		return nil, fmt.Errorf("pipeline needs elements named enc and out")
 	}
-	if zeroBase {
-		clock := gstSystemClockObtain()
-		gstPipelineUseClock(pipe, clock)
-		gstObjectUnref(clock)
-		gstElementSetStartTime(pipe, gstClockNone) // keeps PLAYING from picking its own base time
-		gstElementSetBaseTime(pipe, 0)
+	if screen {
+		gstPipelineUseClock(pipe, 0)
 		if src := gstBinGetByName(pipe, "src"); src != 0 {
 			p.watch = watchSource(src, bounded)
 		}
@@ -291,6 +282,7 @@ func (p *gstPipeline) Stop() {
 // and closes lost.
 type sourceWatch struct {
 	id, src, pad uintptr
+	started      time.Time  // frames are stamped with the time since then
 	reconnect    sync.Mutex // held while pipewiresrc changes state
 
 	mu        sync.Mutex
@@ -326,16 +318,22 @@ var (
 )
 
 func watchSource(src uintptr, bounded bool) *sourceWatch {
-	w := &sourceWatch{bounded: bounded, id: sourceIDs.Add(1), src: src, lost: make(chan struct{}), pad: gstElementGetStaticPad(src, "src")}
+	w := &sourceWatch{bounded: bounded, id: sourceIDs.Add(1), src: src, started: time.Now(), lost: make(chan struct{}), pad: gstElementGetStaticPad(src, "src")}
 	sources.Store(w.id, w)
 	gstPadAddProbe(w.pad, 1<<4 /* GST_PAD_PROBE_TYPE_BUFFER */, sourceProbe(), w.id, 0)
 	return w
 }
 
-// buffer runs on the streaming thread for each buffer pipewiresrc pushes and
-// reports whether to pass it on.
-func (w *sourceWatch) buffer(buf uintptr) bool {
-	pass, release := w.observe(gstPadGetCurrentCaps(w.pad), gstBufferPeekMemory(buf, 0), time.Now())
+// buffer runs on the streaming thread for each buffer pipewiresrc pushes, stamps
+// it and reports whether to pass it on.
+func (w *sourceWatch) buffer(buf unsafe.Pointer) bool {
+	now := time.Now()
+	// The buffer can be shared. Writing is safe only while vapostproc copies it
+	// before any element that keeps buffers.
+	b := (*gstBuffer)(buf)
+	b.pts = uint64(now.Sub(w.started))
+	b.dts = b.pts
+	pass, release := w.observe(gstPadGetCurrentCaps(w.pad), gstBufferPeekMemory(buf, 0), now)
 	if release != 0 {
 		gstMiniObjectUnref(release)
 	}
@@ -430,6 +428,14 @@ func (w *sourceWatch) close() {
 		w.caps = 0
 	}
 	w.mu.Unlock()
+}
+
+// gstBuffer is the start of GstBuffer on 64-bit platforms. GStreamer has only
+// macros, no functions, to set the timestamps.
+type gstBuffer struct {
+	miniObject [64]byte
+	pool       uintptr
+	pts, dts   uint64 // ns
 }
 
 type gError struct {

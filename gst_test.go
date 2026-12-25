@@ -5,7 +5,6 @@ import (
 	"strings"
 	"testing"
 	"time"
-	"unsafe"
 
 	"github.com/ebitengine/purego"
 )
@@ -176,46 +175,39 @@ func TestSinkTemplateCaps(t *testing.T) {
 	}
 }
 
-// TestScreenPipelineZeroBaseTime needs GStreamer. Running time must equal clock
-// time for the keepalive stamps of pipewiresrc, so the pipeline's base time
-// has to stay 0 once it is PLAYING; a plain pipeline picks the clock's time.
-func TestScreenPipelineZeroBaseTime(t *testing.T) {
-	const desc = "videotestsrc is-live=true ! identity name=enc ! appsink name=out sync=false"
-	p, err := startScreenPipeline(desc, false)
+// TestScreenPipelineIgnoresSourceTime needs GStreamer. A frame stamped an hour
+// ahead has to come out right away, stamped with its arrival time.
+func TestScreenPipelineIgnoresSourceTime(t *testing.T) {
+	p, err := startScreenPipeline("videotestsrc name=src is-live=true ! video/x-raw,width=16,height=16,framerate=60/1 ! "+
+		"identity name=enc ! appsink name=out sync=false max-buffers=1", false)
 	if err != nil {
 		t.Skip(err)
 	}
 	defer p.Stop()
-	if _, err := p.Pull(); err != nil {
-		t.Fatal(err)
+	pull := func() time.Duration {
+		t.Helper()
+		sample := gstAppSinkTryPullSample(p.sink, uint64(2*time.Second))
+		if sample == 0 {
+			t.Fatal("no frame within 2 s")
+		}
+		defer gstMiniObjectUnref(sample)
+		return time.Duration((*gstBuffer)(gstSampleGetBuffer(sample)).pts)
 	}
-	var getBase func(el uintptr) uint64
-	lib, err := purego.Dlopen("libgstreamer-1.0.so.0", purego.RTLD_NOW|purego.RTLD_GLOBAL)
-	if err != nil {
-		t.Skip(err)
-	}
-	purego.RegisterLibFunc(&getBase, lib, "gst_element_get_base_time")
-	if got := getBase(p.pipe); got != 0 {
-		t.Errorf("screen pipeline base time = %d, want 0", got)
-	}
-
-	plain, err := startGstPipeline(desc)
-	if err != nil {
-		t.Fatal(err)
-	}
-	defer plain.Stop()
-	if _, err := plain.Pull(); err != nil {
-		t.Fatal(err)
-	}
-	if getBase(plain.pipe) == 0 {
-		t.Error("plain pipeline base time is 0, so the check above proves nothing")
+	first := pull()
+	began, last := time.Now(), first
+	gstUtilSetObjectArg(p.watch.src, "timestamp-offset", "3600000000000")
+	for range 10 { // more than the pipeline holds from before the jump
+		pts := pull()
+		if pts < last || pts-first > time.Since(began)+time.Second {
+			t.Fatalf("frame stamped %v after one stamped %v, the first was %v", pts, last, first)
+		}
+		last = pts
 	}
 }
 
-// TestScreenPipelineForcesSystemClock needs GStreamer. No element here provides
-// a clock, so both pipelines end up on the system clock; the flag tells whether
-// one that does, like pipewiresrc, could replace it.
-func TestScreenPipelineForcesSystemClock(t *testing.T) {
+// TestScreenPipelineHasNoClock needs GStreamer. pipewiresrc offers a clock of
+// its own, so having none has to be forced.
+func TestScreenPipelineHasNoClock(t *testing.T) {
 	const desc = "videotestsrc is-live=true ! identity name=enc ! appsink name=out sync=false"
 	p, err := startScreenPipeline(desc, false)
 	if err != nil {
@@ -231,20 +223,17 @@ func TestScreenPipelineForcesSystemClock(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	var ref func(obj uintptr) unsafe.Pointer
-	purego.RegisterLibFunc(&ref, lib, "gst_object_ref")
-	fixedClock := func(pipe uintptr) bool {
-		const flagsOffset = 48         // GstObject.flags, in the public ABI for 64-bit
-		const fixedClockFlag = 1 << 19 // GST_PIPELINE_FLAG_FIXED_CLOCK
-		defer gstObjectUnref(pipe)
-		return *(*uint32)(unsafe.Add(ref(pipe), flagsOffset))&fixedClockFlag != 0
+	var getClock func(el uintptr) uintptr
+	purego.RegisterLibFunc(&getClock, lib, "gst_element_get_clock")
+	if clock := getClock(p.pipe); clock != 0 {
+		gstObjectUnref(clock)
+		t.Error("the screen pipeline has a clock")
 	}
-	if !fixedClock(p.pipe) {
-		t.Error("the screen pipeline can switch to PipeWire's clock")
+	clock := getClock(plain.pipe)
+	if clock == 0 {
+		t.Fatal("a plain pipeline has no clock, so the check above proves nothing")
 	}
-	if fixedClock(plain.pipe) {
-		t.Error("a plain pipeline has a fixed clock, so the check above proves nothing")
-	}
+	gstObjectUnref(clock)
 }
 
 func TestSourceWatchObserve(t *testing.T) {
