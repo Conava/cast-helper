@@ -78,7 +78,14 @@ func (h *helper) thumbnail(file string, size int, to *client) {
 	}
 	ctx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
 	defer cancel()
-	tmp := out + ".part"
+	// A name of its own: another client may ask for the same thumbnail.
+	part, err := os.CreateTemp(filepath.Dir(out), "*.part")
+	if err != nil {
+		reply("")
+		return
+	}
+	part.Close()
+	tmp := part.Name()
 	err = runGst(ctx, desc, map[string]map[string]string{"src": {"location": file}, "sink": {"location": tmp}}, nil)
 	if err != nil || os.Rename(tmp, out) != nil {
 		os.Remove(tmp)
