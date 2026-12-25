@@ -159,7 +159,8 @@ type helper struct {
 	devices      map[string]device
 	noCast       []string
 	stopDiscover context.CancelFunc
-	discoverers  int // the plugin's request plus a start waiting for its device
+	listShown    bool // some client shows the device list
+	lookups      int  // starts waiting for their device
 	sess         activeSession
 	owner        owner // the client that started sess
 	// The portal's restore tokens are single use: the newest one is kept for
@@ -448,19 +449,16 @@ func (h *helper) setDiscovery(from *client, on bool) {
 	h.cmu.Unlock()
 	h.mu.Lock()
 	defer h.mu.Unlock()
-	if on == (h.discoverers&1 == 1) {
+	if on == h.listShown {
 		return
 	}
-	if on {
-		h.discoverers |= 1
-	} else {
-		h.discoverers &^= 1
-	}
+	h.listShown = on
 	h.updateDiscoveryLocked()
 }
 
 func (h *helper) updateDiscoveryLocked() {
-	if h.discoverers != 0 && h.stopDiscover == nil {
+	wanted := h.listShown || h.lookups > 0
+	if wanted && h.stopDiscover == nil {
 		ctx, cancel := context.WithCancel(context.Background())
 		h.stopDiscover = cancel
 		go func() {
@@ -483,7 +481,7 @@ func (h *helper) updateDiscoveryLocked() {
 			}
 		}()
 	}
-	if h.discoverers == 0 && h.stopDiscover != nil {
+	if !wanted && h.stopDiscover != nil {
 		h.stopDiscover()
 		h.stopDiscover = nil
 		h.noCast = nil
@@ -506,12 +504,12 @@ func (h *helper) lookup(id string) (device, bool) {
 		h.mu.Unlock()
 		return d, true
 	}
-	h.discoverers |= 2
+	h.lookups++
 	h.updateDiscoveryLocked()
 	h.mu.Unlock()
 	defer func() {
 		h.mu.Lock()
-		h.discoverers &^= 2
+		h.lookups--
 		h.updateDiscoveryLocked()
 		h.mu.Unlock()
 	}()
