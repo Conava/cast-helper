@@ -590,6 +590,14 @@ func (m *mediaSession) run() (code string, err error) {
 					show(m.index)
 					continue
 				}
+				// The photo on screen may have had no timer: it was alone, or
+				// the last. One that runs is left alone.
+				m.mu.Lock()
+				photo := m.items[m.index].photo()
+				m.mu.Unlock()
+				if advance == nil && pending == nil && photo && m.autoAdvance() {
+					advance = time.After(time.Duration(m.opts.Interval) * time.Second)
+				}
 				m.prune()
 				m.prepareAhead()
 				m.player.update(m)

@@ -643,3 +643,34 @@ func TestStateWhileASongIsPrepared(t *testing.T) {
 	c := startCast(t, queueOptions{}, 0, mediaFile(t, "a.mp3"), linkA)
 	c.wait(t, "playback", func() bool { c.sources(); return c.status()["playerState"] == "PLAYING" })
 }
+
+func TestEditStartsTheSlideshowTimer(t *testing.T) {
+	isolate(t)
+	const a, b, d = "http://127.0.0.1:1/a.jpg", "http://127.0.0.1:1/b.jpg", "http://127.0.0.1:1/d.jpg"
+	t.Run("one photo becomes two", func(t *testing.T) {
+		c := startCast(t, queueOptions{Interval: 1}, 0, a)
+		c.playing(t)
+		c.edit(0, a, b)
+		c.waitLoads(t, 2)
+	})
+	t.Run("photos added after the show ran out", func(t *testing.T) {
+		c := startCast(t, queueOptions{Interval: 1}, 0, a, b)
+		c.waitLoads(t, 2)
+		time.Sleep(1500 * time.Millisecond)
+		c.edit(1, a, b, d)
+		if loads := c.waitLoads(t, 3); loads[2] != "d.jpg" {
+			t.Errorf("loaded %v", loads)
+		}
+	})
+	t.Run("a running timer is left alone", func(t *testing.T) {
+		c := startCast(t, queueOptions{Interval: 2}, 0, a, b)
+		c.waitLoads(t, 1)
+		time.Sleep(1200 * time.Millisecond)
+		c.edit(0, a, b, d)
+		edited := time.Now()
+		c.waitLoads(t, 2)
+		if waited := time.Since(edited); waited > 1500*time.Millisecond {
+			t.Errorf("next photo %v after the edit: the timer started over", waited)
+		}
+	})
+}
