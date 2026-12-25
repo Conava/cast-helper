@@ -1,6 +1,7 @@
 package main
 
 import (
+	"errors"
 	"fmt"
 	"io"
 	"log"
@@ -38,6 +39,8 @@ var (
 	gstBusTimedPopFiltered  func(bus uintptr, timeout uint64, types uint32) uintptr
 	gstMessageGetStructure  func(msg uintptr) uintptr
 	gstMessageParseError    func(msg uintptr, gerr, debug unsafe.Pointer)
+	gstMessageNewEOS        func(src uintptr) uintptr
+	gstBusPost              func(bus, msg uintptr) bool
 	gstSampleGetBuffer      func(sample uintptr) unsafe.Pointer
 	gstBufferGetSize        func(buf unsafe.Pointer) uint64
 	gstBufferExtract        func(buf unsafe.Pointer, offset uint64, dest unsafe.Pointer, size uint64) uint64
@@ -100,6 +103,7 @@ var loadGst = loadOnce(func() error {
 			"gst_element_get_bus":    &gstElementGetBus, "gst_pad_send_event": &gstPadSendEvent,
 			"gst_bus_timed_pop_filtered": &gstBusTimedPopFiltered, "gst_message_get_structure": &gstMessageGetStructure,
 			"gst_message_parse_error": &gstMessageParseError, "gst_sample_get_buffer": &gstSampleGetBuffer,
+			"gst_message_new_eos": &gstMessageNewEOS, "gst_bus_post": &gstBusPost,
 			"gst_buffer_get_size": &gstBufferGetSize, "gst_buffer_extract": &gstBufferExtract,
 			"gst_mini_object_unref": &gstMiniObjectUnref, "gst_object_unref": &gstObjectUnref,
 			"gst_util_set_object_arg": &gstUtilSetObjectArg,
@@ -137,10 +141,42 @@ type gstPipeline struct {
 	pipe, enc, sink uintptr
 	pending         []byte
 	once            sync.Once
-	release         func() // see useGst
+	unuse           func() // see useGst
 	stopped         atomic.Bool
 	failed          chan string // receives the error message if the pipeline fails
 	watch           *sourceWatch
+	busDone         chan struct{} // closed when the bus goroutine has returned
+
+	mu    sync.RWMutex // held for reading while the objects are in use
+	freed bool
+}
+
+// use runs f, unless the pipeline's objects have been freed.
+func (p *gstPipeline) use(f func()) bool {
+	p.mu.RLock()
+	defer p.mu.RUnlock()
+	if p.freed {
+		return false
+	}
+	f()
+	return true
+}
+
+// release drops all references to the GStreamer objects. The pipeline has to
+// be in the NULL state, with no goroutine on its bus.
+func (p *gstPipeline) release() {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	p.freed = true
+	if p.watch != nil {
+		p.watch.close()
+	}
+	for _, obj := range []uintptr{p.enc, p.sink, p.pipe} {
+		if obj != 0 {
+			gstObjectUnref(obj)
+		}
+	}
+	p.unuse()
 }
 
 // Lost is closed when the screen source stopped delivering frames for good
@@ -171,20 +207,16 @@ func startPipeline(desc string, screen, bounded bool, reopen func() (int, error)
 		return nil, fmt.Errorf("loading GStreamer: %w", err)
 	}
 	debugf("pipeline: %s", desc)
-	release := useGst()
-	started := false
-	defer func() {
-		if !started {
-			release()
-		}
-	}()
-	var gerr *gError
-	pipe := gstParseLaunch(desc, unsafe.Pointer(&gerr))
-	if pipe == 0 || gerr != nil {
-		return nil, fmt.Errorf("parse: %s", gerrorMessage(gerr))
+	unuse := useGst()
+	pipe, err := parseLaunch(desc)
+	if err != nil {
+		unuse()
+		return nil, fmt.Errorf("parse: %w", err)
 	}
-	p := &gstPipeline{pipe: pipe, enc: gstBinGetByName(pipe, "enc"), sink: gstBinGetByName(pipe, "out"), failed: make(chan string, 1), release: release}
+	p := &gstPipeline{pipe: pipe, enc: gstBinGetByName(pipe, "enc"), sink: gstBinGetByName(pipe, "out"),
+		failed: make(chan string, 1), busDone: make(chan struct{}), unuse: unuse}
 	if p.enc == 0 || p.sink == 0 {
+		p.release()
 		return nil, fmt.Errorf("pipeline needs elements named enc and out")
 	}
 	if screen {
@@ -197,9 +229,7 @@ func startPipeline(desc string, screen, bounded bool, reopen func() (int, error)
 	if gstElementSetState(pipe, gstStatePlaying) == 0 {
 		reason := busErrors(pipe) // going to NULL flushes the bus
 		gstElementSetState(pipe, gstStateNull)
-		if p.watch != nil {
-			p.watch.close()
-		}
+		p.release()
 		if reason == "" {
 			return nil, fmt.Errorf("pipeline refused to start")
 		}
@@ -210,11 +240,29 @@ func startPipeline(desc string, screen, bounded bool, reopen func() (int, error)
 	} else {
 		go p.watchBus()
 	}
-	started = true
 	return p, nil
 }
 
+// parseLaunch builds the pipeline desc describes. GStreamer can return one
+// along with an error, which is dropped here.
+func parseLaunch(desc string) (uintptr, error) {
+	var gerr *gError
+	pipe := gstParseLaunch(desc, unsafe.Pointer(&gerr))
+	if pipe != 0 && gerr == nil {
+		return pipe, nil
+	}
+	err := errors.New(gerrorMessage(gerr))
+	if gerr != nil {
+		gstErrorFree(gerr)
+	}
+	if pipe != 0 {
+		gstObjectUnref(pipe)
+	}
+	return 0, err
+}
+
 func (p *gstPipeline) watchBus() {
+	defer close(p.busDone)
 	bus := gstElementGetBus(p.pipe)
 	defer gstObjectUnref(bus)
 	msg := gstBusTimedPopFiltered(bus, gstClockNone, gstMsgEOS|gstMsgError)
@@ -238,16 +286,19 @@ const formatForgotten = "unhandled format"
 // when sourceWatch asks for it. One goroutine does both, so an error it takes
 // from the bus never belongs to a source it has replaced since.
 func (p *gstPipeline) watchScreen() {
+	defer close(p.busDone)
 	bus := gstElementGetBus(p.pipe)
 	defer gstObjectUnref(bus)
 	w := p.watch
 	for !p.stopped.Load() {
-		msg := gstBusTimedPopFiltered(bus, uint64(staleAfter/4), gstMsgError)
-		if msg != 0 {
+		msg := gstBusTimedPopFiltered(bus, uint64(staleAfter/4), gstMsgEOS|gstMsgError)
+		if msg != 0 && gstMessageGetStructure(msg) == 0 {
+			gstMiniObjectUnref(msg) // EOS, which Stop posts to end the wait
+		} else if msg != 0 {
 			reason := errorMessage(msg)
 			gstMiniObjectUnref(msg)
 			switch {
-			case p.stopped.Load(): // the encoder complains about being stopped mid-frame
+			case p.stopped.Load():
 				return
 			case strings.Contains(reason, formatForgotten):
 				w.renegotiate(p)
@@ -300,22 +351,33 @@ func busErrors(pipe uintptr) string {
 
 // Pull returns the next buffer from the appsink, one encoded frame or packet.
 func (p *gstPipeline) Pull() ([]byte, error) {
-	for {
-		sample := gstAppSinkTryPullSample(p.sink, 100_000_000) // 100 ms
-		if sample == 0 {
-			if gstAppSinkIsEOS(p.sink) || p.stopped.Load() {
-				return nil, io.EOF
-			}
-			continue
+	var b []byte
+	var end bool
+	for b == nil && !end {
+		// Released between tries, so that release doesn't wait for a frame.
+		if !p.use(func() { b, end = p.tryPull() }) {
+			end = true
 		}
-		buf := gstSampleGetBuffer(sample)
-		b := make([]byte, gstBufferGetSize(buf))
-		if len(b) > 0 {
-			gstBufferExtract(buf, 0, unsafe.Pointer(&b[0]), uint64(len(b)))
-		}
-		gstMiniObjectUnref(sample)
-		return b, nil
 	}
+	if end {
+		return nil, io.EOF
+	}
+	return b, nil
+}
+
+// tryPull waits briefly for a buffer. end reports that none will follow.
+func (p *gstPipeline) tryPull() (b []byte, end bool) {
+	sample := gstAppSinkTryPullSample(p.sink, 100_000_000) // 100 ms
+	if sample == 0 {
+		return nil, gstAppSinkIsEOS(p.sink) || p.stopped.Load()
+	}
+	defer gstMiniObjectUnref(sample)
+	buf := gstSampleGetBuffer(sample)
+	b = make([]byte, gstBufferGetSize(buf))
+	if len(b) > 0 {
+		gstBufferExtract(buf, 0, unsafe.Pointer(&b[0]), uint64(len(b)))
+	}
+	return b, false
 }
 
 // Read hands out the appsink's buffers as one byte stream.
@@ -336,6 +398,10 @@ func (p *gstPipeline) Read(b []byte) (int, error) {
 // Where the event isn't enough, setting target-usage (to the value it has)
 // makes the encoder start over with an IDR frame, without blocking either.
 func (p *gstPipeline) KeyFrame() {
+	p.use(p.keyFrame)
+}
+
+func (p *gstPipeline) keyFrame() {
 	var major, minor, micro, nano uint32
 	gstVersion(&major, &minor, &micro, &nano)
 	if forcesPlainI(major, minor, micro) {
@@ -355,20 +421,27 @@ func forcesPlainI(major, minor, micro uint32) bool {
 }
 
 func (p *gstPipeline) SetBitrate(kbps int) {
-	gstUtilSetObjectArg(p.enc, "bitrate", fmt.Sprint(kbps))
+	p.use(func() { gstUtilSetObjectArg(p.enc, "bitrate", fmt.Sprint(kbps)) })
 }
 
+// Stop ends the pipeline and frees its GStreamer objects. Later calls on it do
+// nothing, and Pull returns io.EOF.
 func (p *gstPipeline) Stop() {
 	p.once.Do(func() {
 		if p.watch != nil {
 			p.watch.lockForStop()
-			defer p.watch.reconnect.Unlock()
 		}
 		p.stopped.Store(true)
-		gstElementSetState(p.pipe, gstStateNull)
 		if p.watch != nil {
-			p.watch.close()
+			p.watch.reconnect.Unlock() // the bus goroutine may be waiting for it
 		}
+		// The bus goroutine has to be gone before NULL, which empties the bus
+		// and with it the message that wakes it.
+		bus := gstElementGetBus(p.pipe)
+		gstBusPost(bus, gstMessageNewEOS(0))
+		gstObjectUnref(bus)
+		<-p.busDone
+		gstElementSetState(p.pipe, gstStateNull)
 		p.release()
 	})
 }

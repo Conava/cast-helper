@@ -3,8 +3,13 @@ package main
 import (
 	"errors"
 	"fmt"
+	"io"
+	"os"
+	"os/exec"
+	"runtime"
 	"slices"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 
@@ -648,5 +653,188 @@ func TestResizeInSharedMemory(t *testing.T) {
 			t.Fatalf("no frame %d after the resize, errors: %q", i, busErrors(p.pipe))
 		}
 		gstMiniObjectUnref(sample)
+	}
+}
+
+var finalized sync.Map // GObject -> struct{}, filled by the weak ref callback
+
+var finalizedCallback = sync.OnceValue(func() uintptr {
+	return purego.NewCallback(func(data, object uintptr) uintptr {
+		finalized.Store(object, struct{}{})
+		return 0
+	})
+})
+
+// watchFinalize returns a check for whether GStreamer has freed the object.
+func watchFinalize(t *testing.T, object uintptr) func() bool {
+	t.Helper()
+	lib, err := purego.Dlopen("libgobject-2.0.so.0", purego.RTLD_NOW|purego.RTLD_GLOBAL)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var weakRef func(object, notify, data uintptr)
+	purego.RegisterLibFunc(&weakRef, lib, "g_object_weak_ref")
+	finalized.Delete(object)
+	weakRef(object, finalizedCallback(), 0)
+	return func() bool {
+		_, ok := finalized.Load(object)
+		return ok
+	}
+}
+
+func openFiles(t *testing.T) int {
+	t.Helper()
+	fds, err := os.ReadDir("/proc/self/fd")
+	if err != nil {
+		t.Skip(err)
+	}
+	return len(fds)
+}
+
+// TestStopReleasesPipeline needs GStreamer: after Stop, or a refused start,
+// nothing of a pipeline stays behind.
+func TestStopReleasesPipeline(t *testing.T) {
+	const desc = "videotestsrc is-live=true name=src ! identity name=enc ! appsink name=out sync=false max-buffers=1 drop=true"
+	cycle := func(t *testing.T, start func() (*gstPipeline, error), check bool) {
+		t.Helper()
+		p, err := start()
+		if err != nil {
+			t.Skip(err)
+		}
+		if _, err := p.Pull(); err != nil {
+			t.Fatal(err)
+		}
+		freed := map[string]func() bool{}
+		if check {
+			bus := gstElementGetBus(p.pipe)
+			freed["bus"] = watchFinalize(t, bus)
+			gstObjectUnref(bus)
+			freed["pipeline"] = watchFinalize(t, p.pipe)
+			freed["encoder"] = watchFinalize(t, p.enc)
+			freed["sink"] = watchFinalize(t, p.sink)
+			if p.watch != nil {
+				freed["source"] = watchFinalize(t, p.watch.src)
+				freed["source pad"] = watchFinalize(t, p.watch.pad)
+			}
+		}
+		p.Stop()
+		for name, done := range freed {
+			if !done() {
+				t.Errorf("%s still referenced after Stop", name)
+			}
+		}
+	}
+	for name, start := range map[string]func() (*gstPipeline, error){
+		"plain":  func() (*gstPipeline, error) { return startGstPipeline(desc) },
+		"screen": func() (*gstPipeline, error) { return startScreenPipeline(desc, false) },
+		"refused": func() (*gstPipeline, error) {
+			p, err := startScreenPipeline("filesrc location=/nonexistent/none name=src ! identity name=enc ! appsink name=out", false)
+			if err == nil {
+				return p, nil
+			}
+			return startGstPipeline(desc)
+		},
+		"no encoder": func() (*gstPipeline, error) {
+			if p, err := startGstPipeline("videotestsrc ! appsink name=out"); err == nil {
+				return p, nil
+			}
+			return startGstPipeline(desc)
+		},
+	} {
+		t.Run(name, func(t *testing.T) {
+			cycle(t, start, true)
+			goroutines, files := runtime.NumGoroutine(), openFiles(t)
+			for range 20 {
+				cycle(t, start, false)
+			}
+			// Goroutines of earlier tests may still be ending, so only growth counts.
+			if got := runtime.NumGoroutine(); got > goroutines+2 {
+				t.Errorf("%d goroutines after 20 more casts, %d before", got, goroutines)
+			}
+			if got := openFiles(t); got > files+4 {
+				t.Errorf("%d open files after 20 more casts, %d before", got, files)
+			}
+		})
+	}
+}
+
+// inOwnProcess runs the calling test again in a process of its own, where GStreamer
+// is not loaded yet, and reports whether this is that process.
+func inOwnProcess(t *testing.T, env ...string) bool {
+	t.Helper()
+	const marker = "CAST_HELPER_TEST_CHILD"
+	if os.Getenv(marker) == t.Name() {
+		return true
+	}
+	cmd := exec.Command(os.Args[0], "-test.run=^"+t.Name()+"$", "-test.v")
+	cmd.Env = append(append(os.Environ(), env...), marker+"="+t.Name())
+	out, err := cmd.CombinedOutput()
+	switch {
+	case err != nil:
+		t.Fatalf("%v\n%s", err, out)
+	case strings.Contains(string(out), "--- SKIP"):
+		t.Skipf("%s", out)
+	}
+	return false
+}
+
+// TestCallsAfterStop needs GStreamer: the senders and the bitrate control run
+// on their own goroutines and can call into a pipeline during and after Stop.
+// A call on a freed object only logs a warning, so GLib is told to abort on one.
+func TestCallsAfterStop(t *testing.T) {
+	if !inOwnProcess(t, "G_DEBUG=fatal-criticals") {
+		return
+	}
+	for range 20 {
+		p, err := startScreenPipeline("videotestsrc is-live=true name=src ! identity name=enc ! appsink name=out sync=false max-buffers=1 drop=true", false)
+		if err != nil {
+			t.Skip(err)
+		}
+		var wg sync.WaitGroup
+		done := make(chan struct{})
+		for _, call := range []func(){p.KeyFrame, func() { p.SetBitrate(500) }} {
+			wg.Add(1)
+			go func() {
+				defer wg.Done()
+				for {
+					select {
+					case <-done:
+						call() // once more, after Stop has returned
+						return
+					default:
+						call()
+					}
+				}
+			}()
+		}
+		pulled := make(chan error, 1)
+		go func() {
+			for {
+				if _, err := p.Pull(); err != nil {
+					pulled <- err
+					return
+				}
+			}
+		}()
+		time.Sleep(5 * time.Millisecond)
+		began := time.Now()
+		p.Stop()
+		if took := time.Since(began); took > time.Second {
+			t.Errorf("Stop took %v", took)
+		}
+		close(done)
+		wg.Wait()
+		select {
+		case err := <-pulled:
+			if err != io.EOF {
+				t.Errorf("Pull ended with %v", err)
+			}
+		case <-time.After(5 * time.Second):
+			t.Fatal("Pull still blocked after Stop")
+		}
+		if _, err := p.Pull(); err != io.EOF {
+			t.Errorf("Pull after Stop: %v", err)
+		}
+		p.Stop()
 	}
 }

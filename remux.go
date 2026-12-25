@@ -331,10 +331,9 @@ func runGst(ctx context.Context, desc string, props map[string]map[string]string
 		return fmt.Errorf("loading GStreamer: %w", err)
 	}
 	defer useGst()()
-	var gerr *gError
-	pipe := gstParseLaunch(desc, unsafe.Pointer(&gerr))
-	if pipe == 0 || gerr != nil {
-		return fmt.Errorf("pipeline: %s", gerrorMessage(gerr))
+	pipe, err := parseLaunch(desc)
+	if err != nil {
+		return fmt.Errorf("pipeline: %w", err)
 	}
 	defer gstObjectUnref(pipe)
 	for name, kv := range props {
@@ -366,6 +365,7 @@ func runGst(ctx context.Context, desc string, props map[string]map[string]string
 		if gstMessageGetStructure(msg) == 0 {
 			return nil // EOS
 		}
+		var gerr *gError
 		var debug uintptr
 		gstMessageParseError(msg, unsafe.Pointer(&gerr), unsafe.Pointer(&debug))
 		return errors.New(gerrorMessage(gerr))
