@@ -190,8 +190,8 @@ func runAttach() error {
 	stdinDone := make(chan struct{})
 	go func() {
 		io.Copy(conn, os.Stdin)
+		close(stdinDone) // before CloseWrite, which makes the server hang up
 		conn.(*net.UnixConn).CloseWrite()
-		close(stdinDone)
 	}()
 	io.Copy(os.Stdout, conn)
 	select {
