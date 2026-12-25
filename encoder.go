@@ -1,0 +1,325 @@
+package main
+
+import (
+	"context"
+	"errors"
+	"fmt"
+	"log"
+	"os"
+	"path/filepath"
+	"sync"
+	"time"
+)
+
+// Without a VA-API encoder the screen is encoded by NVENC. There are two ways
+// to get the picture from the compositor to it: OpenGL, where it stays on the
+// GPU, and a copy through system memory. Whether a compositor's buffers can be
+// imported in OpenGL only shows with the first frame, so startWays waits for
+// one and otherwise tries the next way.
+
+const (
+	kindVAAPI = "vaapi"
+	kindNVENC = "nvenc"
+)
+
+// videoEncoder is a GStreamer encoder for one codec. VA-API encoders carry only
+// their names, because videoPipeline builds their pipelines.
+type videoEncoder struct {
+	kind, codec, element string
+
+	live         string // properties for mirroring, with the GOP length and the bitrate to fill in
+	format       string // of the raw picture it takes
+	bitrateScale int    // turns kbit/s into the unit of its bitrate property
+	glMemory     bool   // takes the picture as an OpenGL texture
+}
+
+// pickEncoder returns the encoder for codec, VA-API before NVENC.
+func pickEncoder(codec string) (videoEncoder, bool) {
+	nodes, _ := filepath.Glob("/dev/dri/renderD*")
+	_, minor, _ := gstRelease()
+	return chooseEncoder(codec, nodes, hasElement, minor)
+}
+
+func chooseEncoder(codec string, nodes []string, has func(string) bool, gstMinor uint32) (videoEncoder, bool) {
+	if fakeGPU != "" {
+		return videoEncoder{}, false
+	}
+	if _, enc, ok := pickVAElements(codec, nodes, has); ok {
+		return videoEncoder{kind: kindVAAPI, codec: codec, element: enc, format: "NV12", bitrateScale: 1}, true
+	}
+	return chooseNVENC(codec, has, gstMinor)
+}
+
+// nvencMinor is the first GStreamer 1.x whose NVENC encoders have the presets.
+const nvencMinor = 24
+
+// chooseNVENC names the encoder by GStreamer version: before 1.26 it is called
+// nvcudah264enc, and nvh264enc is an older element with other properties. The
+// properties leave out those that only exist on some GPUs, such as bframes,
+// because they would fail to parse on the others. tune only counts together
+// with a preset.
+func chooseNVENC(codec string, has func(string) bool, gstMinor uint32) (videoEncoder, bool) {
+	name, rate, zeroDelay := "nv", "rc-mode", "zerolatency"
+	switch {
+	case gstMinor < nvencMinor:
+		return videoEncoder{}, false
+	case gstMinor < 26:
+		name, rate, zeroDelay = "nvcuda", "rate-control", "zero-reorder-delay"
+	}
+	e := videoEncoder{kind: kindNVENC, codec: codec, element: name + "h264enc", format: "NV12", bitrateScale: 1, glMemory: true,
+		live: "preset=p4 tune=low-latency " + rate + "=cbr " + zeroDelay + "=true aud=true repeat-sequence-header=true gop-size=%d bitrate=%d"}
+	if codec == "hevc" {
+		e.element = name + "h265enc"
+	}
+	return e, has(e.element)
+}
+
+// nvEncoder reports whether GStreamer offers any NVENC encoder.
+var nvEncoder = func() bool {
+	_, minor, _ := gstRelease()
+	_, h264 := chooseNVENC("h264", hasElement, minor)
+	_, hevc := chooseNVENC("hevc", hasElement, minor)
+	return h264 || hevc
+}
+
+// describe is the encoder as part of a mirroring pipeline, with a key frame
+// every two seconds.
+func (e videoEncoder) describe(fps, kbps int) string {
+	return e.element + " name=enc " + fmt.Sprintf(e.live, 2*fps, kbps*e.bitrateScale)
+}
+
+const testLimit = 5 * time.Second
+
+// encoderTests holds the last result of encoderWorks by element, nil for success.
+var (
+	encoderTestsMu sync.Mutex
+	encoderTests   = map[string]error{}
+)
+
+// encoderWorks encodes two frames, because an encoder can be registered and
+// still fail: after a driver update without a reboot, for example. A success
+// counts until the helper exits, a failure is tested again.
+func encoderWorks(e videoEncoder) error {
+	if tested, err := lastTest(e.element); tested && err == nil {
+		return nil
+	}
+	_, caps := e.stream()
+	err := testEncode(fmt.Sprintf("videotestsrc num-buffers=2 ! video/x-raw,format=%s,width=640,height=360,framerate=30/1 ! "+
+		"%s ! %s,profile=main ! fakesink", e.format, e.describe(30, 2000), caps), testLimit)
+	if err != nil {
+		err = fmt.Errorf("%s failed its test: %w", e.element, err)
+		log.Print(err)
+	}
+	encoderTestsMu.Lock()
+	defer encoderTestsMu.Unlock()
+	encoderTests[e.element] = err
+	return err
+}
+
+// lastTest is the last result of encoderWorks for an element, without running it.
+func lastTest(element string) (tested bool, err error) {
+	encoderTestsMu.Lock()
+	defer encoderTestsMu.Unlock()
+	err, tested = encoderTests[element]
+	return tested, err
+}
+
+// testEncode runs a pipeline that ends by itself. Tests replace it.
+var testEncode = func(desc string, limit time.Duration) error {
+	ctx, cancel := context.WithTimeout(context.Background(), limit)
+	defer cancel()
+	err := runGst(ctx, desc, nil, nil)
+	if errors.Is(err, context.DeadlineExceeded) {
+		return fmt.Errorf("no picture within %v", limit)
+	}
+	return err
+}
+
+// stream names the parser and the caps of the encoded stream.
+func (e videoEncoder) stream() (parse, caps string) {
+	if e.codec == "hevc" {
+		return "h265parse", "video/x-h265"
+	}
+	return "h264parse", "video/x-h264"
+}
+
+// gstRelease is the version of the installed GStreamer, zero without one.
+func gstRelease() (major, minor, micro uint32) {
+	var nano uint32
+	if loadGst() == nil {
+		gstVersion(&major, &minor, &micro, &nano)
+	}
+	return major, minor, micro
+}
+
+// captureWay is how the picture gets from the compositor to the encoder.
+type captureWay string
+
+const (
+	wayGL   captureWay = "gl"
+	wayCopy captureWay = "copy"
+)
+
+func (w captureWay) String() string {
+	if w == wayGL {
+		return "OpenGL"
+	}
+	return "a copy through memory"
+}
+
+// captureWays lists the ways to try. CAST_CAPTURE=gl or copy limits them to
+// one, for testing.
+func captureWays() []captureWay {
+	nodes, _ := filepath.Glob("/dev/dri/renderD*")
+	return orderWays(os.Getenv("CAST_CAPTURE"), len(nodes) > 0)
+}
+
+// orderWays puts the copy first without a render node, because OpenGL then runs
+// in software and costs far more CPU time than the copy.
+func orderWays(only string, renderNode bool) []captureWay {
+	switch {
+	case only == string(wayGL) || only == string(wayCopy):
+		return []captureWay{captureWay(only)}
+	case renderNode:
+		return []captureWay{wayGL, wayCopy}
+	}
+	return []captureWay{wayCopy, wayGL}
+}
+
+type screenFormat struct{ width, height, fps, kbps int }
+
+// fitShader scales the picture into the output and draws black borders around
+// it. A difference of less than 3 pixels is rounding and gets no border. The
+// vertex shader is GStreamer's own one in GLSL ES 3.00, since both have to use
+// the same version.
+const fitShader = `glshader fragment="#version 300 es
+precision highp float;
+in vec2 v_texcoord;
+out vec4 color;
+uniform sampler2D tex;
+uniform float width, height;
+void main() {
+  vec2 box = vec2(width, height), src = vec2(textureSize(tex, 0));
+  vec2 fit = src * min(box.x / src.x, box.y / src.y);
+  fit = mix(fit, box, lessThan(box - fit, vec2(3.0)));
+  vec2 p = (v_texcoord - 0.5) * box / fit + 0.5;
+  color = vec4(p == clamp(p, 0.0, 1.0) ? texture(tex, p).rgb : vec3(0.0), 1.0);
+}" vertex="#version 300 es
+in vec4 a_position;
+in vec2 a_texcoord;
+out vec2 v_texcoord;
+void main() { gl_Position = a_position; v_texcoord = a_texcoord; }"`
+
+// scaleTo takes the compositor's picture and scales it into w x h with borders.
+// raw are the caps it ends in.
+func (e videoEncoder) scaleTo(way captureWay, w, h int) (desc, raw string) {
+	size := fmt.Sprintf("width=%d,height=%d,pixel-aspect-ratio=1/1", w, h)
+	format := fmt.Sprintf("format=%s,colorimetry=bt709,%s", e.format, size)
+	raw = "video/x-raw," + format
+	if way == wayCopy {
+		return "video/x-raw,pixel-aspect-ratio=1/1 ! videoconvertscale add-borders=true n-threads=2 ! " + raw, raw
+	}
+	gl := "video/x-raw(memory:GLMemory),"
+	desc = "video/x-raw(ANY),pixel-aspect-ratio=1/1 ! glupload ! glcolorconvert ! " + fitShader + " ! " + gl + size + " ! glcolorconvert ! " + gl + format
+	if e.glMemory {
+		return desc, gl + format
+	}
+	return desc + " ! gldownload ! " + raw, raw
+}
+
+// screenPipeline is videoPipeline for the encoders other than VA-API. The
+// stream is node, reached over the PipeWire connection fd.
+func screenPipeline(e videoEncoder, way captureWay, fd uintptr, node uint32, f screenFormat) string {
+	// provide-clock=false: see startScreenPipeline.
+	return fmt.Sprintf("pipewiresrc name=src fd=%d path=%d do-timestamp=true keepalive-time=%d provide-clock=false ! ",
+		fd, node, 1+999/f.fps) + e.fromCapture(way, f)
+}
+
+// fromCapture is the part of screenPipeline after the source.
+func (e videoEncoder) fromCapture(way captureWay, f screenFormat) string {
+	scale, raw := e.scaleTo(way, f.width, f.height)
+	parse, caps := e.stream()
+	return fmt.Sprintf("%s ! videorate skip-to-first=true ! %s,framerate=%d/1 ! "+
+		"queue max-size-buffers=1 max-size-bytes=0 max-size-time=0 leaky=downstream ! %s ! %s,profile=main ! "+
+		"%s config-interval=-1 ! %s,stream-format=byte-stream,alignment=au ! appsink name=out sync=false max-buffers=4",
+		scale, raw, f.fps, e.describe(f.fps, f.kbps), caps, parse, caps)
+}
+
+// firstPictureLimit is how long a way may take to its first encoded picture.
+const firstPictureLimit = 4 * time.Second
+
+// awaitOutput waits for the first encoded picture and keeps it for Read. After
+// an error the pipeline is of no more use.
+func (p *gstPipeline) awaitOutput(ctx context.Context, limit time.Duration) error {
+	for deadline := time.Now().Add(limit); ; {
+		select {
+		case reason := <-p.failed:
+			return errors.New(reason)
+		case <-ctx.Done():
+			return ctx.Err()
+		default:
+		}
+		b, end := p.tryPull()
+		switch {
+		case len(b) > 0:
+			p.pending = b
+			return nil
+		case end:
+			select {
+			case reason := <-p.failed: // may arrive after the end of the stream it caused
+				return errors.New(reason)
+			case <-ctx.Done():
+				return ctx.Err()
+			case <-time.After(time.Second):
+				return errors.New("the stream ended without a picture")
+			}
+		case time.Now().After(deadline):
+			return fmt.Errorf("no picture within %v", limit)
+		}
+	}
+}
+
+// startWays starts the screen cast in the first of ways that delivers a picture
+// within limit. start starts the pipeline for a way. A pipeline uses up its
+// connection to PipeWire, so reconnect opens a new one before each further way.
+func startWays(ctx context.Context, ways []captureWay, limit time.Duration,
+	start func(captureWay) (*gstPipeline, error), reconnect func(context.Context) error) (*gstPipeline, error) {
+	var failed error
+	fail := func(err error) {
+		if failed != nil {
+			err = fmt.Errorf("%w; %w", failed, err) // one line in the log, unlike errors.Join
+		}
+		failed = err
+	}
+	for i, way := range ways {
+		if i > 0 {
+			if err := reconnect(ctx); err != nil {
+				fail(err)
+				break
+			}
+		}
+		began := time.Now()
+		p, err := start(way)
+		if err == nil {
+			if err = p.awaitOutput(ctx, limit); err == nil {
+				log.Printf("screen: first picture over %v after %v", way, time.Since(began).Round(time.Millisecond))
+				return p, nil
+			}
+			p.discard()
+		}
+		if ctx.Err() != nil {
+			break
+		}
+		err = fmt.Errorf("screen over %v failed: %w", way, err)
+		fail(err)
+		if i+1 < len(ways) {
+			log.Printf("%v, trying %v", err, ways[i+1])
+		} else {
+			log.Print(err)
+		}
+	}
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
+	return nil, failed
+}

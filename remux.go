@@ -344,7 +344,7 @@ func runGst(ctx context.Context, desc string, props map[string]map[string]string
 	}
 	defer gstElementSetState(pipe, gstStateNull)
 	if gstElementSetState(pipe, gstStatePlaying) == 0 {
-		return errors.New("pipeline refused to start")
+		return refusedStart(pipe)
 	}
 	bus := gstElementGetBus(pipe)
 	defer gstObjectUnref(bus)
@@ -361,9 +361,7 @@ func runGst(ctx context.Context, desc string, props map[string]map[string]string
 		if gstMessageGetStructure(msg) == 0 {
 			return nil // EOS
 		}
-		var debug uintptr
-		gstMessageParseError(msg, unsafe.Pointer(&gerr), unsafe.Pointer(&debug))
-		return errors.New(gerrorMessage(gerr))
+		return errors.New(errorMessage(msg))
 	}
 	return ctx.Err()
 }

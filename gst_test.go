@@ -2,6 +2,7 @@ package main
 
 import (
 	"slices"
+	"strings"
 	"testing"
 	"time"
 
@@ -288,16 +289,65 @@ func TestStopWaitsForReconnect(t *testing.T) {
 }
 
 // TestFailedStartReleasesWatch needs GStreamer: a pipeline that refuses to
-// start must not leave its source watch registered.
+// start names the reason and must not leave its source watch registered.
 func TestFailedStartReleasesWatch(t *testing.T) {
+	needElements(t, "filesrc")
 	before := sourceCount()
 	p, err := startScreenPipeline("filesrc location=/nonexistent/none name=src ! identity name=enc ! appsink name=out", false)
 	if err == nil {
 		p.Stop()
-		t.Skip("pipeline started")
+		t.Fatal("pipeline started")
+	}
+	if want := `pipeline refused to start: Resource not found: No such file "/nonexistent/none"`; !strings.HasPrefix(err.Error(), want) {
+		t.Errorf("got %v\nwant %s", err, want)
 	}
 	if got := sourceCount(); got != before {
 		t.Errorf("%d source watches registered after a failed start, want %d", got, before)
+	}
+}
+
+func TestAddReason(t *testing.T) {
+	const where = "gstx.c(12): gst_x_start (): /GstPipeline:pipeline0/GstX:x0:"
+	for _, c := range []struct{ name, message, debug, want string }{
+		{"a reason", "Could not encode stream.", where + "\nFailed to open session", "Could not encode stream: Failed to open session"},
+		{"an empty reason", "Could not encode stream.", where + "\n", "Could not encode stream."},
+		{"only the place", "Could not encode stream.", where, "Could not encode stream."},
+		{"no debug string", "Could not encode stream.", "", "Could not encode stream."},
+		{"several lines", "Failed:\n\n0:3: error\n", where + "\n line 1\nline 2\n", "Failed: 0:3: error: line 1 line 2"},
+	} {
+		if got := addReason(c.message, c.debug); got != c.want {
+			t.Errorf("%s: got %q, want %q", c.name, got, c.want)
+		}
+	}
+}
+
+func TestErrorsNameTheReason(t *testing.T) {
+	needElements(t, "filesrc", "videoconvert")
+	captureLog(t)
+	run := func(desc string) error { return runGst(t.Context(), desc, nil, nil) }
+	await := func(desc string) error {
+		p, err := startGstPipeline(desc)
+		if err != nil {
+			return err
+		}
+		defer p.discard()
+		return p.awaitOutput(t.Context(), 10*time.Second)
+	}
+	const notNegotiated = "Internal data stream error: streaming stopped, reason not-negotiated (-4)"
+	for _, c := range []struct {
+		name  string
+		start func(desc string) error
+		desc  string
+		want  string
+	}{
+		{"failed negotiation", run, "fakesrc ! videoconvert ! fakesink", notNegotiated},
+		{"failed negotiation while mirroring", await, "fakesrc ! videoconvert name=enc ! appsink name=out", notNegotiated},
+		{"refused start", run, "filesrc location=/nonexistent/none ! fakesink",
+			`pipeline refused to start: Resource not found: No such file "/nonexistent/none"`},
+	} {
+		if err := c.start(c.desc); err == nil || !strings.HasPrefix(err.Error(), c.want) {
+			t.Errorf("%s: got %v\nwant %s", c.name, err, c.want)
+		}
 	}
 }
 

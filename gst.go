@@ -1,10 +1,13 @@
 package main
 
 import (
+	"errors"
 	"fmt"
 	"io"
 	"log"
 	"os"
+	"slices"
+	"strings"
 	"sync"
 	"sync/atomic"
 	"time"
@@ -17,6 +20,7 @@ import (
 // and CGO-free while still controlling the encoder of a running pipeline.
 var (
 	gstInit                 func(argc, argv unsafe.Pointer)
+	gstVersion              func(major, minor, micro, nano *uint32)
 	gstParseLaunch          func(desc string, err unsafe.Pointer) uintptr
 	gstBinGetByName         func(bin uintptr, name string) uintptr
 	gstElementSetState      func(el uintptr, state int32) int32
@@ -33,6 +37,8 @@ var (
 	gstBusTimedPopFiltered  func(bus uintptr, timeout uint64, types uint32) uintptr
 	gstMessageGetStructure  func(msg uintptr) uintptr
 	gstMessageParseError    func(msg uintptr, gerr, debug unsafe.Pointer)
+	gstMessageNewEOS        func(src uintptr) uintptr
+	gstBusPost              func(bus, msg uintptr) bool
 	gstSampleGetBuffer      func(sample uintptr) uintptr
 	gstBufferGetSize        func(buf uintptr) uint64
 	gstBufferExtract        func(buf uintptr, offset uint64, dest unsafe.Pointer, size uint64) uint64
@@ -43,6 +49,8 @@ var (
 	gstAppSinkTryPullSample func(sink uintptr, timeout uint64) uintptr
 	gstAppSinkIsEOS         func(sink uintptr) bool
 	gstForceKeyUnit         func(runningTime uint64, allHeaders bool, count uint32) uintptr
+	gstFree                 func(p unsafe.Pointer) // g_free
+	gstErrorFree            func(gerr *gError)
 
 	gstRegistryGet          func() uintptr
 	gstRegistryFindPlugin   func(registry uintptr, name string) uintptr
@@ -79,7 +87,7 @@ func loadOnce(load func() error) func() error {
 var loadGst = loadOnce(func() error {
 	libs := map[string]map[string]any{
 		"libgstreamer-1.0.so.0": {
-			"gst_init": &gstInit, "gst_parse_launch": &gstParseLaunch, "gst_bin_get_by_name": &gstBinGetByName,
+			"gst_init": &gstInit, "gst_version": &gstVersion, "gst_parse_launch": &gstParseLaunch, "gst_bin_get_by_name": &gstBinGetByName,
 			"gst_element_set_state": &gstElementSetState, "gst_element_get_static_pad": &gstElementGetStaticPad,
 			"gst_element_set_start_time": &gstElementSetStartTime, "gst_element_set_base_time": &gstElementSetBaseTime,
 			"gst_element_sync_state_with_parent": &gstElementSyncState, "gst_pad_add_probe": &gstPadAddProbe,
@@ -88,6 +96,7 @@ var loadGst = loadOnce(func() error {
 			"gst_element_get_bus":    &gstElementGetBus, "gst_pad_send_event": &gstPadSendEvent,
 			"gst_bus_timed_pop_filtered": &gstBusTimedPopFiltered, "gst_message_get_structure": &gstMessageGetStructure,
 			"gst_message_parse_error": &gstMessageParseError, "gst_sample_get_buffer": &gstSampleGetBuffer,
+			"gst_message_new_eos": &gstMessageNewEOS, "gst_bus_post": &gstBusPost,
 			"gst_buffer_get_size": &gstBufferGetSize, "gst_buffer_extract": &gstBufferExtract,
 			"gst_mini_object_unref": &gstMiniObjectUnref, "gst_object_unref": &gstObjectUnref,
 			"gst_util_set_object_arg":  &gstUtilSetObjectArg,
@@ -95,6 +104,8 @@ var loadGst = loadOnce(func() error {
 			"gst_registry_get":         &gstRegistryGet, "gst_registry_find_plugin": &gstRegistryFindPlugin,
 			"gst_registry_remove_plugin": &gstRegistryRemovePlugin, "gst_plugin_is_loaded": &gstPluginIsLoaded,
 			"gst_update_registry": &gstUpdateRegistry,
+			// From glib, a dependency of this library. The Nix package has no path to open glib by name.
+			"g_free": &gstFree, "g_error_free": &gstErrorFree,
 		},
 		"libgstapp-1.0.so.0": {
 			"gst_app_sink_try_pull_sample": &gstAppSinkTryPullSample, "gst_app_sink_is_eos": &gstAppSinkIsEOS,
@@ -126,6 +137,7 @@ type gstPipeline struct {
 	stopped         atomic.Bool
 	failed          chan string // receives the error message if the pipeline fails
 	watch           *sourceWatch
+	busDone         chan struct{} // closed when the bus goroutine has returned
 }
 
 // Lost is closed when the screen source stopped delivering frames for good
@@ -165,10 +177,15 @@ func startPipeline(desc string, zeroBase, bounded bool) (*gstPipeline, error) {
 	var gerr *gError
 	pipe := gstParseLaunch(desc, unsafe.Pointer(&gerr))
 	if pipe == 0 || gerr != nil {
+		if pipe != 0 {
+			gstObjectUnref(pipe)
+		}
 		return nil, fmt.Errorf("parse: %s", gerrorMessage(gerr))
 	}
-	p := &gstPipeline{pipe: pipe, enc: gstBinGetByName(pipe, "enc"), sink: gstBinGetByName(pipe, "out"), failed: make(chan string, 1), release: release}
+	p := &gstPipeline{pipe: pipe, enc: gstBinGetByName(pipe, "enc"), sink: gstBinGetByName(pipe, "out"),
+		failed: make(chan string, 1), busDone: make(chan struct{}), release: release}
 	if p.enc == 0 || p.sink == 0 {
+		p.free()
 		return nil, fmt.Errorf("pipeline needs elements named enc and out")
 	}
 	if zeroBase {
@@ -179,11 +196,13 @@ func startPipeline(desc string, zeroBase, bounded bool) (*gstPipeline, error) {
 		}
 	}
 	if gstElementSetState(pipe, gstStatePlaying) == 0 {
+		err := refusedStart(pipe)
 		gstElementSetState(pipe, gstStateNull)
 		if p.watch != nil {
 			p.watch.close()
 		}
-		return nil, fmt.Errorf("pipeline refused to start")
+		p.free()
+		return nil, err
 	}
 	go p.watchBus()
 	if p.watch != nil {
@@ -194,6 +213,7 @@ func startPipeline(desc string, zeroBase, bounded bool) (*gstPipeline, error) {
 }
 
 func (p *gstPipeline) watchBus() {
+	defer close(p.busDone)
 	bus := gstElementGetBus(p.pipe)
 	defer gstObjectUnref(bus)
 	msg := gstBusTimedPopFiltered(bus, gstClockNone, gstMsgEOS|gstMsgError)
@@ -204,31 +224,85 @@ func (p *gstPipeline) watchBus() {
 	if gstMessageGetStructure(msg) == 0 {
 		return // EOS carries no structure
 	}
+	reason := errorMessage(msg)
+	log.Printf("pipeline error: %s", reason)
+	p.failed <- reason
+}
+
+// refusedStart is the error of a pipeline that failed to start. It has to be
+// called before the pipeline goes to NULL, which empties the bus.
+func refusedStart(pipe uintptr) error {
+	if reason := busErrors(pipe); reason != "" {
+		return fmt.Errorf("pipeline refused to start: %s", reason)
+	}
+	return errors.New("pipeline refused to start")
+}
+
+// errorMessage is the text of an error message from the bus, in one line.
+func errorMessage(msg uintptr) string {
 	var gerr *gError
-	var debug uintptr
+	var debug *byte
 	gstMessageParseError(msg, unsafe.Pointer(&gerr), unsafe.Pointer(&debug))
-	log.Printf("pipeline error: %s", gerrorMessage(gerr))
-	p.failed <- gerrorMessage(gerr)
+	defer gstFree(unsafe.Pointer(debug))
+	if gerr != nil {
+		defer gstErrorFree(gerr)
+	}
+	return addReason(gerrorMessage(gerr), cString(debug))
+}
+
+// addReason completes messages like "Internal data stream error." with the
+// reason, which GStreamer only puts into the debug string, after a line that
+// names the place in the code.
+func addReason(message, debug string) string {
+	message = strings.Join(strings.Fields(message), " ")
+	_, reason, _ := strings.Cut(debug, "\n")
+	if reason = strings.Join(strings.Fields(reason), " "); reason == "" {
+		return message
+	}
+	return strings.TrimSuffix(message, ".") + ": " + reason
+}
+
+// busErrors takes the errors waiting on a pipeline's bus, "" when there are none.
+func busErrors(pipe uintptr) string {
+	bus := gstElementGetBus(pipe)
+	defer gstObjectUnref(bus)
+	var reasons []string
+	for {
+		msg := gstBusTimedPopFiltered(bus, 0, gstMsgError)
+		if msg == 0 {
+			return strings.Join(reasons, "; ")
+		}
+		reasons = append(reasons, errorMessage(msg))
+		gstMiniObjectUnref(msg)
+	}
 }
 
 // Pull returns the next buffer from the appsink, one encoded frame or packet.
 func (p *gstPipeline) Pull() ([]byte, error) {
 	for {
-		sample := gstAppSinkTryPullSample(p.sink, 100_000_000) // 100 ms
-		if sample == 0 {
-			if gstAppSinkIsEOS(p.sink) || p.stopped.Load() {
-				return nil, io.EOF
-			}
-			continue
+		b, end := p.tryPull()
+		if end {
+			return nil, io.EOF
 		}
-		buf := gstSampleGetBuffer(sample)
-		b := make([]byte, gstBufferGetSize(buf))
-		if len(b) > 0 {
-			gstBufferExtract(buf, 0, unsafe.Pointer(&b[0]), uint64(len(b)))
+		if b != nil {
+			return b, nil
 		}
-		gstMiniObjectUnref(sample)
-		return b, nil
 	}
+}
+
+// tryPull waits briefly for a buffer. end reports that none will follow.
+func (p *gstPipeline) tryPull() (b []byte, end bool) {
+	sample := gstAppSinkTryPullSample(p.sink, 100_000_000) // 100 ms
+	if sample == 0 {
+		return nil, gstAppSinkIsEOS(p.sink) || p.stopped.Load()
+	}
+	defer gstMiniObjectUnref(sample)
+	buf := gstSampleGetBuffer(sample)
+	b = make([]byte, gstBufferGetSize(buf))
+	if len(b) > 0 {
+		gstBufferExtract(buf, 0, unsafe.Pointer(&b[0]), uint64(len(b)))
+	}
+	return b, false
 }
 
 // Read hands out the appsink's buffers as one byte stream.
@@ -263,12 +337,33 @@ func (p *gstPipeline) Stop() {
 			defer p.watch.reconnect.Unlock()
 		}
 		p.stopped.Store(true)
+		// The bus goroutine has to be gone before NULL, which empties the bus
+		// and with it the message that wakes it.
+		bus := gstElementGetBus(p.pipe)
+		gstBusPost(bus, gstMessageNewEOS(0))
+		gstObjectUnref(bus)
+		<-p.busDone
 		gstElementSetState(p.pipe, gstStateNull)
 		if p.watch != nil {
 			p.watch.close()
 		}
 		p.release()
 	})
+}
+
+// discard stops a pipeline that nothing else uses and frees it. Stop alone
+// doesn't free it, because others may still call the stopped pipeline.
+func (p *gstPipeline) discard() {
+	p.Stop()
+	p.free()
+}
+
+func (p *gstPipeline) free() {
+	for _, obj := range []uintptr{p.enc, p.sink, p.pipe} {
+		if obj != 0 {
+			gstObjectUnref(obj)
+		}
+	}
 }
 
 // xdg-desktop-portal-hyprland renegotiates a window share on every step of a
@@ -458,7 +553,10 @@ func useGst() (release func()) {
 var rescan = rescanRegistry // tests replace it
 
 // A plugin that crashed while GStreamer probed it is listed under its file name.
-var vaPlugins = []string{"va", "libgstva.so"}
+var (
+	vaPlugins = []string{"va", "libgstva.so"}
+	nvPlugins = []string{"nvcodec", "libgstnvcodec.so"}
+)
 
 var rescanMu sync.Mutex
 
@@ -466,7 +564,9 @@ var rescanMu sync.Mutex
 // started. It skips plugins it already knows, so a va plugin without an encoder
 // is removed first. One with an encoder stays, because a driver crash during a
 // new probe would blacklist it in the registry all GStreamer apps share. A
-// loaded one stays too: its types can't be registered a second time.
+// loaded one stays too: its types can't be registered a second time. The same
+// goes for nvcodec, which also stays while VA-API has an encoder and on a
+// GStreamer too old for NVENC.
 func rescanRegistry() {
 	// With updates turned off, a removed plugin would not come back.
 	if os.Getenv("GST_REGISTRY_UPDATE") == "no" || os.Getenv("GST_REGISTRY_DISABLE") == "yes" || loadGst() != nil {
@@ -474,22 +574,28 @@ func rescanRegistry() {
 	}
 	rescanMu.Lock()
 	defer rescanMu.Unlock()
-	encoder := vaEncoder() // takes registryMu itself
+	var stale []string
+	if !vaEncoder() { // takes registryMu itself, like nvEncoder
+		stale = vaPlugins
+		if _, minor, _ := gstRelease(); minor >= nvencMinor && !nvEncoder() {
+			stale = slices.Concat(vaPlugins, nvPlugins)
+		}
+	}
 	registryMu.Lock()
 	defer registryMu.Unlock()
 	if gstUsers.Load() > 0 {
 		return
 	}
 	registry := gstRegistryGet()
-	for _, name := range vaPlugins {
-		va := gstRegistryFindPlugin(registry, name)
-		if va == 0 {
+	for _, name := range stale {
+		plugin := gstRegistryFindPlugin(registry, name)
+		if plugin == 0 {
 			continue
 		}
-		if !encoder && !gstPluginIsLoaded(va) {
-			gstRegistryRemovePlugin(registry, va)
+		if !gstPluginIsLoaded(plugin) {
+			gstRegistryRemovePlugin(registry, plugin)
 		}
-		gstObjectUnref(va)
+		gstObjectUnref(plugin)
 	}
 	gstUpdateRegistry()
 }
