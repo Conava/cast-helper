@@ -60,6 +60,7 @@ type mediaSession struct {
 	working   bool  // the preparing goroutine runs
 	prep      sync.WaitGroup
 	srv       *server
+	video     *queueItem // what the YouTube app plays, nil in the media app
 	stopMpris func()
 	player    *Player
 }
@@ -301,28 +302,18 @@ func (m *mediaSession) run() (code string, err error) {
 	if !m.dev.has("chromecast") {
 		return "airplayNoMedia", errors.New("files and links play over Chromecast only")
 	}
-	youtube := len(m.items) == 1 && m.items[0].kind == "youtube"
+	undo.add(func() {
+		if m.srv != nil {
+			m.srv.close()
+		}
+	})
+	youtube := onlyYouTube(m.sources())
+	m.mu.Lock()
+	markYouTube(m.items, nil)
+	m.mu.Unlock()
 	if !youtube {
-		for _, it := range m.items {
-			if it.kind == "youtube" {
-				it.status, it.code, it.err = "failed", "youtubeInQueue", errors.New("YouTube links play alone")
-			}
-		}
-		needsServer := false
-		for _, it := range m.items {
-			needsServer = needsServer || (it.kind != "link" && it.kind != "youtube") || filepath.IsAbs(it.art)
-		}
-		if needsServer {
-			ip, err := sourceIP(m.dev.Host)
-			if err != nil {
-				return "deviceLost", err
-			}
-			srv, err := newServer(net.JoinHostPort(ip, strconv.Itoa(m.opts.Port)), m.dev.Host)
-			if err != nil {
-				return "portInUse", err
-			}
-			undo.add(srv.close)
-			m.srv = srv
+		if code, err := m.serveFiles(m.sources()); err != nil {
+			return code, err
 		}
 		// Start preparing while the device app launches.
 		m.prepareAhead()
@@ -336,43 +327,103 @@ func (m *mediaSession) run() (code string, err error) {
 	m.mu.Lock()
 	m.cast = cast
 	m.mu.Unlock()
-	app := defaultMediaAppID
-	if youtube {
-		app = youtubeAppID
+	var transport, sessionID string
+	undo.add(func() {
+		if sessionID != "" {
+			cast.send(platformID, nsReceiver, map[string]any{"type": "STOP", "sessionId": sessionID, "requestId": 2})
+			time.Sleep(200 * time.Millisecond)
+		}
+	})
+	// launch starts the app the queue needs, replacing the one that runs.
+	launch := func() (string, error) {
+		app := defaultMediaAppID
+		if youtube {
+			app = youtubeAppID
+		}
+		tr, sid, st, code, err := launchApp(m.ctx, cast, app, func() { m.setPhase("authorizing") })
+		if err != nil {
+			// The device may start the app after a stop; wait for it, so it can be closed.
+			if m.ctx.Err() != nil {
+				if raw, err := cast.await(context.Background(), nsReceiver, 2*time.Second, func(p []byte) bool { return appSession(p, app) != "" }); err == nil {
+					sessionID = appSession(raw, app)
+				}
+			}
+			return code, err
+		}
+		transport, sessionID = tr, sid
+		m.updateVolume(st)
+		m.mu.Lock()
+		m.transport = tr
+		m.mu.Unlock()
+		return "", nil
 	}
-	transport, sessionID, st, code, err := launchApp(m.ctx, cast, app, func() { m.setPhase("authorizing") })
-	if err != nil {
+	playYouTube := func() error {
+		m.mu.Lock()
+		m.st = playerStatus{follow: true}
+		m.subsOn = false
+		m.video = m.items[m.index]
+		yt, _ := parseYouTube(m.video.source)
+		yt.start = max(yt.start, int(m.opts.StartAt))
+		m.opts.StartAt = 0
+		m.mu.Unlock()
+		if err := playOnYouTube(m.ctx, cast, transport, yt); err != nil {
+			return err
+		}
+		cast.send(transport, nsMedia, map[string]any{"type": "GET_STATUS", "requestId": 9})
+		return nil
+	}
+	if code, err := launch(); err != nil {
 		return stopped(code, err)
 	}
-	m.updateVolume(st)
-	undo.add(func() {
-		cast.send(platformID, nsReceiver, map[string]any{"type": "STOP", "sessionId": sessionID, "requestId": 2})
-		time.Sleep(200 * time.Millisecond)
-	})
 	m.mu.Lock()
-	m.transport = transport
 	m.requestID = 10
 	m.mu.Unlock()
 	m.stopMpris = m.startMpris()
 	undo.add(func() { m.stopMpris() })
 
 	if youtube {
-		m.mu.Lock()
-		m.items[0].status = "ready"
-		m.st.follow = true
-		m.mu.Unlock()
-		yt, _ := parseYouTube(m.items[0].source)
-		yt.start = max(yt.start, int(m.opts.StartAt))
-		if err := playOnYouTube(m.ctx, cast, transport, yt); err != nil {
+		if err := playYouTube(); err != nil {
 			return stopped("youtubeFailed", err)
 		}
-		cast.send(transport, nsMedia, map[string]any{"type": "GET_STATUS", "requestId": 9})
 	}
 
 	var pending *queueItem // an item waiting to be shown once it's prepared
 	var advance <-chan time.Time
 	var unreachable <-chan time.Time
+	var failCode string // why the cast has to end, with failErr
+	var failErr error
+	// switchApp replaces the running app; it reports false when that fails.
+	switchApp := func(toYouTube bool) bool {
+		youtube = toYouTube
+		advance, pending, unreachable = nil, nil, nil
+		m.mu.Lock()
+		m.st = playerStatus{}
+		if !youtube {
+			m.video = nil
+			markYouTube(m.items, nil)
+		}
+		m.mu.Unlock()
+		m.setPhase("starting")
+		code, err := launch()
+		failCode, failErr = code, err
+		return err == nil
+	}
 	show := func(i int) {
+		if youtube {
+			m.mu.Lock()
+			it, video := m.items[i], m.video
+			m.mu.Unlock()
+			switch {
+			case it == video:
+				return
+			case it.kind == "youtube":
+				// Not worth stopping the video for.
+				m.h.emitError("youtubeInQueue", errors.New("YouTube links play alone"))
+				return
+			case !switchApp(false):
+				return
+			}
+		}
 		advance = nil
 		m.mu.Lock()
 		if i != m.index {
@@ -410,6 +461,9 @@ func (m *mediaSession) run() (code string, err error) {
 	// step moves by delta, wrapping while the show repeats; it reports false at an end.
 	step := func(delta int) bool {
 		m.mu.Lock()
+		if youtube {
+			delta = m.pastYouTube(delta)
+		}
 		i := m.stepTo(delta)
 		m.mu.Unlock()
 		if i < 0 {
@@ -447,6 +501,9 @@ func (m *mediaSession) run() (code string, err error) {
 	}
 
 	for {
+		if failErr != nil {
+			return stopped(failCode, failErr)
+		}
 		select {
 		case <-m.ctx.Done():
 			return "", nil
@@ -483,7 +540,32 @@ func (m *mediaSession) run() (code string, err error) {
 				if len(c.sources) == 0 {
 					continue
 				}
-				if m.edit(c.sources, c.Index) {
+				// A YouTube link alone plays in the YouTube app, everything
+				// else in the media app.
+				wantYouTube := onlyYouTube(c.sources)
+				if !wantYouTube {
+					if code, err := m.serveFiles(c.sources); err != nil {
+						m.h.emitError(code, err)
+						continue
+					}
+				}
+				changed := m.edit(c.sources, c.Index)
+				// A YouTube video that stays at index plays on, and the app is
+				// only replaced once something else is shown.
+				if wantYouTube {
+					switched := !youtube
+					if switched && !switchApp(true) {
+						continue
+					}
+					if switched || changed {
+						if err := playYouTube(); err != nil {
+							return stopped("youtubeFailed", err)
+						}
+					}
+				} else if changed {
+					if youtube && !switchApp(false) {
+						continue
+					}
 					show(m.index)
 					continue
 				}
@@ -595,6 +677,76 @@ func (m *mediaSession) run() (code string, err error) {
 	}
 }
 
+func onlyYouTube(srcs []queueSource) bool {
+	return len(srcs) == 1 && newQueueItem(srcs[0]).kind == "youtube"
+}
+
+// appSession is the session id of appID in a receiver status, or "".
+func appSession(p []byte, appID string) string {
+	for _, a := range parseReceiverStatus(p).Status.Applications {
+		if a.AppID == appID && a.TransportID != "" {
+			return a.SessionID
+		}
+	}
+	return ""
+}
+
+// pastYouTube widens a step from the YouTube app past other YouTube links, which
+// a queue can't play. Called with mu held.
+func (m *mediaSession) pastYouTube(delta int) int {
+	n := len(m.items)
+	for k := 1; k < n; k++ {
+		if m.items[((m.index+k*delta)%n+n)%n].kind != "youtube" {
+			return k * delta
+		}
+	}
+	return delta
+}
+
+// markYouTube fails the YouTube links that share the queue with other items,
+// except the one playing; a link on its own needs no preparing.
+func markYouTube(items []*queueItem, playing *queueItem) {
+	for _, it := range items {
+		switch {
+		case it.kind != "youtube":
+		case len(items) == 1 || it == playing:
+			it.status, it.code, it.err = "ready", "", nil
+		default:
+			it.status, it.code, it.err = "failed", "youtubeInQueue", errors.New("YouTube links play alone")
+		}
+	}
+}
+
+// serveFiles starts the file server once the queue has something to serve: a
+// file, or a local cover.
+func (m *mediaSession) serveFiles(srcs []queueSource) (code string, err error) {
+	needed := slices.ContainsFunc(srcs, func(s queueSource) bool {
+		it := newQueueItem(s)
+		return it.kind != "link" && it.kind != "youtube" || filepath.IsAbs(it.art)
+	})
+	if !needed || m.srv != nil {
+		return "", nil
+	}
+	ip, err := sourceIP(m.dev.Host)
+	if err != nil {
+		return "deviceLost", err
+	}
+	srv, err := newServer(net.JoinHostPort(ip, strconv.Itoa(m.opts.Port)), m.dev.Host)
+	if err != nil {
+		return "portInUse", err
+	}
+	m.mu.Lock()
+	m.srv = srv
+	m.mu.Unlock()
+	return "", nil
+}
+
+func (m *mediaSession) server() *server {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	return m.srv
+}
+
 func (m *mediaSession) autoAdvance() bool {
 	m.mu.Lock()
 	defer m.mu.Unlock()
@@ -684,9 +836,9 @@ func (m *mediaSession) artURL(it *queueItem) string {
 	switch {
 	case isLink(it.art):
 		return it.art
-	case filepath.IsAbs(it.art) && m.srv != nil:
+	case filepath.IsAbs(it.art) && m.server() != nil:
 		if _, err := os.Stat(it.art); err == nil {
-			return m.srv.add(fmt.Sprintf("%p-art%s", it, path.Ext(it.art)), it.art, typeByExt(it.art))
+			return m.server().add(fmt.Sprintf("%p-art%s", it, path.Ext(it.art)), it.art, typeByExt(it.art))
 		}
 	}
 	return ""
@@ -825,6 +977,7 @@ func (m *mediaSession) edit(srcs []queueSource, index int) bool {
 			it.files, it.status = nil, "waiting"
 		}
 	}
+	markYouTube(items, m.video)
 	m.items, m.index = items, index
 	return items[index] != cur
 }
