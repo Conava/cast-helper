@@ -174,6 +174,9 @@ func (m *mediaSession) status() map[string]any {
 			var miss *missingError
 			if errors.As(it.err, &miss) {
 				q["feature"], q["missing"] = miss.feature, miss.missing
+				if len(miss.deps) > 0 {
+					q["deps"] = miss.deps // 6
+				}
 			}
 		}
 		queue[i] = q

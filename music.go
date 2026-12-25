@@ -32,12 +32,9 @@ var (
 	gFree              func(p unsafe.Pointer)
 )
 
-func loadTags() error {
+var loadTags = loadOnce(func() error {
 	if err := loadDiscoverer(); err != nil {
 		return err
-	}
-	if discovererInfoTags != nil {
-		return nil
 	}
 	for name, fns := range map[string]map[string]any{
 		"libgstpbutils-1.0.so.0": {"gst_discoverer_info_get_tags": &discovererInfoTags},
@@ -56,7 +53,7 @@ func loadTags() error {
 		}
 	}
 	return nil
-}
+})
 
 // probeSong reads a song's tags and cover; a missing tag is just empty.
 func probeSong(file string) songInfo {
@@ -64,6 +61,7 @@ func probeSong(file string) songInfo {
 	if loadTags() != nil {
 		return s
 	}
+	defer useGst()()
 	var gerr *gError
 	d := discovererNew(uint64(10*time.Second), unsafe.Pointer(&gerr))
 	if d == 0 {

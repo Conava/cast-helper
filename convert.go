@@ -61,12 +61,9 @@ var (
 	gObjectUnref            func(obj uintptr)
 )
 
-func loadDiscoverer() error {
+var loadDiscoverer = loadOnce(func() error {
 	if err := loadGst(); err != nil {
 		return err
-	}
-	if discovererNew != nil {
-		return nil
 	}
 	for name, fns := range map[string]map[string]any{
 		"libgstpbutils-1.0.so.0": {
@@ -94,13 +91,14 @@ func loadDiscoverer() error {
 		}
 	}
 	return nil
-}
+})
 
 // probeVideo reads the first video stream's size and codec.
 func probeVideo(file string) (videoInfo, error) {
 	if err := loadDiscoverer(); err != nil {
 		return videoInfo{}, err
 	}
+	defer useGst()()
 	var gerr *gError
 	d := discovererNew(uint64(10*time.Second), unsafe.Pointer(&gerr))
 	if d == 0 {
