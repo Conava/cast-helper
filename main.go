@@ -430,7 +430,9 @@ func (h *helper) stateEvent() map[string]any {
 		sess = st
 	}
 	h.mu.Unlock()
-	slices.SortFunc(devs, func(a, b device) int { return strings.Compare(strings.ToLower(a.Name), strings.ToLower(b.Name)) })
+	slices.SortFunc(devs, func(a, b device) int {
+		return cmp.Or(strings.Compare(strings.ToLower(a.Name), strings.ToLower(b.Name)), strings.Compare(a.ID, b.ID))
+	})
 	return map[string]any{"event": "state", "devices": devs, "noCast": noCast, "session": sess}
 }
 

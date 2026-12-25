@@ -1,10 +1,13 @@
 package main
 
 import (
+	"cmp"
 	"context"
 	"log"
+	"maps"
 	"os"
 	"slices"
+	"strings"
 	"sync/atomic"
 
 	"github.com/godbus/dbus/v5"
@@ -40,37 +43,37 @@ func discover(ctx context.Context, onChange func(devs []device, noCast []string)
 	}
 }
 
-// mergeDevices joins a device's Chromecast and AirPlay entries, which avahi
-// reports separately, by address.
+// mergeDevices adds a device's AirPlay entry, which avahi reports separately,
+// to its Chromecast entry at the same address. Every other entry is a device of
+// its own: speaker groups and stereo pairs share their leader's address.
 func mergeDevices(found map[string]Device) []device {
-	byAddr := map[string]*device{}
-	var order []string
-	for _, f := range found {
-		if f.Protocol == "androidtv" {
+	// Lowest port first, so that a speaker (8009) is picked over a group.
+	entries := slices.SortedFunc(maps.Values(found), func(a, b Device) int {
+		return cmp.Or(cmp.Compare(a.Port, b.Port), strings.Compare(a.ID, b.ID))
+	})
+	list := []device{}
+	castAt := map[string]int{} // address -> index of the entry AirPlay joins
+	for _, f := range entries {
+		if f.Protocol != "chromecast" {
 			continue
 		}
-		d := byAddr[f.Addr]
-		if d == nil {
-			d = &device{Host: f.Addr}
-			byAddr[f.Addr] = d
-			order = append(order, f.Addr)
+		if _, ok := castAt[f.Addr]; !ok && f.Model != "Google Cast Group" {
+			castAt[f.Addr] = len(list)
 		}
-		d.Protocols = append(d.Protocols, f.Protocol)
-		switch f.Protocol {
-		case "chromecast":
-			d.ID, d.Name, d.Model, d.Protocol, d.Port = f.ID, f.Name, f.Model, "chromecast", int(f.Port)
-		case "airplay":
-			d.AirplayPort = int(f.Port)
-			if d.Protocol == "" {
-				d.ID, d.Name, d.Model, d.Protocol = f.ID, f.Name, f.Model, "airplay"
-			}
-		}
+		list = append(list, device{ID: f.ID, Name: f.Name, Model: f.Model, Protocol: f.Protocol,
+			Protocols: []string{f.Protocol}, Host: f.Addr, Port: int(f.Port)})
 	}
-	list := make([]device, 0, len(order))
-	for _, a := range order {
-		d := byAddr[a]
-		slices.Sort(d.Protocols)
-		list = append(list, *d)
+	for _, f := range entries {
+		if f.Protocol != "airplay" {
+			continue
+		}
+		if i, ok := castAt[f.Addr]; ok && list[i].AirplayPort == 0 {
+			list[i].AirplayPort = int(f.Port)
+			list[i].Protocols = []string{"airplay", "chromecast"}
+			continue
+		}
+		list = append(list, device{ID: f.ID, Name: f.Name, Model: f.Model, Protocol: f.Protocol,
+			Protocols: []string{f.Protocol}, Host: f.Addr, AirplayPort: int(f.Port)})
 	}
 	return list
 }
