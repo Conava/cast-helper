@@ -139,14 +139,26 @@ func requestScreencast(ctx context.Context, restoreToken string) (*portalSession
 	p.width, p.height = streamSize(streams[0])
 	p.sourceType = streamSourceType(streams[0])
 
-	var fd dbus.UnixFD
-	if err := portal.CallWithContext(ctx, scIface+".OpenPipeWireRemote", 0, p.session,
-		map[string]dbus.Variant{}).Store(&fd); err != nil {
+	if err := p.openRemote(ctx); err != nil {
 		p.Close()
-		return nil, "", fmt.Errorf("OpenPipeWireRemote: %w", err)
+		return nil, "", err
+	}
+	return p, newToken, nil
+}
+
+// openRemote opens a connection to PipeWire that reaches the shared stream, and
+// closes the one before it.
+func (p *portalSession) openRemote(ctx context.Context) error {
+	var fd dbus.UnixFD
+	if err := p.conn.Object(portalBus, portalPath).CallWithContext(ctx, scIface+".OpenPipeWireRemote", 0, p.session,
+		map[string]dbus.Variant{}).Store(&fd); err != nil {
+		return fmt.Errorf("OpenPipeWireRemote: %w", err)
+	}
+	if p.fd != nil {
+		p.fd.Close()
 	}
 	p.fd = os.NewFile(uintptr(fd), "pipewire-remote")
-	return p, newToken, nil
+	return nil
 }
 
 // streamSize reads the "size" (ii) entry of a stream's properties.

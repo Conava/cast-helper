@@ -27,10 +27,14 @@ var (
 	gstPadAddProbe          func(pad uintptr, mask uint32, cb, data, destroy uintptr) uint64
 	gstProbeInfoGetBuffer   func(info uintptr) unsafe.Pointer
 	gstPadGetCurrentCaps    func(pad uintptr) uintptr
+	gstProbeInfoGetEvent    func(info uintptr) unsafe.Pointer
+	gstQueryNewAllocation   func(caps uintptr, needPool bool) uintptr
+	gstPadPeerQuery         func(pad, query uintptr) bool
 	gstBufferPeekMemory     func(buf unsafe.Pointer, idx uint32) uintptr
 	gstElementGetStaticPad  func(el uintptr, name string) uintptr
 	gstElementGetBus        func(el uintptr) uintptr
 	gstPadSendEvent         func(pad, event uintptr) bool
+	gstEventNewFlushStart   func() uintptr
 	gstBusTimedPopFiltered  func(bus uintptr, timeout uint64, types uint32) uintptr
 	gstMessageGetStructure  func(msg uintptr) uintptr
 	gstMessageParseError    func(msg uintptr, gerr, debug unsafe.Pointer)
@@ -90,6 +94,8 @@ var loadGst = loadOnce(func() error {
 			"gst_element_sync_state_with_parent": &gstElementSyncState, "gst_pad_add_probe": &gstPadAddProbe,
 			"gst_pipeline_use_clock":        &gstPipelineUseClock,
 			"gst_pad_probe_info_get_buffer": &gstProbeInfoGetBuffer, "gst_pad_get_current_caps": &gstPadGetCurrentCaps,
+			"gst_pad_probe_info_get_event": &gstProbeInfoGetEvent, "gst_query_new_allocation": &gstQueryNewAllocation,
+			"gst_event_new_flush_start": &gstEventNewFlushStart, "gst_pad_peer_query": &gstPadPeerQuery,
 			"gst_buffer_peek_memory": &gstBufferPeekMemory,
 			"gst_element_get_bus":    &gstElementGetBus, "gst_pad_send_event": &gstPadSendEvent,
 			"gst_bus_timed_pop_filtered": &gstBusTimedPopFiltered, "gst_message_get_structure": &gstMessageGetStructure,
@@ -148,7 +154,7 @@ func (p *gstPipeline) Lost() <-chan struct{} {
 }
 
 func startGstPipeline(desc string) (*gstPipeline, error) {
-	return startPipeline(desc, false, false)
+	return startPipeline(desc, false, false, nil)
 }
 
 // startScreenPipeline runs without a clock, and sourceWatch stamps each frame
@@ -157,10 +163,10 @@ func startGstPipeline(desc string) (*gstPipeline, error) {
 // copies one uptime ahead. PipeWire's own clock restarts near 0 on every
 // renegotiation (a window resize) and stalls the source too.
 func startScreenPipeline(desc string, bounded bool) (*gstPipeline, error) {
-	return startPipeline(desc, true, bounded)
+	return startPipeline(desc, true, bounded, nil)
 }
 
-func startPipeline(desc string, screen, bounded bool) (*gstPipeline, error) {
+func startPipeline(desc string, screen, bounded bool, reopen func() (int, error)) (*gstPipeline, error) {
 	if err := loadGst(); err != nil {
 		return nil, fmt.Errorf("loading GStreamer: %w", err)
 	}
@@ -185,6 +191,7 @@ func startPipeline(desc string, screen, bounded bool) (*gstPipeline, error) {
 		gstPipelineUseClock(pipe, 0)
 		if src := gstBinGetByName(pipe, "src"); src != 0 {
 			p.watch = watchSource(src, bounded)
+			p.watch.reopen = reopen
 		}
 	}
 	if gstElementSetState(pipe, gstStatePlaying) == 0 {
@@ -198,9 +205,10 @@ func startPipeline(desc string, screen, bounded bool) (*gstPipeline, error) {
 		}
 		return nil, fmt.Errorf("pipeline refused to start: %s", reason)
 	}
-	go p.watchBus()
 	if p.watch != nil {
-		go p.watch.run(&p.stopped)
+		go p.watchScreen()
+	} else {
+		go p.watchBus()
 	}
 	started = true
 	return p, nil
@@ -220,6 +228,47 @@ func (p *gstPipeline) watchBus() {
 	reason := errorMessage(msg)
 	log.Printf("pipeline error: %s", reason)
 	p.failed <- reason
+}
+
+// formatForgotten is how pipewiresrc of PipeWire 1.2 to 1.4 fails on every
+// format change after the first: it keeps no list of the formats it accepts.
+const formatForgotten = "unhandled format"
+
+// watchScreen handles the errors of a screen pipeline and reconnects its source
+// when sourceWatch asks for it. One goroutine does both, so an error it takes
+// from the bus never belongs to a source it has replaced since.
+func (p *gstPipeline) watchScreen() {
+	bus := gstElementGetBus(p.pipe)
+	defer gstObjectUnref(bus)
+	w := p.watch
+	for !p.stopped.Load() {
+		msg := gstBusTimedPopFiltered(bus, uint64(staleAfter/4), gstMsgError)
+		if msg != 0 {
+			reason := errorMessage(msg)
+			gstMiniObjectUnref(msg)
+			switch {
+			case p.stopped.Load(): // the encoder complains about being stopped mid-frame
+				return
+			case strings.Contains(reason, formatForgotten):
+				w.renegotiate(p)
+			case w.mayBeClosing():
+				log.Printf("reconnecting to the shared window failed: %s", reason)
+			default:
+				log.Printf("pipeline error: %s", reason)
+				p.failed <- reason
+				return
+			}
+		}
+		if !w.stale(time.Now()) {
+			continue
+		}
+		if w.exhausted() {
+			log.Printf("no new video frame after %d reconnects, the shared window is gone", maxReconnects)
+			w.lostOnce.Do(func() { close(w.lost) })
+			return
+		}
+		w.reconnectSource(&p.stopped)
+	}
 }
 
 // errorMessage is the text of an error message from the bus.
@@ -312,7 +361,7 @@ func (p *gstPipeline) SetBitrate(kbps int) {
 func (p *gstPipeline) Stop() {
 	p.once.Do(func() {
 		if p.watch != nil {
-			p.watch.reconnect.Lock() // waits out a reconnect in progress
+			p.watch.lockForStop()
 			defer p.watch.reconnect.Unlock()
 		}
 		p.stopped.Store(true)
@@ -347,6 +396,10 @@ type sourceWatch struct {
 	attempts  int  // stale reports since the last new frame
 	bounded   bool // give up after maxReconnects, see exhausted
 
+	renegotiating bool                       // no new frame yet since renegotiate, see mayBeClosing
+	renegotiated  time.Time                  // when renegotiate last ran
+	reopen        func() (fd int, err error) // opens a new connection to PipeWire, may be nil
+
 	lost     chan struct{}
 	lostOnce sync.Once
 }
@@ -354,6 +407,7 @@ type sourceWatch struct {
 const (
 	staleAfter    = time.Second
 	maxReconnects = 5
+	resizePause   = 250 * time.Millisecond
 )
 
 var (
@@ -368,12 +422,23 @@ var (
 			return 0 // GST_PAD_PROBE_DROP
 		})
 	})
+	// A failing source sends EOS, after which the encoder takes no more frames.
+	// The error on the bus decides whether the pipeline ends.
+	eosProbe = sync.OnceValue(func() uintptr {
+		return purego.NewCallback(func(pad, info, _ uintptr) uintptr {
+			if (*gstEvent)(gstProbeInfoGetEvent(info)).kind == gstEventEOS {
+				return 0 // GST_PAD_PROBE_DROP
+			}
+			return 1 // GST_PAD_PROBE_OK
+		})
+	})
 )
 
 func watchSource(src uintptr, bounded bool) *sourceWatch {
 	w := &sourceWatch{bounded: bounded, id: sourceIDs.Add(1), src: src, started: time.Now(), lost: make(chan struct{}), pad: gstElementGetStaticPad(src, "src")}
 	sources.Store(w.id, w)
 	gstPadAddProbe(w.pad, 1<<4 /* GST_PAD_PROBE_TYPE_BUFFER */, sourceProbe(), w.id, 0)
+	gstPadAddProbe(w.pad, 1<<6 /* GST_PAD_PROBE_TYPE_EVENT_DOWNSTREAM */, eosProbe(), 0, 0)
 	return w
 }
 
@@ -386,8 +451,16 @@ func (w *sourceWatch) buffer(buf unsafe.Pointer) bool {
 	b := (*gstBuffer)(buf)
 	b.pts = uint64(now.Sub(w.started))
 	b.dts = b.pts
-	pass, release := w.observe(gstPadGetCurrentCaps(w.pad), gstBufferPeekMemory(buf, 0), now)
+	caps := gstPadGetCurrentCaps(w.pad)
+	pass, release := w.observe(caps, gstBufferPeekMemory(buf, 0), now)
 	if release != 0 {
+		if release != caps {
+			// vapostproc sizes its surfaces for frames in shared memory by the last
+			// allocation query, and pipewiresrc sends none when the format changes.
+			q := gstQueryNewAllocation(caps, true)
+			gstPadPeerQuery(w.pad, q)
+			gstMiniObjectUnref(q)
+		}
 		gstMiniObjectUnref(release)
 	}
 	return pass
@@ -413,6 +486,7 @@ func (w *sourceWatch) observe(caps, mem uintptr, now time.Time) (pass bool, rele
 	}
 	if mem != w.mem {
 		w.mem, w.frameGen, w.waitSince, w.attempts = mem, w.capsGen, time.Time{}, 0
+		w.renegotiating = false
 		return true, release
 	}
 	return w.frameGen == w.capsGen, release
@@ -439,22 +513,43 @@ func (w *sourceWatch) exhausted() bool {
 	return w.bounded && w.attempts > maxReconnects
 }
 
-func (w *sourceWatch) run(stopped *atomic.Bool) {
-	t := time.NewTicker(staleAfter / 4)
-	defer t.Stop()
-	for range t.C {
-		if stopped.Load() {
-			return
-		}
-		if w.stale(time.Now()) {
-			if w.exhausted() {
-				log.Printf("no new video frame after %d reconnects, the shared window is gone", maxReconnects)
-				w.lostOnce.Do(func() { close(w.lost) })
-				return
-			}
-			w.reconnectSource(stopped)
+// mayBeClosing reports whether a window has sent no frame since it was resized
+// on a PipeWire that needs a reconnect for that. Such a reconnect also fails
+// when the window has closed, so it is repeated until the watch is exhausted.
+func (w *sourceWatch) mayBeClosing() bool {
+	w.mu.Lock()
+	defer w.mu.Unlock()
+	return w.bounded && w.renegotiating
+}
+
+// renegotiate restarts pipewiresrc after a format change it failed on. A
+// resize is a series of them, so restarts are at least resizePause apart.
+func (w *sourceWatch) renegotiate(p *gstPipeline) {
+	time.Sleep(time.Until(w.renegotiated.Add(resizePause)))
+	w.reconnect.Lock()
+	defer w.reconnect.Unlock()
+	if p.stopped.Load() {
+		return
+	}
+	debugf("the format of the screen cast changed, reconnecting to it")
+	gstElementSetState(w.src, gstStateNull)
+	// After an error PipeWire 1.4 leaves unread messages on the connection, and
+	// the next client on it may never get an answer.
+	if w.reopen != nil {
+		if fd, err := w.reopen(); err != nil {
+			log.Printf("opening a new connection to the screen cast: %v", err)
+		} else {
+			gstUtilSetObjectArg(w.src, "fd", fmt.Sprint(fd))
 		}
 	}
+	busErrors(p.pipe) // what the failed source left behind
+	w.mu.Lock()
+	w.mem, w.waitSince, w.attempts, w.renegotiating = 0, time.Now(), 0, true
+	w.mu.Unlock()
+	// The whole pipeline, because a failure before the first frame came through
+	// leaves the sink paused.
+	gstElementSetState(p.pipe, gstStatePlaying)
+	w.renegotiated = time.Now()
 }
 
 // reconnectSource restarts pipewiresrc unless the pipeline was stopped. It
@@ -469,6 +564,17 @@ func (w *sourceWatch) reconnectSource(stopped *atomic.Bool) bool {
 	gstElementSetState(w.src, gstStateNull)
 	gstElementSyncState(w.src)
 	return true
+}
+
+// lockForStop takes the lock a reconnect holds. pipewiresrc waits up to 30 s for
+// the other side to start, so reconnects that take long are cut short.
+func (w *sourceWatch) lockForStop() {
+	const patience = 250 * time.Millisecond
+	for began := time.Now(); !w.reconnect.TryLock(); time.Sleep(10 * time.Millisecond) {
+		if time.Since(began) > patience {
+			gstPadSendEvent(w.pad, gstEventNewFlushStart())
+		}
+	}
 }
 
 func (w *sourceWatch) close() {
@@ -490,6 +596,14 @@ type gstBuffer struct {
 	pool       uintptr
 	pts, dts   uint64 // ns
 }
+
+// gstEvent is the start of GstEvent on 64-bit platforms.
+type gstEvent struct {
+	miniObject [64]byte
+	kind       uint32
+}
+
+const gstEventEOS = 110<<8 | 1<<1 | 1<<2 | 1<<3 // downstream, serialized, sticky
 
 type gError struct {
 	domain  uint32

@@ -1,6 +1,7 @@
 package main
 
 import (
+	"errors"
 	"fmt"
 	"slices"
 	"strings"
@@ -501,5 +502,151 @@ func TestSourceWatchLostSignals(t *testing.T) {
 	case <-p.Lost():
 	case <-time.After(5 * time.Second):
 		t.Fatal("watch never reported the source lost")
+	}
+}
+
+// failSource makes the source of a screen pipeline fail like pipewiresrc does,
+// with an EOS sent downstream and these errors on the bus.
+func failSource(t *testing.T, p *gstPipeline, errors ...string) {
+	t.Helper()
+	lib, err := purego.Dlopen("libgstreamer-1.0.so.0", purego.RTLD_NOW|purego.RTLD_GLOBAL)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var (
+		quark     func() uint32
+		newError  func(domain uint32, code int32, text string) uintptr
+		newMsg    func(src, gerr uintptr, debug string) uintptr
+		post      func(el, msg uintptr) bool
+		newEOS    func() uintptr
+		sendEvent func(el, event uintptr) bool
+	)
+	purego.RegisterLibFunc(&quark, lib, "gst_resource_error_quark")
+	purego.RegisterLibFunc(&newError, lib, "g_error_new_literal")
+	purego.RegisterLibFunc(&newMsg, lib, "gst_message_new_error")
+	purego.RegisterLibFunc(&post, lib, "gst_element_post_message")
+	purego.RegisterLibFunc(&newEOS, lib, "gst_event_new_eos")
+	purego.RegisterLibFunc(&sendEvent, lib, "gst_element_send_event")
+	sendEvent(p.watch.src, newEOS())
+	for deadline := time.Now().Add(5 * time.Second); ; {
+		sample := gstAppSinkTryPullSample(p.sink, uint64(100*time.Millisecond))
+		if sample == 0 {
+			break // the source has stopped
+		}
+		gstMiniObjectUnref(sample)
+		if time.Now().After(deadline) {
+			t.Fatal("the source keeps running")
+		}
+	}
+	for _, e := range errors {
+		post(p.watch.src, newMsg(p.watch.src, newError(quark(), 1, e), ""))
+	}
+}
+
+// TestSourceSurvivesForgottenFormat needs GStreamer. The way pipewiresrc 1.4
+// fails on a resize restarts it on a new connection, and frames keep coming.
+func TestSourceSurvivesForgottenFormat(t *testing.T) {
+	reopened := make(chan bool, 10)
+	p, err := startPipeline("fakesrc name=src is-live=true do-timestamp=true sizetype=fixed sizemax=4 ! identity sleep-time=5000 name=enc ! "+
+		"appsink name=out sync=false max-buffers=1 drop=true", true, false, func() (int, error) {
+		reopened <- true
+		return 0, errors.New("no portal in this test")
+	})
+	if err != nil {
+		t.Skip(err)
+	}
+	defer p.Stop()
+	for i := range 3 { // a resize is a series of format changes
+		failSource(t, p, "stream error: "+formatForgotten, "Internal data stream error.")
+		select {
+		case <-reopened:
+		case reason := <-p.failed:
+			t.Fatalf("resize %d ended the pipeline: %s", i, reason)
+		case <-time.After(5 * time.Second):
+			t.Fatalf("resize %d: no reconnect", i)
+		}
+		for range 5 { // more than the pipeline holds from before
+			sample := gstAppSinkTryPullSample(p.sink, uint64(2*time.Second))
+			if sample == 0 {
+				t.Fatalf("resize %d: no frame within 2 s, at the end of the stream: %v", i, gstAppSinkIsEOS(p.sink))
+			}
+			gstMiniObjectUnref(sample)
+		}
+	}
+	failSource(t, p, "stream error: target not found")
+	select {
+	case reason := <-p.failed:
+		if reason != "stream error: target not found" {
+			t.Errorf("failed with %q", reason)
+		}
+	case <-time.After(5 * time.Second):
+		t.Error("another error did not end the pipeline")
+	}
+}
+
+// Reconnects that fail are repeated only for a window that was just resized.
+func TestSourceWatchMayBeClosing(t *testing.T) {
+	for _, c := range []struct{ bounded, renegotiating, want bool }{
+		{true, true, true}, {true, false, false}, {false, true, false},
+	} {
+		w := &sourceWatch{bounded: c.bounded, renegotiating: c.renegotiating}
+		if got := w.mayBeClosing(); got != c.want {
+			t.Errorf("%+v: got %v", c, got)
+		}
+		w.observe(1, 1, time.Unix(1000, 0))
+		if w.mayBeClosing() {
+			t.Errorf("%+v: still closing after a new frame", c)
+		}
+	}
+}
+
+// TestStopCutsReconnectShort needs GStreamer: Stop flushes a source that is
+// stuck in a reconnect, which is what ends pipewiresrc's wait.
+func TestStopCutsReconnectShort(t *testing.T) {
+	p, err := startScreenPipeline("videotestsrc is-live=true name=src ! identity name=enc ! appsink name=out sync=false max-buffers=1 drop=true", false)
+	if err != nil {
+		t.Skip(err)
+	}
+	p.watch.reconnect.Lock()
+	done := make(chan struct{})
+	go func() { p.Stop(); close(done) }()
+	defer func() { p.watch.reconnect.Unlock(); <-done }()
+	for deadline := time.Now().Add(3 * time.Second); time.Now().Before(deadline); {
+		sample := gstAppSinkTryPullSample(p.sink, uint64(300*time.Millisecond))
+		if sample == 0 {
+			return
+		}
+		gstMiniObjectUnref(sample)
+	}
+	t.Error("the source was not flushed")
+}
+
+// TestResizeInSharedMemory needs GStreamer and a VA postproc. As with
+// pipewiresrc, no allocation query follows the format change.
+func TestResizeInSharedMemory(t *testing.T) {
+	pp, _, ok := vaElements("h264")
+	if !ok {
+		t.Skip("no VA postproc")
+	}
+	p, err := startScreenPipeline("videotestsrc is-live=true ! capsfilter name=cf caps=video/x-raw,format=BGRx,framerate=30/1,width=640,height=360 ! "+
+		"identity name=src ! "+pp+" ! video/x-raw(memory:VAMemory),format=NV12,width=320,height=180 ! identity name=enc ! "+
+		"appsink name=out sync=false max-buffers=1", false)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer p.Stop()
+	if _, err := p.Pull(); err != nil {
+		t.Fatal(err)
+	}
+	cf := gstBinGetByName(p.pipe, "cf")
+	defer gstObjectUnref(cf)
+	gstUtilSetObjectArg(p.watch.src, "drop-allocation", "true")
+	gstUtilSetObjectArg(cf, "caps", "video/x-raw,format=BGRx,framerate=30/1,width=600,height=340")
+	for i := range 15 {
+		sample := gstAppSinkTryPullSample(p.sink, uint64(2*time.Second))
+		if sample == 0 {
+			t.Fatalf("no frame %d after the resize, errors: %q", i, busErrors(p.pipe))
+		}
+		gstMiniObjectUnref(sample)
 	}
 }

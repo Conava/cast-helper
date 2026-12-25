@@ -634,7 +634,15 @@ func (s *session) videoOffer(codec string, index, payloadType int, ssrc uint32, 
 // has the same layout. code is the error code that goes with err.
 func (s *session) startVideo(portal *portalSession, codec string) (p *gstPipeline, code string, err error) {
 	desc, bounded := s.videoPipeline(portal, codec), reconnectsBounded(portal.sourceType)
-	start := func(desc string) (*gstPipeline, error) { return startScreenPipeline(desc, bounded) }
+	reopen := func() (int, error) {
+		ctx, cancel := context.WithTimeout(s.ctx, 5*time.Second)
+		defer cancel()
+		if err := portal.openRemote(ctx); err != nil {
+			return 0, err
+		}
+		return int(portal.fd.Fd()), nil
+	}
+	start := func(desc string) (*gstPipeline, error) { return startPipeline(desc, true, bounded, reopen) }
 	if p, err = start(desc); err == nil {
 		return p, "", nil
 	}
@@ -734,11 +742,13 @@ func (s *session) videoPipeline(portal *portalSession, codec string) string {
 	if !s.fitted {
 		scale = letterbox(postproc, s.encW, s.encH) + " ! " + raw
 	}
+	// async=false: while the sink waits for its first frame, restarting the
+	// source could block for good.
 	return fmt.Sprintf("pipewiresrc name=src fd=%d path=%d do-timestamp=true keepalive-time=%d ! "+
 		"%s ! %s ! videorate skip-to-first=true ! %s,framerate=%d/1 ! "+
 		"queue max-size-buffers=1 max-size-bytes=0 max-size-time=0 leaky=downstream ! "+
 		"%s name=enc aud=true b-frames=0 key-int-max=%d rate-control=cbr bitrate=%d target-usage=%d ! %s,profile=main ! "+
-		"%s config-interval=-1 ! %s,stream-format=byte-stream,alignment=au ! appsink name=out sync=false max-buffers=4",
+		"%s config-interval=-1 ! %s,stream-format=byte-stream,alignment=au ! appsink name=out sync=false async=false max-buffers=4",
 		portal.fd.Fd(), portal.node, 1+999/o.FPS, captureCaps, scale, raw, o.FPS, enc, 2*o.FPS, s.kbps, targetUsage, caps, parse, caps)
 }
 
