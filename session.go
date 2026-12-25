@@ -671,6 +671,9 @@ func retryRelabelled(first error, desc, modifier string, unlisted, capssetter bo
 	return p, "", nil
 }
 
+// targetUsage is the encoder's balance of speed and quality, 1 (best) to 7 (fastest).
+const targetUsage = 4
+
 // captureCaps is what the normal pipeline takes from pipewiresrc.
 const captureCaps = "video/x-raw(ANY),pixel-aspect-ratio=1/1"
 
@@ -734,9 +737,9 @@ func (s *session) videoPipeline(portal *portalSession, codec string) string {
 	return fmt.Sprintf("pipewiresrc name=src fd=%d path=%d do-timestamp=true keepalive-time=%d ! "+
 		"%s ! %s ! videorate skip-to-first=true ! %s,framerate=%d/1 ! "+
 		"queue max-size-buffers=1 max-size-bytes=0 max-size-time=0 leaky=downstream ! "+
-		"%s name=enc aud=true b-frames=0 key-int-max=%d rate-control=cbr bitrate=%d target-usage=4 ! %s,profile=main ! "+
+		"%s name=enc aud=true b-frames=0 key-int-max=%d rate-control=cbr bitrate=%d target-usage=%d ! %s,profile=main ! "+
 		"%s config-interval=-1 ! %s,stream-format=byte-stream,alignment=au ! appsink name=out sync=false max-buffers=4",
-		portal.fd.Fd(), portal.node, 1+999/o.FPS, captureCaps, scale, raw, o.FPS, enc, 2*o.FPS, s.kbps, caps, parse, caps)
+		portal.fd.Fd(), portal.node, 1+999/o.FPS, captureCaps, scale, raw, o.FPS, enc, 2*o.FPS, s.kbps, targetUsage, caps, parse, caps)
 }
 
 // letterbox scales into w x h at the input's aspect ratio, bordered on an RGB

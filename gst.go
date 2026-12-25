@@ -18,6 +18,7 @@ import (
 // and CGO-free while still controlling the encoder of a running pipeline.
 var (
 	gstInit                 func(argc, argv unsafe.Pointer)
+	gstVersion              func(major, minor, micro, nano *uint32)
 	gstParseLaunch          func(desc string, err unsafe.Pointer) uintptr
 	gstBinGetByName         func(bin uintptr, name string) uintptr
 	gstElementSetState      func(el uintptr, state int32) int32
@@ -84,7 +85,7 @@ func loadOnce(load func() error) func() error {
 var loadGst = loadOnce(func() error {
 	libs := map[string]map[string]any{
 		"libgstreamer-1.0.so.0": {
-			"gst_init": &gstInit, "gst_parse_launch": &gstParseLaunch, "gst_bin_get_by_name": &gstBinGetByName,
+			"gst_init": &gstInit, "gst_version": &gstVersion, "gst_parse_launch": &gstParseLaunch, "gst_bin_get_by_name": &gstBinGetByName,
 			"gst_element_set_state": &gstElementSetState, "gst_element_get_static_pad": &gstElementGetStaticPad,
 			"gst_element_sync_state_with_parent": &gstElementSyncState, "gst_pad_add_probe": &gstPadAddProbe,
 			"gst_pipeline_use_clock":        &gstPipelineUseClock,
@@ -283,10 +284,25 @@ func (p *gstPipeline) Read(b []byte) (int, error) {
 
 // KeyFrame asks the encoder for a key frame with fresh SPS/PPS. The upstream
 // event skips the encoder's stream lock, so it can't block on a full appsink.
+// Where the event isn't enough, setting target-usage (to the value it has)
+// makes the encoder start over with an IDR frame, without blocking either.
 func (p *gstPipeline) KeyFrame() {
+	var major, minor, micro, nano uint32
+	gstVersion(&major, &minor, &micro, &nano)
+	if forcesPlainI(major, minor, micro) {
+		gstUtilSetObjectArg(p.enc, "target-usage", fmt.Sprint(targetUsage))
+		return
+	}
 	pad := gstElementGetStaticPad(p.enc, "src")
 	defer gstObjectUnref(pad)
 	gstPadSendEvent(pad, gstForceKeyUnit(gstClockNone, true, 0))
+}
+
+// forcesPlainI reports whether this GStreamer's VA encoders answer a key frame
+// request with an I frame that is no IDR frame, which a receiver can't start
+// from. 1.24.4 fixed that.
+func forcesPlainI(major, minor, micro uint32) bool {
+	return major == 1 && (minor < 24 || minor == 24 && micro < 4)
 }
 
 func (p *gstPipeline) SetBitrate(kbps int) {

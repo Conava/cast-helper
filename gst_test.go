@@ -1,6 +1,7 @@
 package main
 
 import (
+	"fmt"
 	"slices"
 	"strings"
 	"testing"
@@ -62,6 +63,65 @@ func TestEncoderControl(t *testing.T) {
 	t.Logf("2 s at 4000 kbit/s: %d bytes, at 500 kbit/s: %d bytes", high, low)
 	if low*3 > high {
 		t.Fatal("output did not shrink after lowering the bitrate")
+	}
+}
+
+// TestForcedKeyFrames needs GStreamer and VA encoders. Every request has to
+// bring a frame a receiver can start from, in both codecs.
+func TestForcedKeyFrames(t *testing.T) {
+	for _, codec := range []string{"h264", "hevc"} {
+		t.Run(codec, func(t *testing.T) {
+			pp, enc, ok := vaElements(codec)
+			if !ok {
+				t.Skip("no VA encoder")
+			}
+			parse, caps := "h264parse", "video/x-h264"
+			if codec == "hevc" {
+				parse, caps = "h265parse", "video/x-h265"
+			}
+			p, err := startGstPipeline(fmt.Sprintf("videotestsrc is-live=true pattern=ball ! video/x-raw,width=640,height=360,framerate=30/1 ! "+
+				"%s ! %s name=enc aud=true b-frames=0 key-int-max=300 rate-control=cbr bitrate=4000 ! "+
+				"%s config-interval=-1 ! %s,stream-format=byte-stream,alignment=au ! appsink name=out sync=false", pp, enc, parse, caps))
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer p.Stop()
+			keys := make(chan bool, 1000)
+			go readAccessUnits(p, nalCodec{hevc: codec == "hevc"}, func(_ []byte, key bool) { keys <- key })
+			await := func(what string) {
+				t.Helper()
+				for i, timeout := 0, time.After(3*time.Second); ; i++ {
+					select {
+					case key := <-keys:
+						if key {
+							t.Logf("%s after %d frames", what, i)
+							return
+						}
+					case <-timeout:
+						t.Fatalf("no %s within 3 s (GOP is 10 s)", what)
+					}
+				}
+			}
+			await("first key frame")
+			for range 3 {
+				time.Sleep(300 * time.Millisecond)
+				for len(keys) > 0 {
+					<-keys
+				}
+				p.KeyFrame()
+				await("forced key frame")
+			}
+		})
+	}
+}
+
+// TestForcesPlainI covers the GStreamer releases around the fix.
+func TestForcesPlainI(t *testing.T) {
+	for v, want := range map[[3]uint32]bool{{1, 22, 12}: true, {1, 24, 2}: true, {1, 24, 3}: true,
+		{1, 24, 4}: false, {1, 24, 13}: false, {1, 26, 0}: false, {1, 28, 10}: false, {2, 0, 0}: false} {
+		if got := forcesPlainI(v[0], v[1], v[2]); got != want {
+			t.Errorf("forcesPlainI(%v) = %v, want %v", v, got, want)
+		}
 	}
 }
 
