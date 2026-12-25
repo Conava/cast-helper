@@ -637,6 +637,15 @@ func TestStartingOnAFailedLastItemTriesTheOthers(t *testing.T) {
 	}
 }
 
+func TestFailedLastItemIsNotConvertingForever(t *testing.T) {
+	isolate(t)
+	c := startCast(t, queueOptions{}, 0, linkA)
+	c.playing(t)
+	c.edit(1, linkA, "/nonexistent/b.mp4")
+	c.wait(t, "the error", func() bool { return len(c.events.errors()) > 0 })
+	c.wait(t, "phase casting", func() bool { return c.status()["phase"] == "casting" })
+}
+
 // Needs -race: a song's tags arrive while clients are being told the state.
 func TestStateWhileASongIsPrepared(t *testing.T) {
 	isolate(t)
@@ -659,6 +668,17 @@ func TestEditStartsTheSlideshowTimer(t *testing.T) {
 		time.Sleep(1500 * time.Millisecond)
 		c.edit(1, a, b, d)
 		if loads := c.waitLoads(t, 3); loads[2] != "d.jpg" {
+			t.Errorf("loaded %v", loads)
+		}
+	})
+	t.Run("a repeating show shrinks to one photo and grows again", func(t *testing.T) {
+		c := startCast(t, queueOptions{Interval: 1, Repeat: "show"}, 0, a, b)
+		c.waitLoads(t, 1)
+		c.edit(0, a)
+		time.Sleep(1500 * time.Millisecond) // the timer runs out with nothing to go on to
+		_, before := c.tv.log()
+		c.edit(0, a, b)
+		if loads := c.waitLoads(t, len(before)+1); loads[len(before)] != "b.jpg" {
 			t.Errorf("loaded %v", loads)
 		}
 	})

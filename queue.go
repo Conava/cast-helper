@@ -457,6 +457,7 @@ func (m *mediaSession) run() (code string, err error) {
 				failCode, failErr = it.code, it.err
 				return
 			}
+			m.setPhase("casting") // nothing may follow the last item
 			m.h.emitError(it.code, it.err)
 			if len(m.items) > 1 {
 				advance = time.After(2 * time.Second)
@@ -494,6 +495,7 @@ func (m *mediaSession) run() (code string, err error) {
 		}
 		// A repeated photo stays on screen for another interval.
 		if photo {
+			advance = nil // it has fired, and an edit starts a new one
 			if m.autoAdvance() {
 				advance = time.After(time.Duration(m.opts.Interval) * time.Second)
 			}
