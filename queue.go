@@ -507,13 +507,30 @@ func (m *mediaSession) run() (code string, err error) {
 		show(m.index)
 	}
 
+	var ticker *time.Ticker // updates the MPRIS position, only while it moves
+	var position <-chan time.Time
+	defer func() {
+		if ticker != nil {
+			ticker.Stop()
+		}
+	}()
 	for {
+		switch ticking := m.ticking(); {
+		case ticking && ticker == nil:
+			ticker = time.NewTicker(500 * time.Millisecond)
+			position = ticker.C
+		case !ticking && ticker != nil:
+			ticker.Stop()
+			ticker, position = nil, nil
+		}
 		if failErr != nil {
 			return stopped(failCode, failErr)
 		}
 		select {
 		case <-m.ctx.Done():
 			return "", nil
+		case <-position:
+			m.player.setPosition(m)
 		case <-unreachable:
 			unreachable = nil
 			if !m.srv.fetched.Load() {
@@ -593,6 +610,7 @@ func (m *mediaSession) run() (code string, err error) {
 				if photo && m.autoAdvance() {
 					advance = time.After(time.Duration(c.Interval) * time.Second)
 				}
+				m.player.update(m)
 				m.h.emitState()
 			case "pause":
 				m.mu.Lock()
@@ -600,6 +618,7 @@ func (m *mediaSession) run() (code string, err error) {
 				m.mu.Unlock()
 				advance = nil
 				m.send("PAUSE", nil)
+				m.player.update(m)
 				m.h.emitState()
 			case "resume":
 				m.mu.Lock()
@@ -610,6 +629,7 @@ func (m *mediaSession) run() (code string, err error) {
 				if photo && m.autoAdvance() {
 					advance = time.After(time.Duration(m.opts.Interval) * time.Second)
 				}
+				m.player.update(m)
 				m.h.emitState()
 			case "seek":
 				m.send("SEEK", map[string]any{"currentTime": max(c.Position, 0)})

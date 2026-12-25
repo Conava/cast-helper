@@ -189,7 +189,7 @@ func newFakeTV(t *testing.T) *fakeTV {
 func (f *fakeTV) serve(c net.Conn) {
 	defer c.Close()
 	r := bufio.NewReader(c)
-	app, media := "web-0", 0
+	app, media, photo := "web-0", 0, false
 	for {
 		var n uint32
 		if binary.Read(r, binary.BigEndian, &n) != nil {
@@ -228,9 +228,13 @@ func (f *fakeTV) serve(c net.Conn) {
 		case "getMdxSessionStatus":
 			c.Write(castFrame(app, nsYouTube, map[string]any{"type": "mdxSessionStatus", "data": map[string]any{"screenId": "screen"}}))
 		case "LOAD", "PAUSE", "PLAY", "SEEK":
+			if photo && (req.Type == "PAUSE" || req.Type == "PLAY") {
+				continue
+			}
 			state, at := "PLAYING", 0.0
 			if req.Type == "LOAD" {
 				media++
+				photo = strings.HasSuffix(req.Media.ContentID, ".jpg")
 				f.mu.Lock()
 				f.loads = append(f.loads, req.Media.ContentID[strings.LastIndex(req.Media.ContentID, "/")+1:])
 				f.mu.Unlock()
