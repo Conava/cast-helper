@@ -211,7 +211,10 @@ func (m *mediaSession) startMpris() func() {
 		c.next = func() { m.control(command{Cmd: "next"}) }
 		c.previous = func() { m.control(command{Cmd: "previous"}) }
 	}
-	p, err := StartPlayer(conn, m.items[m.index].title, c)
+	m.mu.Lock()
+	title := m.items[m.index].title
+	m.mu.Unlock()
+	p, err := StartPlayer(conn, title, c)
 	if err != nil {
 		log.Printf("mpris: %v", err)
 	}

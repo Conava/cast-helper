@@ -639,14 +639,14 @@ func (m *mediaSession) run() (code string, err error) {
 				}
 				idle, err := m.st.update(msg.payload)
 				cur := m.items[m.index]
-				photo := cur.photo()
+				title, photo := cur.title, cur.photo()
 				m.mu.Unlock()
 				m.player.update(m)
 				if err != nil {
 					if len(m.items) == 1 {
 						return stopped("loadFailed", err)
 					}
-					m.h.emitError("loadFailed", fmt.Errorf("%s: %w", cur.title, err))
+					m.h.emitError("loadFailed", fmt.Errorf("%s: %w", title, err))
 					advance = time.After(2 * time.Second)
 					continue
 				}
@@ -777,9 +777,9 @@ func (m *mediaSession) load(it *queueItem) {
 	}
 	start := m.opts.StartAt
 	m.opts.StartAt = 0
-	c, tr := m.cast, m.transport
+	c, tr, media := m.cast, m.transport, it.media
 	m.mu.Unlock()
-	c.send(tr, nsMedia, loadRequest(it.media, id, start))
+	c.send(tr, nsMedia, loadRequest(media, id, start))
 }
 
 func requestIDOf(p []byte) int64 {
@@ -1021,8 +1021,11 @@ func (m *mediaSession) setItemProgress(it *queueItem) func(float64) {
 // any conversion the device needs.
 func (m *mediaSession) prepare(it *queueItem) error {
 	if it.kind == "link" {
-		it.media = mediaInfo{url: it.source, contentType: remoteType(m.ctx, it.source), title: it.title,
+		media := mediaInfo{url: it.source, contentType: remoteType(m.ctx, it.source), title: it.title,
 			artist: it.artist, album: it.album, coverURL: m.artURL(it)}
+		m.mu.Lock()
+		it.media = media
+		m.mu.Unlock()
 		return nil
 	}
 	if _, err := os.Stat(it.source); err != nil {
@@ -1038,31 +1041,37 @@ func (m *mediaSession) prepare(it *queueItem) error {
 	if err != nil {
 		return err
 	}
-	it.media = mediaInfo{url: m.srv.add(fmt.Sprintf("%p%s", it, path.Ext(file)), file, ct), contentType: ct, title: it.title}
+	media := mediaInfo{url: m.srv.add(fmt.Sprintf("%p%s", it, path.Ext(file)), file, ct), contentType: ct, title: it.title}
+	// Only this goroutine writes these, but status reads them, so they are
+	// stored at the end under the lock.
+	title, artist, album := it.title, it.artist, it.album
 	if it.kind == "audio" {
 		song := probeSong(it.source)
 		if song.title != "" && !it.named {
-			it.title = song.title
+			title = song.title
 		}
-		it.artist = cmp.Or(it.artist, song.artist)
-		it.album = cmp.Or(it.album, song.album)
-		it.media.title, it.media.artist, it.media.album = it.title, it.artist, it.album
+		artist = cmp.Or(artist, song.artist)
+		album = cmp.Or(album, song.album)
+		media.title, media.artist, media.album = title, artist, album
 		switch cover := folderCover(it.source); {
 		case it.art != "":
-			it.media.coverURL = m.artURL(it)
+			media.coverURL = m.artURL(it)
 		case song.cover != nil:
-			it.media.coverURL = m.srv.addBytes(fmt.Sprintf("%p-cover", it), song.cover, song.coverType)
+			media.coverURL = m.srv.addBytes(fmt.Sprintf("%p-cover", it), song.cover, song.coverType)
 		case cover != "":
-			it.media.coverURL = m.srv.add(fmt.Sprintf("%p-cover%s", it, path.Ext(cover)), cover, typeByExt(cover))
+			media.coverURL = m.srv.add(fmt.Sprintf("%p-cover%s", it, path.Ext(cover)), cover, typeByExt(cover))
 		}
 	}
 	if it.kind == "video" {
 		if sub := sidecarSubtitle(it.source); sub != "" {
 			if vtt, err := loadSubtitle(sub); err == nil {
-				it.media.subURL, it.media.subLang = m.srv.addBytes(fmt.Sprintf("%p.vtt", it), vtt, "text/vtt"), "und"
+				media.subURL, media.subLang = m.srv.addBytes(fmt.Sprintf("%p.vtt", it), vtt, "text/vtt"), "und"
 			}
 		}
 	}
+	m.mu.Lock()
+	it.media, it.title, it.artist, it.album = media, title, artist, album
+	m.mu.Unlock()
 	return nil
 }
 

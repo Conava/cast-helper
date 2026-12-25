@@ -632,3 +632,10 @@ func TestStartingOnAFailedLastItemTriesTheOthers(t *testing.T) {
 		t.Errorf("loaded %v", loads)
 	}
 }
+
+// Needs -race: a song's tags arrive while clients are being told the state.
+func TestStateWhileASongIsPrepared(t *testing.T) {
+	isolate(t)
+	c := startCast(t, queueOptions{}, 0, mediaFile(t, "a.mp3"), linkA)
+	c.wait(t, "playback", func() bool { c.sources(); return c.status()["playerState"] == "PLAYING" })
+}

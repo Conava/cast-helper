@@ -3,6 +3,7 @@ package main
 import (
 	"context"
 	"os"
+	"sync"
 	"testing"
 )
 
@@ -46,5 +47,28 @@ func TestConvertFile(t *testing.T) {
 	t.Logf("output: %+v %v, last progress %.2f", got, err, last)
 	if got.width*got.height > maxPixels || got.codec != "video/x-h265" || !got.audio {
 		t.Errorf("bad output %+v", got)
+	}
+}
+
+// Needs -race: thumbnails load the libraries from several goroutines.
+func TestLoadOnceFromSeveralGoroutines(t *testing.T) {
+	calls := 0
+	load := loadOnce(func() error {
+		calls++
+		return nil
+	})
+	var wg sync.WaitGroup
+	for range 8 {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			if err := load(); err != nil {
+				t.Error(err)
+			}
+		}()
+	}
+	wg.Wait()
+	if calls != 1 {
+		t.Errorf("loaded %d times", calls)
 	}
 }
