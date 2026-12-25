@@ -366,7 +366,7 @@ func (m *mediaSession) run() (code string, err error) {
 	playYouTube := func() error {
 		m.mu.Lock()
 		m.st = playerStatus{follow: true}
-		m.subsOn = false
+		m.subsOn, m.paused = false, false
 		m.video = m.items[m.index]
 		yt, _ := parseYouTube(m.video.source)
 		yt.start = max(yt.start, int(m.opts.StartAt))
@@ -768,6 +768,9 @@ func (m *mediaSession) load(it *queueItem) {
 	m.loadReq = id
 	m.st = playerStatus{}
 	m.subsOn = it.media.subURL != ""
+	if !it.photo() {
+		m.paused = false // a video or song plays as soon as it is loaded
+	}
 	start := m.opts.StartAt
 	m.opts.StartAt = 0
 	c, tr := m.cast, m.transport

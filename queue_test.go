@@ -551,3 +551,43 @@ func TestPhotoShowOfLinksAdvances(t *testing.T) {
 		t.Errorf("loaded %v", loads)
 	}
 }
+
+func TestNextAfterAPauseReportsPlaying(t *testing.T) {
+	isolate(t)
+	c := startCast(t, queueOptions{}, 0, linkA, linkB)
+	c.playing(t)
+	c.control(command{Cmd: "pause"})
+	c.control(command{Cmd: "next"})
+	c.waitLoads(t, 2)
+	c.playing(t)
+	if c.status()["paused"] != false {
+		t.Error("the next video plays, but the cast says paused")
+	}
+}
+
+func TestPausedPhotoShowStaysPausedOnNext(t *testing.T) {
+	isolate(t)
+	for _, ext := range []string{".jpg", ".png"} {
+		c := startCast(t, queueOptions{Interval: 30}, 0, "http://127.0.0.1:1/a"+ext, "http://127.0.0.1:1/b"+ext)
+		c.playing(t)
+		c.control(command{Cmd: "pause"})
+		c.control(command{Cmd: "next"})
+		c.waitLoads(t, 2)
+		if c.status()["paused"] != true {
+			t.Error(ext, "next resumed the show")
+		}
+	}
+}
+
+func TestYouTubeAfterAPauseReportsPlaying(t *testing.T) {
+	isolate(t)
+	videos := stubYouTube(t)
+	c := startCast(t, queueOptions{}, 0, linkA)
+	c.playing(t)
+	c.control(command{Cmd: "pause"})
+	c.edit(0, youtube)
+	<-videos
+	if c.status()["paused"] != false {
+		t.Error("the video plays, but the cast says paused")
+	}
+}
