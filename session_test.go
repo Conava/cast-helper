@@ -2,6 +2,8 @@ package main
 
 import (
 	"fmt"
+	"os"
+	"strconv"
 	"strings"
 	"testing"
 
@@ -121,6 +123,58 @@ func TestVideoPipelineBorders(t *testing.T) {
 	w.fitToScreen(1901, 2076, p.sourceType)
 	if got := w.videoPipeline(p, "h264"); !strings.Contains(got, letterboxed+"width=1920,height=1080") {
 		t.Errorf("window pipeline should letterbox into the whole box: %s", got)
+	}
+}
+
+// The whole VA-API pipeline, so that any change to it is deliberate. Only the
+// element names depend on the machine.
+func TestVideoPipelineVAAPI(t *testing.T) {
+	const (
+		head = "pipewiresrc name=src fd=0 path=7 do-timestamp=true keepalive-time={keepalive} provide-clock=false ! " +
+			"video/x-raw(ANY),pixel-aspect-ratio=1/1 ! "
+		screenRaw = "video/x-raw(memory:VAMemory),format=NV12,width=1728,height=1080,pixel-aspect-ratio=1/1"
+		screen    = "{postproc} disable-passthrough=true add-borders=false ! " + screenRaw
+		windowRaw = "video/x-raw(memory:VAMemory),format=NV12,width=1920,height=1080,pixel-aspect-ratio=1/1"
+		window    = "{postproc} disable-passthrough=true add-borders=true ! " +
+			"video/x-raw(memory:VAMemory),format=BGRx,width=1920,height=1080,pixel-aspect-ratio=1/1 ! {postproc} ! " + windowRaw
+		rate = " ! videorate skip-to-first=true ! "
+		enc  = ",framerate={fps}/1 ! queue max-size-buffers=1 max-size-bytes=0 max-size-time=0 leaky=downstream ! " +
+			"{encoder} name=enc aud=true b-frames=0 key-int-max={gop} rate-control=cbr bitrate={kbps} target-usage=4 ! "
+		h264 = "video/x-h264,profile=main ! h264parse config-interval=-1 ! video/x-h264,stream-format=byte-stream,alignment=au ! "
+		hevc = "video/x-h265,profile=main ! h265parse config-interval=-1 ! video/x-h265,stream-format=byte-stream,alignment=au ! "
+		sink = "appsink name=out sync=false max-buffers=4"
+	)
+	for _, tc := range []struct {
+		codec                     string
+		sourceType                uint32
+		fps                       int
+		keepalive, gop, kbps, out string
+	}{
+		{"h264", sourceMonitor, 30, "34", "60", "10800", h264},
+		{"h264", sourceMonitor, 60, "17", "120", "16200", h264},
+		{"h264", sourceWindow, 30, "34", "60", "12000", h264},
+		{"h264", sourceWindow, 60, "17", "120", "18000", h264},
+		{"hevc", sourceMonitor, 30, "34", "60", "10800", hevc},
+		{"hevc", sourceMonitor, 60, "17", "120", "16200", hevc},
+		{"hevc", sourceWindow, 30, "34", "60", "12000", hevc},
+		{"hevc", sourceWindow, 60, "17", "120", "18000", hevc},
+	} {
+		t.Run(fmt.Sprintf("%s source type %d at %d fps", tc.codec, tc.sourceType, tc.fps), func(t *testing.T) {
+			s := newSession(nil, device{}, castOptions{FPS: tc.fps})
+			s.fitToScreen(1536, 960, tc.sourceType)
+			scale, raw := screen, screenRaw
+			if tc.sourceType == sourceWindow {
+				scale, raw = window, windowRaw
+			}
+			postproc, encoder, _ := vaElements(tc.codec)
+			want := strings.NewReplacer("{postproc}", postproc, "{encoder}", encoder, "{fps}", strconv.Itoa(tc.fps),
+				"{keepalive}", tc.keepalive, "{gop}", tc.gop, "{kbps}", tc.kbps,
+			).Replace(head + scale + rate + raw + enc + tc.out + sink)
+			got := s.videoPipeline(&portalSession{fd: os.Stdin, node: 7, sourceType: tc.sourceType}, tc.codec)
+			if got != want {
+				t.Errorf("pipeline =\n%s\nwant\n%s", got, want)
+			}
+		})
 	}
 }
 

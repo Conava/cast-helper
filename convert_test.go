@@ -3,6 +3,7 @@ package main
 import (
 	"context"
 	"os"
+	"strings"
 	"testing"
 )
 
@@ -22,6 +23,35 @@ func TestNeedsConvert(t *testing.T) {
 		if c.v.needsConvert() != c.want || w != c.tw || h != c.th {
 			t.Errorf("%+v: convert %v to %dx%d", c.v, c.v.needsConvert(), w, h)
 		}
+	}
+}
+
+// The whole VA-API conversion, so that any change to it is deliberate.
+func TestConvertPipelineVAAPI(t *testing.T) {
+	const (
+		video = "filesrc name=src ! decodebin name=d d. ! queue ! {postproc} ! " +
+			"video/x-raw(memory:VAMemory),width=3840,height=2160 ! " +
+			"{encoder} rate-control=cbr bitrate=30000 key-int-max=60 b-frames=0 ! h265parse ! " +
+			"video/x-h265,stream-format=hvc1 ! mux.video_0 "
+		audio = "d. ! queue ! audioconvert ! audioresample ! avenc_aac bitrate=256000 ! aacparse ! mux.audio_0 "
+		mux   = "mp4mux name=mux faststart=true ! filesink name=sink"
+	)
+	postproc, encoder, _ := vaElements("hevc")
+	names := strings.NewReplacer("{postproc}", postproc, "{encoder}", encoder)
+	for _, tc := range []struct {
+		name  string
+		audio bool
+		want  string
+	}{
+		{"with sound", true, video + audio + mux},
+		{"without sound", false, video + mux},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			got := convertPipeline(videoInfo{width: 7680, height: 4320, codec: "video/x-h265", audio: tc.audio})
+			if want := names.Replace(tc.want); got != want {
+				t.Errorf("pipeline =\n%s\nwant\n%s", got, want)
+			}
+		})
 	}
 }
 

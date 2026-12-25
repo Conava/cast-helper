@@ -130,9 +130,9 @@ func probeVideo(file string) (videoInfo, error) {
 	return v, nil
 }
 
-// convertVideo re-encodes file to 4K HEVC in an MP4 on the GPU, reporting
-// progress from 0 to 1.
-func convertVideo(ctx context.Context, file string, v videoInfo, progress func(float64)) (string, error) {
+// convertPipeline is the GStreamer description convertVideo runs. The caller
+// sets the file locations on src, sink and mux.
+func convertPipeline(v videoInfo) string {
 	w, h := v.target()
 	postproc, enc, _ := vaElements("hevc")
 	desc := fmt.Sprintf("filesrc name=src ! decodebin name=d "+
@@ -141,7 +141,14 @@ func convertVideo(ctx context.Context, file string, v videoInfo, progress func(f
 	if v.audio {
 		desc += "d. ! queue ! audioconvert ! audioresample ! avenc_aac bitrate=256000 ! aacparse ! mux.audio_0 "
 	}
-	desc += "mp4mux name=mux faststart=true ! filesink name=sink"
+	return desc + "mp4mux name=mux faststart=true ! filesink name=sink"
+}
+
+// convertVideo re-encodes file to 4K HEVC in an MP4 on the GPU, reporting
+// progress from 0 to 1.
+func convertVideo(ctx context.Context, file string, v videoInfo, progress func(float64)) (string, error) {
+	w, h := v.target()
+	desc := convertPipeline(v)
 	out, err := newCacheFile("conv.mp4")
 	if err != nil {
 		return "", err

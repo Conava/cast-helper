@@ -641,13 +641,15 @@ func (s *session) videoPipeline(portal *portalSession, codec string) string {
 	if !s.fitted {
 		scale = letterbox(postproc, s.encW, s.encH) + " ! " + raw
 	}
+	encoder := fmt.Sprintf("%s name=enc aud=true b-frames=0 key-int-max=%d rate-control=cbr bitrate=%d target-usage=4",
+		enc, 2*o.FPS, s.kbps)
 	// provide-clock=false: see startScreenPipeline.
 	return fmt.Sprintf("pipewiresrc name=src fd=%d path=%d do-timestamp=true keepalive-time=%d provide-clock=false ! "+
 		"video/x-raw(ANY),pixel-aspect-ratio=1/1 ! %s ! videorate skip-to-first=true ! %s,framerate=%d/1 ! "+
 		"queue max-size-buffers=1 max-size-bytes=0 max-size-time=0 leaky=downstream ! "+
-		"%s name=enc aud=true b-frames=0 key-int-max=%d rate-control=cbr bitrate=%d target-usage=4 ! %s,profile=main ! "+
+		"%s ! %s,profile=main ! "+
 		"%s config-interval=-1 ! %s,stream-format=byte-stream,alignment=au ! appsink name=out sync=false max-buffers=4",
-		portal.fd.Fd(), portal.node, 1+999/o.FPS, scale, raw, o.FPS, enc, 2*o.FPS, s.kbps, caps, parse, caps)
+		portal.fd.Fd(), portal.node, 1+999/o.FPS, scale, raw, o.FPS, encoder, caps, parse, caps)
 }
 
 // letterbox scales into w x h at the input's aspect ratio, bordered on an RGB
