@@ -185,7 +185,7 @@ Your files are served to the cast device and nothing else.
 | `~/.cache/dms/cast` | Converted files while they are playing, thumbnails, the log |
 | `~/.local/share/dms/cast` | AirPlay pairings, a downloaded cast-helper or doubletake |
 | `$XDG_RUNTIME_DIR/hypr/<signature>/` | Hyprland's own sockets, read and written (window list and close events) during a window cast, nothing is created there |
-| `$XDG_RUNTIME_DIR` | `cast-helper.sock` and `cast-helper.lock`, and `dms-cast/` during an AirPlay cast |
+| `$XDG_RUNTIME_DIR` | `cast-helper.sock`, `cast-helper.lock` and `cast-helper.start.lock` (in `~/.cache/dms/cast` if `$XDG_RUNTIME_DIR` is unset), and `dms-cast/` during an AirPlay cast |
 
 ## Issues and questions
 

@@ -3,9 +3,11 @@ package main
 import (
 	"bufio"
 	"encoding/json"
+	"io"
 	"os"
 	"os/exec"
 	"path/filepath"
+	"strings"
 	"testing"
 	"time"
 )
@@ -74,6 +76,12 @@ func TestTwoClientsShareOneServer(t *testing.T) {
 	if _, err := os.Stat(sock); err != nil {
 		t.Fatal("the server should still be up right after the last client left")
 	}
+	waitGone(t, sock)
+}
+
+// waitGone waits for the idle server to exit and take its socket with it.
+func waitGone(t *testing.T, sock string) {
+	t.Helper()
 	for range 100 {
 		time.Sleep(100 * time.Millisecond)
 		if _, err := os.Stat(sock); os.IsNotExist(err) {
@@ -81,4 +89,69 @@ func TestTwoClientsShareOneServer(t *testing.T) {
 		}
 	}
 	t.Error("the server didn't exit when idle")
+}
+
+// The log of the previous run holds what a bug report needs.
+func TestAttachingTogetherRotatesTheLogOnce(t *testing.T) {
+	dir := t.TempDir()
+	logs := filepath.Join(dir, "dms", "cast")
+	if err := os.MkdirAll(logs, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(logs, "serve.log"), []byte("previous run\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	environ := append(os.Environ(), "CAST_HELPER_TEST_MAIN=attach", "XDG_RUNTIME_DIR="+dir, "XDG_CACHE_HOME="+dir)
+	var cmds []*exec.Cmd
+	var ins []io.Closer
+	var outs []*bufio.Scanner
+	for range 4 {
+		cmd := exec.Command(os.Args[0])
+		cmd.Env = environ
+		in, _ := cmd.StdinPipe()
+		out, _ := cmd.StdoutPipe()
+		if err := cmd.Start(); err != nil {
+			t.Fatal(err)
+		}
+		cmds, ins, outs = append(cmds, cmd), append(ins, in), append(outs, bufio.NewScanner(out))
+	}
+	for _, out := range outs {
+		if !out.Scan() {
+			t.Fatal("no state event")
+		}
+	}
+	time.Sleep(200 * time.Millisecond) // a second server would have rotated by now
+
+	old, _ := os.ReadFile(filepath.Join(logs, "serve.old.log"))
+	current, _ := os.ReadFile(filepath.Join(logs, "serve.log"))
+	if string(old) != "previous run\n" || !strings.Contains(string(current), "serving on") {
+		t.Errorf("serve.old.log = %q, serve.log = %q", old, current)
+	}
+	for i, cmd := range cmds {
+		ins[i].Close()
+		cmd.Wait()
+	}
+	waitGone(t, filepath.Join(dir, "cast-helper.sock"))
+}
+
+// The lock only protects the log: without it the server still has to start.
+func TestAttachStartsAServerWhenTheStartLockFails(t *testing.T) {
+	dir := t.TempDir()
+	// A folder in its place can't be opened for writing.
+	if err := os.Mkdir(filepath.Join(dir, "cast-helper.start.lock"), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	cmd := exec.Command(os.Args[0])
+	cmd.Env = append(os.Environ(), "CAST_HELPER_TEST_MAIN=attach", "XDG_RUNTIME_DIR="+dir, "XDG_CACHE_HOME="+dir)
+	in, _ := cmd.StdinPipe()
+	out, _ := cmd.StdoutPipe()
+	if err := cmd.Start(); err != nil {
+		t.Fatal(err)
+	}
+	if !bufio.NewScanner(out).Scan() {
+		t.Error("no state event")
+	}
+	in.Close()
+	cmd.Wait()
+	waitGone(t, filepath.Join(dir, "cast-helper.sock"))
 }
