@@ -26,6 +26,7 @@ Everything is one `main` package without subpackages.
 | `mpris.go` | The cast as an MPRIS player |
 | `gst.go` | GStreamer loaded at runtime through purego |
 | `deps.go` | The dependency table, distro detection, `check` and `install-missing` |
+| `va.go` | Why an installed va plugin offers no encoder: GPU vendors, the Intel driver |
 | `flake.nix`, `nix/` | The Nix flake: package, doubletake package, NixOS module |
 
 ## Rules
@@ -48,6 +49,8 @@ echo '{"cmd": "check"}' | timeout 5 ./cast-helper
 Tests can't replace a real cast.
 For anything that reaches a device, build it through the dev script of the Cast plugin (`./dev reload Cast` in a dux-plugins checkout next to this one) and hand over the steps for a manual test on real hardware: what to cast, to which kind of device, and what the TV should show.
 `-ldflags "-X main.fakeMissing=a,b"` makes a build report those dependency ids as missing, to test how a client handles it.
+`-ldflags "-X main.fakeGPU=nvidia"` (or `intel`, `amd`, `intel,nvidia`) hides the VA-API encoders and fakes the GPUs.
+The va plugin and Intel driver checks stay real, so this needs `gst-plugin-va` installed, and `intel` gives `intelDriver` only where Intel's driver is not installed.
 
 ## Shipping
 

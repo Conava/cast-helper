@@ -24,6 +24,8 @@ type dependency struct {
 	Required bool   // needed for discovery and mirroring, the core of the plugin
 	Features []string
 	present  func() bool
+	// diagnose says why an installed package still isn't usable.
+	diagnose func(distro string) *vaGap
 	Packages map[string]string // distro family -> package; the ID is Arch's name and the upstream one
 	// Hints name an extra step a distro needs beyond its package, such as a
 	// third-party repository; the plugin turns the code into text.
@@ -41,8 +43,23 @@ func (d dependency) manualOn(distro string) bool {
 // handles them: a development build with -ldflags "-X main.fakeMissing=a,b".
 var fakeMissing string
 
-func (d dependency) installed() bool {
-	return !slices.Contains(strings.Split(fakeMissing, ","), d.ID) && d.present()
+func (d dependency) faked() bool { return slices.Contains(strings.Split(fakeMissing, ","), d.ID) }
+
+func (d dependency) installed() bool { return !d.faked() && d.present() }
+
+// gap explains why d isn't usable although its package is installed.
+func (d dependency) gap(distro string) *vaGap {
+	if d.diagnose == nil || d.faked() {
+		return nil
+	}
+	return d.diagnose(distro)
+}
+
+func (d dependency) packageOn(distro string) string {
+	if p, ok := d.Packages[distro]; ok {
+		return p
+	}
+	return d.ID
 }
 
 func elements(names ...string) func() bool {
@@ -83,15 +100,11 @@ var dependencies = []dependency{
 	{ID: "gst-plugins-bad-libs", Required: true, Features: []string{"mirroring", "mkv"},
 		present:  elements("h264parse", "h265parse", "h264timestamper", "h265timestamper"),
 		Packages: map[string]string{"debian": "gstreamer1.0-plugins-bad", "fedora": "gstreamer1-plugins-bad-free", "opensuse": "gstreamer-plugins-bad", "nixos": "gst_all_1.gst-plugins-bad"}},
-	// The va elements only register when the VA-API driver can encode, so a
-	// missing one can also mean a missing driver, or one built without
-	// H.264/HEVC for patent reasons (Fedora's and openSUSE's Mesa).
+	// A missing encoder can also mean a missing driver, or one built without
+	// H.264/HEVC for patent reasons (Fedora's and openSUSE's Mesa); see va.go.
 	{ID: "gst-plugin-va", Required: true, Features: []string{"mirroring", "convert"},
-		present: func() bool {
-			_, _, h264 := vaElements("h264")
-			_, _, hevc := vaElements("hevc")
-			return h264 || hevc
-		},
+		present:  func() bool { return fakeGPU == "" && vaEncoder() },
+		diagnose: diagnoseVA,
 		Packages: map[string]string{"debian": "gstreamer1.0-plugins-bad", "fedora": "gstreamer1-plugins-bad-free", "opensuse": "gstreamer-plugins-bad", "nixos": "gst_all_1.gst-plugins-bad"},
 		Hints:    map[string]string{"fedora": "rpmfusionVA", "opensuse": "packmanVA"}},
 	{ID: "gst-plugins-good", Features: []string{"mkv", "convert", "photos"},
@@ -133,10 +146,7 @@ func installSteps(distro, aur string, deps []dependency) (steps [][]string, manu
 	var packages, fromAUR []string
 	avahi := false
 	for _, d := range deps {
-		pkg := d.ID
-		if p, ok := d.Packages[distro]; ok {
-			pkg = p
-		}
+		pkg := d.packageOn(distro)
 		switch {
 		case d.Manual && distro == "arch" && aur != "":
 			fromAUR = append(fromAUR, pkg)
@@ -178,7 +188,12 @@ func installMissing(all bool) error {
 			break
 		}
 	}
-	steps, manual := installSteps(distroFamily(), aur, missing)
+	distro := distroFamily()
+	missing, notes := toInstall(distro, missing)
+	for _, note := range notes {
+		fmt.Println(note)
+	}
+	steps, manual := installSteps(distro, aur, missing)
 	for _, step := range steps {
 		cmd := exec.Command(step[0], step[1:]...)
 		cmd.Stdin, cmd.Stdout, cmd.Stderr = os.Stdin, os.Stdout, os.Stderr
@@ -190,6 +205,27 @@ func installMissing(all bool) error {
 		fmt.Println("Install these yourself:", strings.Join(manual, " "))
 	}
 	return nil
+}
+
+// toInstall swaps a package that is installed but unusable for what would fix
+// it, and says so where installing nothing can.
+func toInstall(distro string, missing []dependency) (install []dependency, notes []string) {
+	for _, d := range missing {
+		gap := d.gap(distro)
+		switch {
+		case gap == nil:
+			install = append(install, d)
+		case gap.Driver != "":
+			install = append(install, intelDriver)
+		case gap.Reason == "intelDriver":
+			notes = append(notes, d.ID+" is installed, but the Intel driver that can encode comes from RPM Fusion: https://rpmfusion.org/Howto/Multimedia")
+		case gap.Reason == "nvidiaOnly":
+			notes = append(notes, d.ID+" is installed, but encoding on NVIDIA GPUs isn't supported yet.")
+		default:
+			notes = append(notes, d.ID+" is installed, but no VA-API driver offers an H.264 or HEVC encoder.")
+		}
+	}
+	return install, notes
 }
 
 // heifTool is the HEIC decoder on PATH, if any.
@@ -219,15 +255,13 @@ func missingFor(features ...string) []string {
 
 // dependencyReport is the answer to "check": every package with what it's
 // for, whether it's there, and its name on this distro.
-func dependencyReport() map[string]any {
-	distro := distroFamily()
+func dependencyReport() map[string]any { return reportFor(distroFamily()) }
+
+func reportFor(distro string) map[string]any {
 	deps := make([]map[string]any, 0, len(dependencies))
 	missing := []string{}
 	for _, d := range dependencies {
-		pkg := d.ID
-		if p, ok := d.Packages[distro]; ok {
-			pkg = p
-		}
+		pkg := d.packageOn(distro)
 		present := d.installed()
 		if !present && d.Required {
 			missing = append(missing, d.ID)
@@ -237,7 +271,15 @@ func dependencyReport() map[string]any {
 		if d.manualOn(distro) {
 			dep["manual"] = true
 		}
-		if hint, ok := d.Hints[distro]; ok {
+		hint, hinted := d.Hints[distro]
+		if !present {
+			if gap := d.gap(distro); gap != nil {
+				gap.addTo(dep)
+				// Fuller Mesa drivers don't help an NVIDIA GPU.
+				hinted = hinted && gap.Reason != "nvidiaOnly"
+			}
+		}
+		if hinted && hintHelps(hint, gpuVendors(drmClass)) {
 			dep["hint"] = hint
 		}
 		deps = append(deps, dep)

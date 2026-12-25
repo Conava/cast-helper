@@ -254,17 +254,18 @@ func (h *helper) serveClient(c *client, r io.Reader) {
 }
 
 // version is this release; the release workflow checks the tag against it.
-const version = "0.3.0"
+const version = "0.3.1"
 
 // protocolVersion goes up when commands or events are added. Changes are
 // additive, so a client needs a helper with at least its own number.
-const protocolVersion = 5
+const protocolVersion = 6
 
 func (h *helper) handle(c command, from *client) {
 	switch c.Cmd {
 	case "hello":
 		from.owner = owner{ID: c.Client, Name: c.Name}
 	case "check":
+		rescan() // 6: sees what was installed or removed since the start
 		report := dependencyReport()
 		report["version"] = version
 		from.send(report)
@@ -364,6 +365,9 @@ func errorEvent(code string, err error) map[string]any {
 	var m *missingError
 	if errors.As(err, &m) {
 		msg["feature"], msg["missing"] = m.feature, m.missing
+		if len(m.deps) > 0 {
+			msg["deps"] = m.deps // 6: why an installed package isn't usable
+		}
 	}
 	if err != nil {
 		msg["detail"] = err.Error()
@@ -375,6 +379,7 @@ func errorEvent(code string, err error) map[string]any {
 type missingError struct {
 	feature string
 	missing []string
+	deps    []map[string]any // those in missing whose package is installed
 }
 
 func (e *missingError) Error() string {
@@ -383,10 +388,27 @@ func (e *missingError) Error() string {
 
 // need returns a missingError when a feature's packages aren't installed.
 func need(feature string) error {
-	if missing := missingFor(feature); len(missing) > 0 {
-		return &missingError{feature, missing}
+	missing := missingFor(feature)
+	if len(missing) == 0 {
+		return nil
 	}
-	return nil
+	rescan()
+	if missing = missingFor(feature); len(missing) == 0 {
+		return nil
+	}
+	err := &missingError{feature: feature, missing: missing}
+	distro := distroFamily()
+	for _, d := range dependencies {
+		if !slices.Contains(missing, d.ID) {
+			continue
+		}
+		if gap := d.gap(distro); gap != nil {
+			dep := map[string]any{"id": d.ID}
+			gap.addTo(dep)
+			err.deps = append(err.deps, dep)
+		}
+	}
+	return err
 }
 
 // emitState pushes the full state; clients keep no state of their own.

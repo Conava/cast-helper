@@ -325,6 +325,7 @@ func runGst(ctx context.Context, desc string, props map[string]map[string]string
 	if err := loadGst(); err != nil {
 		return fmt.Errorf("loading GStreamer: %w", err)
 	}
+	defer useGst()()
 	var gerr *gError
 	pipe := gstParseLaunch(desc, unsafe.Pointer(&gerr))
 	if pipe == 0 || gerr != nil {

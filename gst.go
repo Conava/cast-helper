@@ -4,6 +4,7 @@ import (
 	"fmt"
 	"io"
 	"log"
+	"os"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -47,6 +48,12 @@ var (
 	gstAppSinkTryPullSample func(sink uintptr, timeout uint64) uintptr
 	gstAppSinkIsEOS         func(sink uintptr) bool
 	gstForceKeyUnit         func(runningTime uint64, allHeaders bool, count uint32) uintptr
+
+	gstRegistryGet          func() uintptr
+	gstRegistryFindPlugin   func(registry uintptr, name string) uintptr
+	gstRegistryRemovePlugin func(registry, plugin uintptr)
+	gstPluginIsLoaded       func(plugin uintptr) bool
+	gstUpdateRegistry       func() bool
 )
 
 const (
@@ -57,7 +64,24 @@ const (
 	gstMsgError     = 1 << 1
 )
 
-var loadGst = sync.OnceValue(func() error {
+// loadOnce runs load until it succeeds once, so libraries installed after a
+// failed attempt are picked up.
+func loadOnce(load func() error) func() error {
+	var mu sync.Mutex
+	done := false
+	return func() error {
+		mu.Lock()
+		defer mu.Unlock()
+		if done {
+			return nil
+		}
+		err := load()
+		done = err == nil
+		return err
+	}
+}
+
+var loadGst = loadOnce(func() error {
 	libs := map[string]map[string]any{
 		"libgstreamer-1.0.so.0": {
 			"gst_init": &gstInit, "gst_parse_launch": &gstParseLaunch, "gst_bin_get_by_name": &gstBinGetByName,
@@ -71,7 +95,10 @@ var loadGst = sync.OnceValue(func() error {
 			"gst_message_parse_error": &gstMessageParseError, "gst_sample_get_buffer": &gstSampleGetBuffer,
 			"gst_buffer_get_size": &gstBufferGetSize, "gst_buffer_extract": &gstBufferExtract,
 			"gst_mini_object_unref": &gstMiniObjectUnref, "gst_object_unref": &gstObjectUnref,
-			"gst_util_set_object_arg":  &gstUtilSetObjectArg,
+			"gst_util_set_object_arg": &gstUtilSetObjectArg,
+			"gst_registry_get":        &gstRegistryGet, "gst_registry_find_plugin": &gstRegistryFindPlugin,
+			"gst_registry_remove_plugin": &gstRegistryRemovePlugin, "gst_plugin_is_loaded": &gstPluginIsLoaded,
+			"gst_update_registry":      &gstUpdateRegistry,
 			"gst_element_factory_find": &gstElementFactoryFind, "gst_element_factory_make": &gstElementFactoryMake,
 			"gst_pad_get_pad_template_caps": &gstPadGetTemplateCaps, "gst_caps_to_string": &gstCapsToString,
 			// From glib, a dependency of this library. The Nix package has no path to open glib by name.
@@ -103,6 +130,7 @@ type gstPipeline struct {
 	pipe, enc, sink uintptr
 	pending         []byte
 	once            sync.Once
+	release         func() // see useGst
 	stopped         atomic.Bool
 	failed          chan string // receives the error message if the pipeline fails
 	watch           *sourceWatch
@@ -136,12 +164,19 @@ func startPipeline(desc string, screen, bounded bool) (*gstPipeline, error) {
 		return nil, fmt.Errorf("loading GStreamer: %w", err)
 	}
 	debugf("pipeline: %s", desc)
+	release := useGst()
+	started := false
+	defer func() {
+		if !started {
+			release()
+		}
+	}()
 	var gerr *gError
 	pipe := gstParseLaunch(desc, unsafe.Pointer(&gerr))
 	if pipe == 0 || gerr != nil {
 		return nil, fmt.Errorf("parse: %s", gerrorMessage(gerr))
 	}
-	p := &gstPipeline{pipe: pipe, enc: gstBinGetByName(pipe, "enc"), sink: gstBinGetByName(pipe, "out"), failed: make(chan string, 1)}
+	p := &gstPipeline{pipe: pipe, enc: gstBinGetByName(pipe, "enc"), sink: gstBinGetByName(pipe, "out"), failed: make(chan string, 1), release: release}
 	if p.enc == 0 || p.sink == 0 {
 		return nil, fmt.Errorf("pipeline needs elements named enc and out")
 	}
@@ -166,6 +201,7 @@ func startPipeline(desc string, screen, bounded bool) (*gstPipeline, error) {
 	if p.watch != nil {
 		go p.watch.run(&p.stopped)
 	}
+	started = true
 	return p, nil
 }
 
@@ -268,6 +304,7 @@ func (p *gstPipeline) Stop() {
 		if p.watch != nil {
 			p.watch.close()
 		}
+		p.release()
 	})
 }
 
@@ -463,11 +500,81 @@ func goString(s *byte) string {
 	return string(unsafe.Slice(s, n))
 }
 
+// The registry isn't thread-safe while it rescans, so rescanRegistry holds
+// registryMu for writing and stays away while anything uses GStreamer.
+var (
+	registryMu sync.RWMutex
+	gstUsers   atomic.Int32
+)
+
+// useGst is held while a pipeline or a discoverer lives.
+func useGst() (release func()) {
+	registryMu.RLock()
+	defer registryMu.RUnlock()
+	gstUsers.Add(1)
+	return func() { gstUsers.Add(-1) }
+}
+
+var rescan = rescanRegistry // tests replace it
+
+// A plugin that crashed while GStreamer probed it is listed under its file name.
+var vaPlugins = []string{"va", "libgstva.so"}
+
+var rescanMu sync.Mutex
+
+// rescanRegistry picks up plugins and drivers installed since GStreamer
+// started. It skips plugins it already knows, so a va plugin without an encoder
+// is removed first. One with an encoder stays, because a driver crash during a
+// new probe would blacklist it in the registry all GStreamer apps share. A
+// loaded one stays too: its types can't be registered a second time.
+func rescanRegistry() {
+	// With updates turned off, a removed plugin would not come back.
+	if os.Getenv("GST_REGISTRY_UPDATE") == "no" || os.Getenv("GST_REGISTRY_DISABLE") == "yes" || loadGst() != nil {
+		return
+	}
+	rescanMu.Lock()
+	defer rescanMu.Unlock()
+	encoder := vaEncoder() // takes registryMu itself
+	registryMu.Lock()
+	defer registryMu.Unlock()
+	if gstUsers.Load() > 0 {
+		return
+	}
+	registry := gstRegistryGet()
+	for _, name := range vaPlugins {
+		va := gstRegistryFindPlugin(registry, name)
+		if va == 0 {
+			continue
+		}
+		if !encoder && !gstPluginIsLoaded(va) {
+			gstRegistryRemovePlugin(registry, va)
+		}
+		gstObjectUnref(va)
+	}
+	gstUpdateRegistry()
+}
+
+func hasPlugin(name string) bool {
+	if loadGst() != nil {
+		return false
+	}
+	registryMu.RLock()
+	defer registryMu.RUnlock()
+	p := gstRegistryFindPlugin(gstRegistryGet(), name)
+	if p == 0 {
+		return false
+	}
+	gstObjectUnref(p)
+	return true
+}
+
 // hasElement reports whether a GStreamer element is installed.
 func hasElement(name string) bool {
 	if loadGst() != nil {
 		return false
 	}
+	registryMu.RLock()
+	defer registryMu.RUnlock()
 	f := gstElementFactoryFind(name)
 	if f == 0 {
 		return false
@@ -482,6 +589,7 @@ func sinkTemplateCaps(element string) string {
 	if loadGst() != nil {
 		return ""
 	}
+	defer useGst()()
 	el := gstElementFactoryMake(element, 0)
 	if el == 0 {
 		return ""

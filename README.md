@@ -51,6 +51,8 @@ Optional dependencies for more formats, sound on the TV only, HEIC photos and Ai
 yay -S --needed --asdeps gst-plugins-good gst-libav libheif pipewire libpulse doubletake-bin
 ```
 
+Intel GPUs also need Intel's VA-API driver, `intel-media-driver`, for mirroring and video conversion.
+
 ### Debian, Ubuntu, Fedora, openSUSE
 
 Install the dependencies first. The first line of each command are required dependencies, the second contains the optional dependencies for full feature support and can be omitted.
@@ -83,6 +85,7 @@ sudo systemctl enable --now avahi-daemon
 ```
 
 Fedora's and openSUSE's Mesa can't encode H.264 or HEVC. For mirroring, install the full drivers from [RPM Fusion](https://rpmfusion.org/Howto/Multimedia) or [Packman](https://en.opensuse.org/Additional_package_repositories#Packman).
+Intel GPUs also need Intel's VA-API driver: `intel-media-driver` on Arch and openSUSE, `intel-media-va-driver` on Debian and Ubuntu (`intel-media-va-driver-non-free` if that one offers no encoder), and `intel-media-driver` from RPM Fusion on Fedora.
 
 Now install cast-helper:
 
@@ -118,6 +121,7 @@ services.cast-helper = {
 
 This installs cast-helper with everything it needs, starts Avahi, and opens TCP port 47830 in the firewall.
 With `airPlayEnable` it also opens ports 47840-47849 (TCP and UDP) for AirPlay.
+Intel GPUs also need Intel's VA-API driver, which the module doesn't add: set `hardware.graphics.extraPackages = [ pkgs.intel-media-driver ];`.
 
 To use the flake directly:
 

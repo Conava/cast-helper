@@ -50,6 +50,7 @@ Helpers that don't report a version speak protocol 1.
 | 3 | `edit`, `repeat` and `times` for a running queue |
 | 4 | `noCast` in `state`, `debug` |
 | 5 | `nixos` as a `distro` in `check` |
+| 6 | `installed`, `reason` and `driver` for a package in `check`, `deps` in `missingDependency` errors and queue entries, `check` sees packages and drivers installed while the helper runs |
 
 ## Other subcommands
 
@@ -60,6 +61,7 @@ cast-helper install-missing [all|required]   # default all
 
 `install-missing` installs everything `check` reports as missing through the distribution's package manager, or through an AUR helper for AUR packages.
 On NixOS and other distributions without a known package manager it installs nothing and prints the package names to add to the system configuration.
+A `gst-plugin-va` that is installed but has no encoder is not installed again: with a `driver` it installs that instead, otherwise it only says why it installs nothing.
 It is meant to run in a terminal, so it can ask for the password and for confirmation.
 A client that offers an install button should open a terminal with it.
 
@@ -117,18 +119,37 @@ Next and previous always move on.
    "title", "progress", "playerState", "position", "positionAt", "duration", "rate",
    "subtitles", "subtitlesOn", "index", "interval", "paused", "loop", "repeat", "times" /* 3 */,
    "queue": [{"source" /* 3: path or link */, "title", "artist", "album", "art"? /* links only */, "kind": "image|video|audio|link|youtube",
-              "status": "waiting|preparing|ready|failed", "progress", "error"?, "feature"?, "missing"?}]}}
-{"event": "check", "protocol": 5, "version": "0.2.0", "distro": "arch|debian|fedora|opensuse|nixos|other" /* 5: nixos */,
- "missing": [required ids], "deps": [{"id", "package", "required", "present", "features": […]}]}
+              "status": "waiting|preparing|ready|failed", "progress", "error"?, "feature"?, "missing"?, "deps"? /* 6 */}]}}
+{"event": "check", "protocol": 6, "version": "0.2.0", "distro": "arch|debian|fedora|opensuse|nixos|other" /* 5: nixos */,
+ "missing": [required ids], "deps": [{"id", "package", "required", "present", "features": […], "manual"?, "hint"?,
+   "installed"?: true, "reason"?: "intelDriver|nvidiaOnly|noEncoder", "driver"? /* 6: see below */}]}
 {"event": "restoreToken", "token": "…"}                      // keep it for the next mirroring start
 {"event": "thumbnail", "path": "…", "file": "~/.cache/dms/cast/thumbs/<hash>.jpg" | ""}
 {"event": "playlist", "path": "…", "items": [{"path"?, "url"?, "title"?}]}
-{"event": "error", "code": "…", "detail": "…", "feature"?: "mirroring", "missing"?: ["gst-plugin-va"]}
+{"event": "error", "code": "…", "detail": "…", "feature"?: "mirroring", "missing"?: ["gst-plugin-va"],
+ "deps"?: [{"id": "gst-plugin-va", "installed": true, "reason": "…", "driver"?: "…"}] /* 6 */}
 {"event": "warning", "code": "soundOnBoth", "feature": "tvOnlySound", "missing": ["pipewire"]}
 {"event": "warning", "code": "airplaySound"}                 // AirPlay sound stays on this computer
 ```
 
 `detail` is English text for logs. Clients show their own text for each `code`: `airplayFailed`, `airplayNoMedia`, `avahi`, `busy`, `deviceLost`, `deviceNotFound`, `encoderMissing`, `launchRefused`, `loadFailed`, `missingDependency`, `pipelineFailed`, `portalDenied`, `portInUse`, `receiverStopped`, `serverUnreachable`, `unsupportedFile`, `unsupportedLink`, `youtubeFailed`, `youtubeInQueue`.
+
+## Installed but not usable
+
+GStreamer only offers a VA-API encoder when the GPU driver can encode, so `gst-plugin-va` can be installed and still count as missing (`present: false`).
+It then carries `installed: true` and a `reason`, in `check` and in the `deps` of a `missingDependency` error or queue entry:
+
+| `reason` | Meaning |
+|---|---|
+| `intelDriver` | There is an Intel GPU and Intel's VA-API driver is not installed. `driver` is its package name, and is left out where the distribution's own repositories have no driver that encodes (Fedora). The `hint` then has the fix |
+| `nvidiaOnly` | Only NVIDIA GPUs, which are not supported yet. No package helps |
+| `noEncoder` | No VA-API driver offers an H.264 or HEVC encoder. A `hint` can still name a fuller driver |
+
+A missing package has none of these fields.
+The `packmanVA` hint is only sent with an AMD GPU, or when no GPU vendor could be determined.
+`check` looks again for packages and drivers installed while the helper runs, and a feature looks again before it fails with `missingDependency`.
+A removed one is noticed after a restart.
+Neither can look while the helper is using GStreamer, such as during a cast, and once the helper has used the va plugin, a driver installed after that is also only noticed after a restart.
 
 ## Behavior
 

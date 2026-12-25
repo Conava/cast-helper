@@ -640,6 +640,9 @@ func (s *session) startVideo(portal *portalSession, codec string) (p *gstPipelin
 	}
 	postproc, _, _ := vaElements(codec)
 	modifier, unlisted := unlistedBGRx(sinkTemplateCaps(postproc))
+	if unlisted && !hasElement("capssetter") {
+		rescan() // it may have been installed since
+	}
 	return retryRelabelled(err, desc, modifier, unlisted, hasElement("capssetter"), start)
 }
 
@@ -655,7 +658,7 @@ func retryRelabelled(first error, desc, modifier string, unlisted, capssetter bo
 	}
 	if !capssetter {
 		log.Print(first)
-		return nil, "missingDependency", &missingError{"mirroring", []string{"gst-plugins-good"}}
+		return nil, "missingDependency", &missingError{feature: "mirroring", missing: []string{"gst-plugins-good"}}
 	}
 	log.Printf("%v, retrying with BGRx frames passed on as BGRA", first)
 	p, err := start(relabelBGRx(desc, modifier))
