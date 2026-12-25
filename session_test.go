@@ -274,3 +274,11 @@ func TestRetryRelabelled(t *testing.T) {
 		}
 	}
 }
+
+func TestAudioDefaultsToTheTV(t *testing.T) {
+	for given, want := range map[string]string{"": "tv", "tv": "tv", "both": "both", "local": "local", "TV": "tv"} {
+		if got := newSession(nil, device{}, castOptions{Audio: given}).opts.Audio; got != want {
+			t.Errorf("audio %q became %q, want %q", given, got, want)
+		}
+	}
+}

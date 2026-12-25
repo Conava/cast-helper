@@ -154,6 +154,7 @@ Neither can look while the helper is using GStreamer, such as during a cast, and
 ## Behavior
 
 - Dependencies: none are needed to start. Each feature checks its packages when it is used and fails with `missingDependency`, naming the missing ones. The features are `discovery`, `mirroring`, `sound`, `tvOnlySound`, `files`, `mkv`, `convert`, `photos`, `heic` and `thumbnails`.
+- Sound: `audio` in `start` is `tv` when left out. `tv` plays it on the cast device only, `both` there and on this computer, `local` on this computer only. Over AirPlay the sound always stays on this computer, and `tv` or `both` get the `airplaySound` warning.
 - Queue: a single `play` is a queue with one item. The current item and the next video or next two photos are prepared ahead (served, remuxed, converted, shrunk). Photos advance on the interval, everything else when it ends. A YouTube link plays on its own, in the YouTube app of the device.
 - Devices: a TV with Chromecast and AirPlay is one device and keeps its Chromecast id. Mirroring uses Chromecast unless `protocol` asks for AirPlay. Files, links and shows always use Chromecast.
 - Position: the receiver only reports it when it changes. While playing, count on from `positionAt`.

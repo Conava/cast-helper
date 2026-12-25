@@ -20,7 +20,7 @@ import (
 const mirroringAppID = "0F5096E8"
 
 type castOptions struct {
-	Audio        string `json:"audio"` // "tv" (the cast device only), "both", or "local" (this computer only)
+	Audio        string `json:"audio"` // "tv" (the cast device only, the default), "both", or "local" (this computer only)
 	Width        int    `json:"width"`
 	Height       int    `json:"height"`
 	FPS          int    `json:"fps"`
@@ -75,6 +75,9 @@ func (s *session) fitToScreen(srcW, srcH int, sourceType uint32) {
 }
 
 func (o *castOptions) defaults() {
+	if o.Audio != "both" && o.Audio != "local" {
+		o.Audio = "tv"
+	}
 	if o.Width == 0 || o.Height == 0 {
 		o.Width, o.Height = 1920, 1080
 	}
