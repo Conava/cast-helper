@@ -3,9 +3,11 @@ package main
 import (
 	"bufio"
 	"io"
+	"maps"
 	"net/url"
 	"os"
 	"path/filepath"
+	"slices"
 	"strconv"
 	"strings"
 	"time"
@@ -179,7 +181,6 @@ func parseM3U(r io.Reader, dir string) []playlistEntry {
 
 func parsePLS(r io.Reader, dir string) []playlistEntry {
 	files, titles := map[int]string{}, map[int]string{}
-	maxN := 0
 	sc := bufio.NewScanner(r)
 	for sc.Scan() {
 		k, v, ok := strings.Cut(strings.TrimSpace(sc.Text()), "=")
@@ -190,14 +191,13 @@ func parsePLS(r io.Reader, dir string) []playlistEntry {
 		for prefix, into := range map[string]map[int]string{"file": files, "title": titles} {
 			if n, err := strconv.Atoi(strings.TrimPrefix(lk, prefix)); err == nil && strings.HasPrefix(lk, prefix) {
 				into[n] = strings.TrimSpace(v)
-				maxN = max(maxN, n)
 			}
 		}
 	}
 	var out []playlistEntry
-	for n := 1; n <= maxN; n++ {
-		if f, ok := files[n]; ok {
-			out = append(out, playlistEntryFor(f, dir, titles[n]))
+	for _, n := range slices.Sorted(maps.Keys(files)) {
+		if n >= 1 {
+			out = append(out, playlistEntryFor(files[n], dir, titles[n]))
 		}
 	}
 	return out

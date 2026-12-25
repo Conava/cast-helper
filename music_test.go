@@ -2,8 +2,10 @@ package main
 
 import (
 	"os"
+	"slices"
 	"strings"
 	"testing"
+	"time"
 )
 
 func TestPlaylists(t *testing.T) {
@@ -41,5 +43,19 @@ func TestProbeSong(t *testing.T) {
 	t.Logf("title %q artist %q album %q cover %d bytes %s", s.title, s.artist, s.album, len(s.cover), s.coverType)
 	if s.title == "" || len(s.cover) == 0 {
 		t.Error("missing title or cover")
+	}
+}
+
+func TestPLSWithAHugeIndex(t *testing.T) {
+	pls := "File1000000000000000=b.mp3\nFile0=skipped.mp3\nFile1=a.mp3\n"
+	done := make(chan []playlistEntry, 1)
+	go func() { done <- parsePLS(strings.NewReader(pls), "/l") }()
+	select {
+	case got := <-done:
+		if want := []playlistEntry{{Path: "/l/a.mp3"}, {Path: "/l/b.mp3"}}; !slices.Equal(got, want) {
+			t.Errorf("pls: %+v", got)
+		}
+	case <-time.After(2 * time.Second):
+		t.Fatal("still counting up to the index")
 	}
 }
