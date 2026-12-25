@@ -3,6 +3,7 @@ package main
 import (
 	"errors"
 	"fmt"
+	"reflect"
 	"regexp"
 	"slices"
 	"strings"
@@ -280,5 +281,46 @@ func TestAudioDefaultsToTheTV(t *testing.T) {
 		if got := newSession(nil, device{}, castOptions{Audio: given}).opts.Audio; got != want {
 			t.Errorf("audio %q became %q, want %q", given, got, want)
 		}
+	}
+}
+
+func TestOldPipeWire(t *testing.T) {
+	for version, old := range map[string]bool{"0.3.65": true, "1.0.5": true, "1.2.7": true, "1.4.2": true,
+		"1.5.85": true, "1.6": false, "1.6.0": false, "1.6.12": false, "1.10.0": false, "2.0.0": false,
+		"": false, "1": false, "unknown": false} {
+		if got := olderThanFullSupport(version); got != old {
+			t.Errorf("olderThanFullSupport(%q) = %v, want %v", version, got, old)
+		}
+	}
+}
+
+// A video pipeline that fails on a PipeWire older than 1.6 says so in the event.
+func TestVideoErrorNamesOldPipeWire(t *testing.T) {
+	cause := errors.New("Internal data stream error.")
+	got := errorEvent("pipelineFailed", videoError(cause, "1.0.5"))
+	want := map[string]any{"event": "error", "code": "pipelineFailed", "pipewire": "1.0.5",
+		"detail": "Internal data stream error. (PipeWire 1.0.5 can cause this, 1.6 or newer is fully supported)"}
+	if !reflect.DeepEqual(got, want) {
+		t.Errorf("got %v, want %v", got, want)
+	}
+	if !errors.Is(videoError(cause, "1.0.5"), cause) {
+		t.Error("the cause is lost")
+	}
+	for _, version := range []string{"1.6.0", ""} {
+		got := errorEvent("pipelineFailed", videoError(cause, version))
+		want := map[string]any{"event": "error", "code": "pipelineFailed", "detail": cause.Error()}
+		if !reflect.DeepEqual(got, want) {
+			t.Errorf("version %q: got %v, want %v", version, got, want)
+		}
+	}
+}
+
+// TestPipeWireVersion needs GStreamer and the PipeWire plugin.
+func TestPipeWireVersion(t *testing.T) {
+	if !hasElement("pipewiresrc") {
+		t.Skip("no pipewiresrc")
+	}
+	if got := pipewireVersion(); !regexp.MustCompile(`^\d+\.\d+\.\d+`).MatchString(got) {
+		t.Errorf("version = %q", got)
 	}
 }

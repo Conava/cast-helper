@@ -48,6 +48,8 @@ var (
 	gstObjectUnref          func(obj uintptr)
 	gstUtilSetObjectArg     func(obj uintptr, name, value string)
 	gstElementFactoryFind   func(name string) uintptr
+	gstFeatureGetPlugin     func(feature uintptr) uintptr
+	gstPluginGetVersion     func(plugin uintptr) *byte
 	gstElementFactoryMake   func(factory string, name uintptr) uintptr
 	gstPadGetTemplateCaps   func(pad uintptr) uintptr
 	gstCapsToString         func(caps uintptr) *byte
@@ -111,6 +113,7 @@ var loadGst = loadOnce(func() error {
 			"gst_registry_remove_plugin": &gstRegistryRemovePlugin, "gst_plugin_is_loaded": &gstPluginIsLoaded,
 			"gst_update_registry":      &gstUpdateRegistry,
 			"gst_element_factory_find": &gstElementFactoryFind, "gst_element_factory_make": &gstElementFactoryMake,
+			"gst_plugin_feature_get_plugin": &gstFeatureGetPlugin, "gst_plugin_get_version": &gstPluginGetVersion,
 			"gst_pad_get_pad_template_caps": &gstPadGetTemplateCaps, "gst_caps_to_string": &gstCapsToString,
 			// From glib, a dependency of this library. The Nix package has no path to open glib by name.
 			"g_free": &gstFree, "g_error_free": &gstErrorFree,
@@ -784,6 +787,27 @@ func hasElement(name string) bool {
 	}
 	gstObjectUnref(f)
 	return true
+}
+
+// pipewireVersion is the version of the installed PipeWire, taken from its
+// GStreamer plugin, "" when unknown.
+func pipewireVersion() string {
+	if loadGst() != nil {
+		return ""
+	}
+	registryMu.RLock()
+	defer registryMu.RUnlock()
+	f := gstElementFactoryFind("pipewiresrc")
+	if f == 0 {
+		return ""
+	}
+	defer gstObjectUnref(f)
+	plugin := gstFeatureGetPlugin(f)
+	if plugin == 0 {
+		return ""
+	}
+	defer gstObjectUnref(plugin)
+	return goString(gstPluginGetVersion(plugin))
 }
 
 // sinkTemplateCaps describes what an element's sink pad can take, "" when the

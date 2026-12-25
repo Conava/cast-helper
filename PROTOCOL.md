@@ -52,6 +52,7 @@ Helpers that don't report a version speak protocol 1.
 | 4 | `noCast` in `state`, `debug` |
 | 5 | `nixos` as a `distro` in `check` |
 | 6 | `installed`, `reason` and `driver` for a package in `check`, `deps` in `missingDependency` errors and queue entries, `check` sees packages and drivers installed while the helper runs |
+| 7 | `pipewire` in `error` |
 
 ## Other subcommands
 
@@ -121,14 +122,15 @@ Next and previous always move on.
    "subtitles", "subtitlesOn", "index", "interval", "paused", "loop", "repeat", "times" /* 3 */,
    "queue": [{"source" /* 3: path or link */, "title", "artist", "album", "art"? /* links only */, "kind": "image|video|audio|link|youtube",
               "status": "waiting|preparing|ready|failed", "progress", "error"?, "feature"?, "missing"?, "deps"? /* 6 */}]}}
-{"event": "check", "protocol": 6, "version": "0.2.0", "distro": "arch|debian|fedora|opensuse|nixos|other" /* 5: nixos */,
+{"event": "check", "protocol": 7, "version": "0.2.0", "distro": "arch|debian|fedora|opensuse|nixos|other" /* 5: nixos */,
  "missing": [required ids], "deps": [{"id", "package", "required", "present", "features": […], "manual"?, "hint"?,
    "installed"?: true, "reason"?: "intelDriver|nvidiaOnly|noEncoder", "driver"? /* 6: see below */}]}
 {"event": "restoreToken", "token": "…"}                      // keep it for the next mirroring start
 {"event": "thumbnail", "path": "…", "file": "~/.cache/dms/cast/thumbs/<hash>.jpg" | ""}
 {"event": "playlist", "path": "…", "items": [{"path"?, "url"?, "title"?}]}
 {"event": "error", "code": "…", "detail": "…", "feature"?: "mirroring", "missing"?: ["gst-plugin-va"],
- "deps"?: [{"id": "gst-plugin-va", "installed": true, "reason": "…", "driver"?: "…"}] /* 6 */}
+ "deps"?: [{"id": "gst-plugin-va", "installed": true, "reason": "…", "driver"?: "…"}] /* 6 */,
+ "pipewire"?: "1.0.5" /* 7: a running screen cast failed on a PipeWire older than 1.6 */}
 {"event": "warning", "code": "soundOnBoth", "feature": "tvOnlySound", "missing": ["pipewire"]}
 {"event": "warning", "code": "airplaySound"}                 // AirPlay sound stays on this computer
 ```

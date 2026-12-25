@@ -276,7 +276,7 @@ const version = "0.3.1"
 
 // protocolVersion goes up when commands or events are added. Changes are
 // additive, so a client needs a helper with at least its own number.
-const protocolVersion = 6
+const protocolVersion = 7
 
 func (h *helper) handle(c command, from *client) {
 	switch c.Cmd {
@@ -386,6 +386,10 @@ func errorEvent(code string, err error) map[string]any {
 		if len(m.deps) > 0 {
 			msg["deps"] = m.deps // 6: why an installed package isn't usable
 		}
+	}
+	var old *oldPipeWireError
+	if errors.As(err, &old) {
+		msg["pipewire"] = old.version // 7: the installed version, older than fully supported
 	}
 	if err != nil {
 		msg["detail"] = err.Error()

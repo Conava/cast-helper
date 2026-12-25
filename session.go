@@ -359,11 +359,11 @@ func (s *session) run() (code string, err error) {
 	case <-vpipe.Lost():
 		return "", nil
 	case msg := <-vpipe.failed:
-		return stopped("pipelineFailed", errors.New(msg))
+		return stopped("pipelineFailed", videoError(errors.New(msg), pipewireVersion()))
 	case msg := <-audioFailed:
 		return stopped("pipelineFailed", errors.New(msg))
 	case err := <-videoEnded:
-		return stopped("pipelineFailed", fmt.Errorf("video ended: %v", err))
+		return stopped("pipelineFailed", videoError(fmt.Errorf("video ended: %v", err), pipewireVersion()))
 	}
 }
 
@@ -804,4 +804,35 @@ func randSSRC() uint32 {
 	var b [4]byte
 	rand.Read(b[:])
 	return uint32(b[0])<<24 | uint32(b[1])<<16 | uint32(b[2])<<8 | uint32(b[3])
+}
+
+// oldPipeWireError is a video failure on a PipeWire that is not fully
+// supported, see olderThanFullSupport.
+type oldPipeWireError struct {
+	err     error
+	version string
+}
+
+func (e *oldPipeWireError) Error() string {
+	return fmt.Sprintf("%v (PipeWire %s can cause this, 1.6 or newer is fully supported)", e.err, e.version)
+}
+
+func (e *oldPipeWireError) Unwrap() error { return e.err }
+
+// videoError is what a failed screen pipeline reports with this PipeWire.
+func videoError(err error, version string) error {
+	if olderThanFullSupport(version) {
+		return &oldPipeWireError{err, version}
+	}
+	return err
+}
+
+// olderThanFullSupport reports whether this is a PipeWire before 1.6, where
+// resizing a shared window can end the cast. An unreadable version is not.
+func olderThanFullSupport(version string) bool {
+	var major, minor int
+	if _, err := fmt.Sscanf(version, "%d.%d", &major, &minor); err != nil {
+		return false
+	}
+	return major < 1 || major == 1 && minor < 6
 }
