@@ -132,7 +132,7 @@ Next and previous always move on.
 {"event": "warning", "code": "airplaySound"}                 // AirPlay sound stays on this computer
 ```
 
-`detail` is English text for logs. Clients show their own text for each `code`: `airplayFailed`, `airplayNoMedia`, `avahi`, `busy`, `deviceLost`, `deviceNotFound`, `encoderMissing`, `launchRefused`, `loadFailed`, `missingDependency`, `pipelineFailed`, `portalDenied`, `portInUse`, `receiverStopped`, `serverUnreachable`, `unsupportedFile`, `unsupportedLink`, `youtubeFailed`, `youtubeInQueue`.
+`detail` is English text for logs. Clients show their own text for each `code`: `airplayFailed`, `airplayNoMedia`, `authorizationTimeout`, `avahi`, `busy`, `deviceLost`, `deviceNotFound`, `encoderMissing`, `launchRefused`, `loadFailed`, `missingDependency`, `pipelineFailed`, `portalDenied`, `portInUse`, `receiverStopped`, `serverUnreachable`, `unsupportedFile`, `unsupportedLink`, `youtubeFailed`, `youtubeInQueue`.
 
 ## Installed but not usable
 
