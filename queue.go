@@ -453,6 +453,10 @@ func (m *mediaSession) run() (code string, err error) {
 			}
 		case "failed":
 			pending = nil
+			if m.allFailed() {
+				failCode, failErr = it.code, it.err
+				return
+			}
 			m.h.emitError(it.code, it.err)
 			if len(m.items) > 1 {
 				advance = time.After(2 * time.Second)
@@ -501,9 +505,6 @@ func (m *mediaSession) run() (code string, err error) {
 	}
 	if !youtube {
 		show(m.index)
-		if len(m.items) == 1 && m.items[0].status == "failed" {
-			return m.items[0].code, m.items[0].err
-		}
 	}
 
 	for {
@@ -521,9 +522,6 @@ func (m *mediaSession) run() (code string, err error) {
 		case it := <-m.ready:
 			if it != pending {
 				continue
-			}
-			if len(m.items) == 1 && m.items[0].status == "failed" {
-				return stopped(m.items[0].code, m.items[0].err)
 			}
 			if i := m.indexOf(it); i >= 0 {
 				show(i)
@@ -754,6 +752,12 @@ func (m *mediaSession) server() *server {
 	return m.srv
 }
 
+func (m *mediaSession) allFailed() bool {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	return !slices.ContainsFunc(m.items, func(it *queueItem) bool { return it.status != "failed" })
+}
+
 func (m *mediaSession) autoAdvance() bool {
 	m.mu.Lock()
 	defer m.mu.Unlock()
@@ -896,7 +900,12 @@ func (m *mediaSession) afterEnd() int {
 		}
 		return m.index
 	}
-	return m.stepTo(1)
+	i := m.stepTo(1)
+	// A cast that started on items it can't play tries the earlier ones too.
+	if i < 0 && it.status == "failed" && m.loadReq == 0 {
+		i = slices.IndexFunc(m.items, func(it *queueItem) bool { return it.status != "failed" })
+	}
+	return i
 }
 
 // nextToPrepare picks the first waiting item in the look-ahead window.

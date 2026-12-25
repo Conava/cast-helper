@@ -591,3 +591,44 @@ func TestYouTubeAfterAPauseReportsPlaying(t *testing.T) {
 		t.Error("the video plays, but the cast says paused")
 	}
 }
+
+func TestQueueWithNothingPlayableEnds(t *testing.T) {
+	isolate(t)
+	missing := []string{"/nonexistent/a.mp4", "/nonexistent/b.mp4", "/nonexistent/c.mp4"}
+	for name, q := range map[string]struct {
+		opts  queueOptions
+		index int
+	}{
+		"from the first": {},
+		"from the last":  {index: 2},
+		"looping":        {opts: queueOptions{Loop: true}, index: 1},
+	} {
+		t.Run(name, func(t *testing.T) {
+			c := startCast(t, q.opts, q.index, missing...)
+			select {
+			case <-c.ended:
+			case <-time.After(15 * time.Second):
+				t.Fatal("still casting:", c.status()["phase"])
+			}
+			if c.code != "unsupportedFile" {
+				t.Errorf("ended with %q", c.code)
+			}
+		})
+	}
+}
+
+func TestQueueGoesOnPastAFailedItem(t *testing.T) {
+	isolate(t)
+	c := startCast(t, queueOptions{}, 0, "/nonexistent/a.mp4", linkA)
+	if loads := c.waitLoads(t, 1); loads[0] != "a.mp4" {
+		t.Errorf("loaded %v", loads)
+	}
+}
+
+func TestStartingOnAFailedLastItemTriesTheOthers(t *testing.T) {
+	isolate(t)
+	c := startCast(t, queueOptions{}, 1, linkA, "/nonexistent/b.mp4")
+	if loads := c.waitLoads(t, 1); loads[0] != "a.mp4" {
+		t.Errorf("loaded %v", loads)
+	}
+}
