@@ -1,14 +1,35 @@
 package main
 
 import (
+	"bytes"
 	"os"
 	"os/exec"
 	"path/filepath"
 	"slices"
 	"strconv"
+	"strings"
+	"sync"
 	"testing"
 	"time"
 )
+
+// syncBuffer collects what a client or the log receives from several goroutines.
+type syncBuffer struct {
+	mu sync.Mutex
+	b  bytes.Buffer
+}
+
+func (s *syncBuffer) Write(p []byte) (int, error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return s.b.Write(p)
+}
+
+func (s *syncBuffer) String() string {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return s.b.String()
+}
 
 func eventually(t *testing.T, what string, ok func() bool) {
 	t.Helper()
@@ -94,4 +115,45 @@ func TestDiscoveryLastsAsLongAsAnyLookup(t *testing.T) {
 	}
 	arrive("second")
 	eventually(t, "discovery stops after the last lookup", func() bool { return !browsing() })
+}
+
+// The feature named by the missing package shows which kind of cast started.
+func TestMoveToAnAirPlayOnlyDeviceUsesAirPlay(t *testing.T) {
+	fakeMissing = "doubletake,gst-plugin-pipewire"
+	t.Cleanup(func() { fakeMissing = "" })
+	for name, old := range map[string]func(h *helper) (activeSession, <-chan struct{}, chan struct{}){
+		"from a Chromecast mirror": func(h *helper) (activeSession, <-chan struct{}, chan struct{}) {
+			s := newSession(h, device{ID: "tv"}, castOptions{})
+			return s, s.ctx.Done(), s.done
+		},
+		"from an AirPlay mirror": func(h *helper) (activeSession, <-chan struct{}, chan struct{}) {
+			s := newAirplaySession(h, device{ID: "tv"}, castOptions{})
+			return s, s.ctx.Done(), s.done
+		},
+	} {
+		t.Run(name, func(t *testing.T) {
+			h := newHelper()
+			events := &syncBuffer{}
+			h.clients[newClient(events, nil)] = true
+			h.devices["atv"] = device{ID: "atv", Protocol: "airplay", Protocols: []string{"airplay"}}
+			s, stopped, done := old(h)
+			h.sess = s
+			go func() { // what run does when stopped
+				<-stopped
+				h.mu.Lock()
+				h.sess = nil
+				h.mu.Unlock()
+				close(done)
+			}()
+
+			h.move("atv")
+
+			eventually(t, "the moved cast reports its missing package", func() bool {
+				return strings.Contains(events.String(), `"code":"missingDependency"`)
+			})
+			if !strings.Contains(events.String(), `"feature":"airplay"`) {
+				t.Errorf("not an AirPlay cast: %s", events)
+			}
+		})
+	}
 }

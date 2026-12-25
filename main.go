@@ -593,6 +593,14 @@ func (h *helper) move(id string) {
 	if s == nil || s.deviceID() == id {
 		return
 	}
+	mirror := func(opts castOptions) func(device) activeSession {
+		return func(d device) activeSession {
+			if d.has("airplay") && !d.has("chromecast") {
+				return newAirplaySession(h, d, opts)
+			}
+			return newSession(h, d, opts)
+		}
+	}
 	var create func(device) activeSession
 	switch s := s.(type) {
 	case *session:
@@ -600,15 +608,9 @@ func (h *helper) move(id string) {
 		if token != "" {
 			opts.RestoreToken = token
 		}
-		create = func(d device) activeSession { return newSession(h, d, opts) }
+		create = mirror(opts)
 	case *airplaySession:
-		opts := s.opts
-		create = func(d device) activeSession {
-			if d.has("airplay") && !d.has("chromecast") {
-				return newAirplaySession(h, d, opts)
-			}
-			return newSession(h, d, opts)
-		}
+		create = mirror(s.opts)
 	case *mediaSession:
 		index, at := s.position()
 		opts := s.opts
