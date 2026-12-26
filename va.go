@@ -17,7 +17,10 @@ import (
 // has an encoder: -ldflags "-X main.fakeGPU=intel,nvidia".
 var fakeGPU string
 
-var drmClass = "/sys/class/drm"
+var (
+	drmClass   = "/sys/class/drm"
+	pciDevices = "/sys/bus/pci/devices"
+)
 
 var vaInstalled = func() bool { return slices.ContainsFunc(vaPlugins, hasPlugin) }
 
@@ -62,9 +65,10 @@ func diagnoseGPU(distro, hint string) *vaGap {
 }
 
 // noGPU is true in most virtual machines, where no package brings an encoder.
+// Their virtual display counts as a GPU only if it has a render node.
 func noGPU() bool {
 	nodes, _ := filepath.Glob(filepath.Join(drmClass, "renderD*"))
-	return fakeGPU == "" && len(nodes) == 0
+	return len(nodes) == 0 && len(gpuVendors(drmClass)) == 0
 }
 
 func notNVIDIA(vendor string) bool { return vendor != "nvidia" }
@@ -120,15 +124,22 @@ func hintHelps(hint string, vendors []string) bool {
 	return hint != "packmanVA" || len(vendors) == 0 || slices.Contains(vendors, "amd")
 }
 
-// gpuVendors names the vendor of each render node under dir.
-func gpuVendors(dir string) []string {
+// gpuVendors names the vendor of each render node under dir. Without any it
+// asks the PCI bus, because a GPU has no render node until its driver is loaded.
+func gpuVendors(dir string) (vendors []string) {
 	if fakeGPU != "" {
 		return strings.Split(fakeGPU, ",")
 	}
-	var vendors []string
-	files, _ := filepath.Glob(filepath.Join(dir, "renderD*", "device", "vendor"))
-	for _, f := range files {
-		id, _ := os.ReadFile(f)
+	devices, _ := filepath.Glob(filepath.Join(dir, "renderD*", "device"))
+	if len(devices) == 0 {
+		devices, _ = filepath.Glob(filepath.Join(pciDevices, "*"))
+		devices = slices.DeleteFunc(devices, func(d string) bool {
+			class, _ := os.ReadFile(filepath.Join(d, "class"))
+			return !strings.HasPrefix(string(class), "0x03") // display controllers
+		})
+	}
+	for _, d := range devices {
+		id, _ := os.ReadFile(filepath.Join(d, "vendor"))
 		if v := map[string]string{"0x8086": "intel", "0x10de": "nvidia", "0x1002": "amd"}[strings.TrimSpace(string(id))]; v != "" {
 			vendors = append(vendors, v)
 		}

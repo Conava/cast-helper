@@ -175,6 +175,7 @@ func fakeVA(t *testing.T, installed, encoder bool, gpus string) {
 		}
 	}
 	set(t, &drmClass, dir)
+	set(t, &pciDevices, t.TempDir())
 }
 
 // fakeNVENC registers NVENC encoders that weren't tested yet, or none.
@@ -266,6 +267,44 @@ func encoderReport(t *testing.T, distro string) string {
 		}
 	}
 	return strings.Join(parts, "\n")
+}
+
+// A GPU has no render node while its driver isn't loaded.
+func TestCheckFindsAGPUWithoutADriver(t *testing.T) {
+	const cpuThere = "\ngst-plugins-ugly present=true required=true"
+	const none = "encoder cpu\ngst-plugin-va present=true required=false installed=true reason=noEncoder" + cpuThere
+	const nvidia = "encoder cpu\ngst-plugin-va present=true required=false installed=true reason=nvidiaDriver" + cpuThere
+	type pci struct{ class, vendor string }
+	for _, c := range []struct {
+		name, gpus string // gpus with a render node
+		devices    []pci
+		want       string
+	}{
+		{"NVIDIA", "", []pci{{"0x030000", "0x10de"}}, nvidia},
+		{"NVIDIA without a display output", "", []pci{{"0x030200", "0x10de"}}, nvidia},
+		{"NVIDIA beside a virtual display", "", []pci{{"0x030000", "0x1234"}, {"0x030200", "0x10de"}}, nvidia},
+		{"sound of an NVIDIA card", "", []pci{{"0x040300", "0x10de"}}, none},
+		{"virtio", "", []pci{{"0x038000", "0x1af4"}}, none},
+		{"QXL", "", []pci{{"0x030000", "0x1b36"}}, none},
+		{"VMware", "", []pci{{"0x030000", "0x15ad"}}, none},
+		{"Bochs", "", []pci{{"0x030000", "0x1234"}}, none},
+		{"a render node decides", "amd", []pci{{"0x030000", "0x10de"}}, none},
+	} {
+		t.Run(c.name, func(t *testing.T) {
+			fakeVA(t, true, false, c.gpus)
+			set(t, &cpuEncoder, func() bool { return true })
+			fakeGL(t, true)
+			for i, d := range c.devices {
+				dir := filepath.Join(pciDevices, fmt.Sprintf("0000:0%d:00.0", i))
+				os.MkdirAll(dir, 0o700)
+				os.WriteFile(filepath.Join(dir, "class"), []byte(d.class+"\n"), 0o600)
+				os.WriteFile(filepath.Join(dir, "vendor"), []byte(d.vendor+"\n"), 0o600)
+			}
+			if got := encoderReport(t, "arch"); got != c.want {
+				t.Errorf("got\n%s\nwant\n%s", got, c.want)
+			}
+		})
+	}
 }
 
 func fakeGL(t *testing.T, installed bool) {

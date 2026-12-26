@@ -295,7 +295,7 @@ func TestStopWaitsForReconnect(t *testing.T) {
 // TestFailedStartReleasesWatch needs GStreamer: a pipeline that refuses to
 // start names the reason and must not leave its source watch registered.
 func TestFailedStartReleasesWatch(t *testing.T) {
-	needElements(t, "filesrc")
+	needElements(t, "filesrc", "appsink")
 	before := sourceCount()
 	p, err := startScreenPipeline("filesrc location=/nonexistent/none name=src ! identity name=enc ! appsink name=out", false)
 	if err == nil {

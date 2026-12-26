@@ -166,7 +166,8 @@ func TestVideoPipelineVAAPI(t *testing.T) {
 		{"hevc", sourceWindow, 30, "34", "60", "12000", hevc},
 		{"hevc", sourceWindow, 60, "17", "120", "18000", hevc},
 	} {
-		t.Run(fmt.Sprintf("%s source type %d at %d fps", tc.codec, tc.sourceType, tc.fps), func(t *testing.T) {
+		source := map[uint32]string{sourceMonitor: "screen", sourceWindow: "window"}[tc.sourceType]
+		t.Run(fmt.Sprintf("%s %s at %d fps", tc.codec, source, tc.fps), func(t *testing.T) {
 			s := newSession(nil, device{}, castOptions{FPS: tc.fps})
 			s.fitToScreen(1536, 960, tc.sourceType)
 			scale, raw := screen, screenRaw
