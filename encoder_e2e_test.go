@@ -41,6 +41,15 @@ func TestMirrorWithBrokenOpenGL(t *testing.T) {
 	})
 }
 
+// keptFrames follows a test source and names the element the source watch looks
+// at. As pipewiresrc does for its keepalive, it holds on to the last frames,
+// those the rate limit drops included. Otherwise their memory is used for the
+// next frame, which then passes for a repeat. keptFramesSink ends the pipeline.
+const (
+	keptFrames     = "tee name=kept ! identity name=src ! "
+	keptFramesSink = " kept. ! queue min-threshold-buffers=2 ! fakesink sync=false async=false"
+)
+
 // castWithoutGPU mirrors a red window from the codec offer to decoded frames.
 // edit changes each pipeline before it starts.
 func castWithoutGPU(t *testing.T, edit func(string) string) {
@@ -60,14 +69,12 @@ func castWithoutGPU(t *testing.T, edit func(string) string) {
 	logged := captureLog(t)
 	// An animated all-red pattern: a still one sends the same memory for every
 	// frame, which the source watch takes for a compositor repeating itself.
-	const source = "videotestsrc name=src is-live=true pattern=ball foreground-color=0xffff0000 background-color=0xffff0000 ! " +
+	const source = "videotestsrc is-live=true pattern=ball foreground-color=0xffff0000 background-color=0xffff0000 ! " +
 		"capsfilter name=cf caps-change-mode=delayed caps=video/x-raw,format=BGRx,framerate=30/1,width=640,height=360 ! " +
-		// Holds on to the last frames, so that the first one of a new size cannot
-		// get the address of the one before.
-		"queue min-threshold-buffers=2 ! "
-	set(t, &startScreenCast, func(desc string, bounded bool) (*gstPipeline, error) {
+		keptFrames
+	set(t, &startScreenCast, func(desc string, bounded bool, _ func() (int, error)) (*gstPipeline, error) {
 		_, rest, _ := strings.Cut(desc, " ! ") // drops pipewiresrc
-		return startScreenPipeline(edit(source+rest), bounded)
+		return startScreenPipeline(edit(source+rest)+keptFramesSink, bounded)
 	})
 	var remotes []*os.File
 	for range 2 {
@@ -87,7 +94,7 @@ func castWithoutGPU(t *testing.T, edit func(string) string) {
 	if err != nil || !slices.Equal(codecs, []string{"h264"}) {
 		t.Fatalf("offers %v, %v; want only h264", codecs, err)
 	}
-	p, err := s.startScreen(t.Context(), portal, "h264")
+	p, _, err := s.startScreen(t.Context(), portal, "h264")
 	if err != nil {
 		t.Fatal(err)
 	}

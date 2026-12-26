@@ -4,6 +4,7 @@ import (
 	"crypto/aes"
 	"crypto/cipher"
 	"encoding/binary"
+	"errors"
 	"fmt"
 	"log"
 	"math/rand/v2"
@@ -318,11 +319,21 @@ func ntp(t time.Time) uint64 {
 // readRTCP dispatches receiver feedback to the stream it is about.
 func readRTCP(conn *net.UDPConn, streams map[uint32]*stream) {
 	buf := make([]byte, 2048)
+	logged := map[string]bool{}
 	for {
 		n, err := conn.Read(buf)
-		if err != nil {
-			log.Printf("rtcp: %v", err)
+		if errors.Is(err, net.ErrClosed) {
 			return
+		}
+		if err != nil {
+			// An ICMP error from a network blip fails one read. The pause
+			// keeps an error that stays from spinning.
+			if msg := err.Error(); !logged[msg] {
+				logged[msg] = true
+				log.Printf("rtcp: %v", err)
+			}
+			time.Sleep(50 * time.Millisecond)
+			continue
 		}
 		parseRTCP(buf[:n], streams)
 	}

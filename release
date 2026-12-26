@@ -31,7 +31,7 @@ out=$(echo '{"cmd": "check"}' | timeout 5 "$tmp/cast-helper") || fail "check run
 [[ $out == *"\"version\":\"$v\""* ]] || fail "check run did not report version $v"
 
 git add main.go
-git commit -q -m "cast-helper: $v"
+git commit -q -m "chore(release): $v"
 git tag "$tag"
 git push --atomic origin master "$tag" ||
   die "push failed; undo with: git tag -d $tag && git reset --hard origin/master"

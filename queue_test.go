@@ -1,6 +1,27 @@
 package main
 
-import "testing"
+import (
+	"bufio"
+	"crypto/ecdsa"
+	"crypto/elliptic"
+	"crypto/rand"
+	"crypto/tls"
+	"crypto/x509"
+	"encoding/binary"
+	"encoding/json"
+	"io"
+	"math/big"
+	"net"
+	"net/http"
+	"os"
+	"path/filepath"
+	"slices"
+	"strconv"
+	"strings"
+	"sync"
+	"testing"
+	"time"
+)
 
 func TestLookAhead(t *testing.T) {
 	m := newMediaSession(nil, device{}, []queueSource{{Source: "/a.jpg"}, {Source: "/b.jpg"}, {Source: "/c.mp4"}, {Source: "/d.jpg"}, {Source: "/e.mp4"}}, 0, queueOptions{})
@@ -113,4 +134,563 @@ func TestRepeat(t *testing.T) {
 	if m.afterEnd() != 2 {
 		t.Error("a failed item isn't repeated")
 	}
+}
+
+// fakeTV is a receiver that launches any app, plays whatever is loaded and
+// records both.
+type fakeTV struct {
+	port int
+
+	mu       sync.Mutex
+	delay    time.Duration // how long a LAUNCH takes
+	launches []string
+	stops    []string // session ids of the apps told to stop
+	loads    []string // file names of what was loaded
+}
+
+func (f *fakeTV) log() (launches, loads []string) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	return slices.Clone(f.launches), slices.Clone(f.loads)
+}
+
+func castFrame(src, ns string, v any) []byte {
+	p, _ := json.Marshal(v)
+	b := appendString(nil, 2, src)
+	b = appendString(b, 3, senderID)
+	b = appendString(b, 4, ns)
+	b = appendString(b, 6, string(p))
+	return append(binary.BigEndian.AppendUint32(nil, uint32(len(b))), b...)
+}
+
+func newFakeTV(t *testing.T) *fakeTV {
+	t.Helper()
+	key, _ := ecdsa.GenerateKey(elliptic.P256(), rand.Reader)
+	tmpl := &x509.Certificate{SerialNumber: big.NewInt(1), NotAfter: time.Now().Add(time.Hour)}
+	der, _ := x509.CreateCertificate(rand.Reader, tmpl, tmpl, &key.PublicKey, key)
+	ln, err := tls.Listen("tcp", "127.0.0.1:0", &tls.Config{Certificates: []tls.Certificate{{Certificate: [][]byte{der}, PrivateKey: key}}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { ln.Close() })
+	f := &fakeTV{port: ln.Addr().(*net.TCPAddr).Port}
+	go func() {
+		for {
+			c, err := ln.Accept()
+			if err != nil {
+				return
+			}
+			go f.serve(c)
+		}
+	}()
+	return f
+}
+
+func (f *fakeTV) serve(c net.Conn) {
+	defer c.Close()
+	r := bufio.NewReader(c)
+	app, media, photo := "web-0", 0, false
+	for {
+		var n uint32
+		if binary.Read(r, binary.BigEndian, &n) != nil {
+			return
+		}
+		body := make([]byte, n)
+		if _, err := io.ReadFull(r, body); err != nil {
+			return
+		}
+		m, _ := parseCastMessage(body)
+		var req struct {
+			Type      string
+			RequestID int64  `json:"requestId"`
+			AppID     string `json:"appId"`
+			SessionID string `json:"sessionId"`
+			Media     struct {
+				ContentID string `json:"contentId"`
+			}
+		}
+		json.Unmarshal(m.payload, &req)
+		switch req.Type {
+		case "STOP":
+			f.mu.Lock()
+			f.stops = append(f.stops, req.SessionID)
+			f.mu.Unlock()
+		case "LAUNCH":
+			f.mu.Lock()
+			delay := f.delay
+			f.launches = append(f.launches, req.AppID)
+			id := strconv.Itoa(len(f.launches))
+			f.mu.Unlock()
+			app = "web-" + id
+			time.Sleep(delay)
+			c.Write(castFrame(platformID, nsReceiver, map[string]any{"type": "RECEIVER_STATUS", "status": map[string]any{
+				"applications": []any{map[string]any{"appId": req.AppID, "transportId": app, "sessionId": "s" + id}}}}))
+		case "getMdxSessionStatus":
+			c.Write(castFrame(app, nsYouTube, map[string]any{"type": "mdxSessionStatus", "data": map[string]any{"screenId": "screen"}}))
+		case "LOAD", "PAUSE", "PLAY", "SEEK":
+			if photo && (req.Type == "PAUSE" || req.Type == "PLAY") {
+				continue
+			}
+			state, at := "PLAYING", 0.0
+			if req.Type == "LOAD" {
+				media++
+				photo = strings.HasSuffix(req.Media.ContentID, ".jpg")
+				f.mu.Lock()
+				f.loads = append(f.loads, req.Media.ContentID[strings.LastIndex(req.Media.ContentID, "/")+1:])
+				f.mu.Unlock()
+			}
+			if req.Type == "PAUSE" {
+				state = "PAUSED"
+			}
+			var seek struct{ CurrentTime float64 }
+			if req.Type == "SEEK" && json.Unmarshal(m.payload, &seek) == nil {
+				at = seek.CurrentTime
+			}
+			c.Write(castFrame(app, nsMedia, map[string]any{"type": "MEDIA_STATUS", "requestId": req.RequestID, "status": []any{map[string]any{
+				"mediaSessionId": media, "playerState": state, "currentTime": at, "media": map[string]any{"duration": 100}}}}))
+		}
+	}
+}
+
+// testCast is a media session playing on a fakeTV.
+type testCast struct {
+	*mediaSession
+	tv     *fakeTV
+	events *testEvents
+	ended  chan struct{}
+	code   string // why run ended, once ended is closed
+}
+
+type testEvents struct {
+	mu sync.Mutex
+	b  strings.Builder
+}
+
+func (e *testEvents) Write(p []byte) (int, error) {
+	e.mu.Lock()
+	defer e.mu.Unlock()
+	return e.b.Write(p)
+}
+
+func (e *testEvents) errors() (codes []string) {
+	e.mu.Lock()
+	defer e.mu.Unlock()
+	for _, line := range strings.Split(e.b.String(), "\n") {
+		var ev struct{ Event, Code string }
+		if json.Unmarshal([]byte(line), &ev) == nil && ev.Event == "error" {
+			codes = append(codes, ev.Code)
+		}
+	}
+	return codes
+}
+
+// isolate keeps a test away from the user's cache and session bus.
+func isolate(t *testing.T) {
+	t.Setenv("XDG_CACHE_HOME", t.TempDir())
+	t.Setenv("DBUS_SESSION_BUS_ADDRESS", "unix:path=/nonexistent")
+}
+
+func startCast(t *testing.T, opts queueOptions, index int, sources ...string) *testCast {
+	t.Helper()
+	return startCastOn(t, newFakeTV(t), opts, index, sources...)
+}
+
+func startCastOn(t *testing.T, tv *fakeTV, opts queueOptions, index int, sources ...string) *testCast {
+	t.Helper()
+	h := newHelper()
+	events := &testEvents{}
+	h.clients[newClient(events, nil)] = true
+	m := newMediaSession(h, device{ID: "tv", Host: "127.0.0.1", Port: tv.port, Protocols: []string{"chromecast"}}, asSources(sources...), index, opts)
+	h.sess = m
+	c := &testCast{mediaSession: m, tv: tv, events: events, ended: make(chan struct{})}
+	go func() {
+		defer close(c.ended)
+		c.code, _ = m.run()
+	}()
+	t.Cleanup(func() {
+		m.Stop()
+		m.Wait(5 * time.Second)
+	})
+	return c
+}
+
+func asSources(sources ...string) (s []queueSource) {
+	for _, src := range sources {
+		s = append(s, queueSource{Source: src})
+	}
+	return s
+}
+
+func (c *testCast) edit(index int, sources ...string) {
+	c.control(command{Cmd: "edit", sources: asSources(sources...), Index: index})
+}
+
+// wait polls until ok, or fails the test with what the TV got.
+func (c *testCast) wait(t *testing.T, what string, ok func() bool) {
+	t.Helper()
+	for end := time.Now().Add(5 * time.Second); !ok(); time.Sleep(5 * time.Millisecond) {
+		if time.Now().After(end) {
+			launches, loads := c.tv.log()
+			t.Fatalf("no %s: launched %v, loaded %v, state %v", what, launches, loads, c.status())
+		}
+	}
+}
+
+func (c *testCast) waitLoads(t *testing.T, n int) []string {
+	t.Helper()
+	c.wait(t, strconv.Itoa(n)+" loads", func() bool { _, l := c.tv.log(); return len(l) >= n })
+	_, loads := c.tv.log()
+	return loads
+}
+
+func (c *testCast) playing(t *testing.T) {
+	t.Helper()
+	c.wait(t, "playback", func() bool { return c.status()["playerState"] == "PLAYING" })
+}
+
+func mediaFile(t *testing.T, name string) string {
+	t.Helper()
+	p := filepath.Join(t.TempDir(), name)
+	if err := os.WriteFile(p, []byte("not really media"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	return p
+}
+
+// fakeLounge answers the youtube.com calls that start a video.
+type fakeLounge struct{ videos chan string }
+
+func (f fakeLounge) RoundTrip(r *http.Request) (*http.Response, error) {
+	if id := r.FormValue("req0_videoId"); id != "" {
+		f.videos <- id
+	}
+	body := `[[0,["c","SID","",8]],[1,["S","GSESSION"]]]`
+	if strings.HasSuffix(r.URL.Path, "get_lounge_token_batch") {
+		body = `{"screens":[{"loungeToken":"token"}]}`
+	}
+	return &http.Response{StatusCode: http.StatusOK, Status: "200 OK", Body: io.NopCloser(strings.NewReader(body)), Request: r}, nil
+}
+
+// stubYouTube returns the videos handed to the YouTube app.
+func stubYouTube(t *testing.T) <-chan string {
+	old, videos := http.DefaultClient.Transport, make(chan string, 8)
+	http.DefaultClient.Transport = fakeLounge{videos}
+	t.Cleanup(func() { http.DefaultClient.Transport = old })
+	return videos
+}
+
+const (
+	linkA   = "http://127.0.0.1:1/a.mp4"
+	linkB   = "http://127.0.0.1:1/b.mp4"
+	youtube = "https://youtu.be/dQw4w9WgXcQ"
+)
+
+func TestEditAddsFilesToALinkQueue(t *testing.T) {
+	isolate(t)
+	file := mediaFile(t, "x.mp4")
+	for _, edit := range [][]string{{file}, {linkA, file}} {
+		c := startCast(t, queueOptions{}, 0, linkA)
+		c.playing(t)
+		c.edit(len(edit)-1, edit...)
+		c.waitLoads(t, 2)
+		if st := c.status()["queue"].([]map[string]any)[len(edit)-1]["status"]; st != "ready" {
+			t.Errorf("%v: added file is %v", edit, st)
+		}
+	}
+}
+
+func TestEditMovesBetweenYouTubeAndTheMediaApp(t *testing.T) {
+	isolate(t)
+	videos := stubYouTube(t)
+	played := func(want string) {
+		t.Helper()
+		select {
+		case id := <-videos:
+			if id != want {
+				t.Errorf("YouTube got %s, want %s", id, want)
+			}
+		case <-time.After(5 * time.Second):
+			t.Fatal("YouTube got no video")
+		}
+	}
+	file := mediaFile(t, "x.mp4")
+
+	c := startCast(t, queueOptions{}, 0, youtube)
+	played("dQw4w9WgXcQ")
+	c.edit(1, youtube, file)
+	c.waitLoads(t, 1)
+	c.playing(t)
+	if l, _ := c.tv.log(); !slices.Equal(l, []string{youtubeAppID, defaultMediaAppID}) {
+		t.Errorf("launched %v", l)
+	}
+	if q := c.status()["queue"].([]map[string]any); q[0]["error"] != "youtubeInQueue" || q[1]["status"] != "ready" {
+		t.Errorf("queue %v", q)
+	}
+
+	// Alone again, the link goes back to the YouTube app.
+	c.edit(0, youtube)
+	c.wait(t, "YouTube app again", func() bool { l, _ := c.tv.log(); return len(l) == 3 })
+	played("dQw4w9WgXcQ")
+	// Another link replaces it in the same app.
+	c.edit(0, "https://youtu.be/aaaaaaaaaaa")
+	played("aaaaaaaaaaa")
+	if l, loads := c.tv.log(); len(l) != 3 || len(loads) != 1 {
+		t.Errorf("launched %v, loaded %v", l, loads)
+	}
+	select {
+	case <-c.ended:
+		t.Fatal("the cast ended:", c.code)
+	default:
+	}
+}
+
+func TestEditKeepsTheQueueWhenThePortIsTaken(t *testing.T) {
+	isolate(t)
+	ln, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer ln.Close()
+	c := startCast(t, queueOptions{Port: ln.Addr().(*net.TCPAddr).Port}, 0, linkA)
+	c.playing(t)
+	c.edit(0, mediaFile(t, "x.mp4"))
+	c.wait(t, "portInUse", func() bool { return slices.Equal(c.events.errors(), []string{"portInUse"}) })
+	if q := c.status()["queue"].([]map[string]any); len(q) != 1 || q[0]["source"] != linkA {
+		t.Errorf("queue %v", q)
+	}
+}
+
+func TestEditKeepsThePlayingYouTubeVideo(t *testing.T) {
+	isolate(t)
+	videos := stubYouTube(t)
+	file := mediaFile(t, "x.mp4")
+	const other = "https://youtu.be/aaaaaaaaaaa"
+	next, jump := command{Cmd: "next"}, command{Cmd: "jump", Index: 1}
+	for name, q := range map[string]struct {
+		edit    []string
+		then    command
+		toMedia bool // the command leaves the video for the file
+	}{
+		"file added, next":        {[]string{youtube, file}, next, true},
+		"file added, jump":        {[]string{youtube, file}, jump, true},
+		"link added, next":        {[]string{youtube, other}, next, false},
+		"link added, jump":        {[]string{youtube, other}, jump, false},
+		"next passes over a link": {[]string{youtube, other, file}, next, true},
+	} {
+		t.Run(name, func(t *testing.T) {
+			c := startCast(t, queueOptions{}, 0, youtube)
+			<-videos
+			c.edit(0, q.edit...)
+			c.wait(t, "new queue", func() bool {
+				st := c.status()["queue"].([]map[string]any)
+				return len(st) == len(q.edit) && (!q.toMedia || len(st) > 2 || st[1]["status"] == "ready")
+			})
+			time.Sleep(100 * time.Millisecond)
+			l, loads := c.tv.log()
+			if len(l) != 1 || len(loads) != 0 || len(videos) != 0 || c.events.errors() != nil {
+				t.Fatalf("the video was disturbed: launched %v, loaded %v, errors %v", l, loads, c.events.errors())
+			}
+			if v := c.status()["queue"].([]map[string]any)[0]; v["status"] != "ready" {
+				t.Errorf("playing video: %v", v)
+			}
+
+			c.control(q.then)
+			if !q.toMedia {
+				c.wait(t, "youtubeInQueue", func() bool { return slices.Equal(c.events.errors(), []string{"youtubeInQueue"}) })
+				if l, loads := c.tv.log(); len(l) != 1 || len(loads) != 0 || c.status()["index"] != 0 {
+					t.Errorf("left the video: launched %v, loaded %v", l, loads)
+				}
+				return
+			}
+			c.waitLoads(t, 1)
+			if l, _ := c.tv.log(); !slices.Equal(l, []string{youtubeAppID, defaultMediaAppID}) {
+				t.Errorf("launched %v", l)
+			}
+			st := c.status()
+			if st["index"] != len(q.edit)-1 || st["queue"].([]map[string]any)[0]["error"] != "youtubeInQueue" {
+				t.Errorf("index %v, queue %v", st["index"], st["queue"])
+			}
+		})
+	}
+}
+
+func TestStopWhileAnAppStarts(t *testing.T) {
+	isolate(t)
+	stubYouTube(t)
+	slow := func(tv *fakeTV) {
+		tv.mu.Lock()
+		tv.delay = 300 * time.Millisecond
+		tv.mu.Unlock()
+	}
+	// stop ends the cast while the TV is still starting its nth app.
+	stop := func(t *testing.T, c *testCast, n int) {
+		c.wait(t, "launch", func() bool { l, _ := c.tv.log(); return len(l) == n })
+		c.Stop()
+		want := []string{"s" + strconv.Itoa(n)}
+		c.wait(t, "STOP of "+want[0], func() bool {
+			c.tv.mu.Lock()
+			defer c.tv.mu.Unlock()
+			return slices.Equal(c.tv.stops, want)
+		})
+	}
+	t.Run("cast start", func(t *testing.T) {
+		tv := newFakeTV(t)
+		slow(tv)
+		stop(t, startCastOn(t, tv, queueOptions{}, 0, linkA), 1)
+	})
+	t.Run("app switch", func(t *testing.T) {
+		c := startCast(t, queueOptions{}, 0, linkA)
+		c.playing(t)
+		slow(c.tv)
+		c.edit(0, youtube)
+		stop(t, c, 2)
+	})
+}
+
+func TestPhotoShowOfLinksAdvances(t *testing.T) {
+	isolate(t)
+	// The server is never asked: the extension names the type.
+	c := startCast(t, queueOptions{Interval: 1}, 0, "http://127.0.0.1:1/a.jpg", "http://127.0.0.1:1/b.jpg")
+	if loads := c.waitLoads(t, 2); !slices.Equal(loads[:2], []string{"a.jpg", "b.jpg"}) {
+		t.Errorf("loaded %v", loads)
+	}
+}
+
+func TestNextAfterAPauseReportsPlaying(t *testing.T) {
+	isolate(t)
+	c := startCast(t, queueOptions{}, 0, linkA, linkB)
+	c.playing(t)
+	c.control(command{Cmd: "pause"})
+	c.control(command{Cmd: "next"})
+	c.waitLoads(t, 2)
+	c.playing(t)
+	if c.status()["paused"] != false {
+		t.Error("the next video plays, but the cast says paused")
+	}
+}
+
+func TestPausedPhotoShowStaysPausedOnNext(t *testing.T) {
+	isolate(t)
+	for _, ext := range []string{".jpg", ".png"} {
+		c := startCast(t, queueOptions{Interval: 30}, 0, "http://127.0.0.1:1/a"+ext, "http://127.0.0.1:1/b"+ext)
+		c.playing(t)
+		c.control(command{Cmd: "pause"})
+		c.control(command{Cmd: "next"})
+		c.waitLoads(t, 2)
+		if c.status()["paused"] != true {
+			t.Error(ext, "next resumed the show")
+		}
+	}
+}
+
+func TestYouTubeAfterAPauseReportsPlaying(t *testing.T) {
+	isolate(t)
+	videos := stubYouTube(t)
+	c := startCast(t, queueOptions{}, 0, linkA)
+	c.playing(t)
+	c.control(command{Cmd: "pause"})
+	c.edit(0, youtube)
+	<-videos
+	if c.status()["paused"] != false {
+		t.Error("the video plays, but the cast says paused")
+	}
+}
+
+func TestQueueWithNothingPlayableEnds(t *testing.T) {
+	isolate(t)
+	missing := []string{"/nonexistent/a.mp4", "/nonexistent/b.mp4", "/nonexistent/c.mp4"}
+	for name, q := range map[string]struct {
+		opts  queueOptions
+		index int
+	}{
+		"from the first": {},
+		"from the last":  {index: 2},
+		"looping":        {opts: queueOptions{Loop: true}, index: 1},
+	} {
+		t.Run(name, func(t *testing.T) {
+			c := startCast(t, q.opts, q.index, missing...)
+			select {
+			case <-c.ended:
+			case <-time.After(15 * time.Second):
+				t.Fatal("still casting:", c.status()["phase"])
+			}
+			if c.code != "unsupportedFile" {
+				t.Errorf("ended with %q", c.code)
+			}
+		})
+	}
+}
+
+func TestQueueGoesOnPastAFailedItem(t *testing.T) {
+	isolate(t)
+	c := startCast(t, queueOptions{}, 0, "/nonexistent/a.mp4", linkA)
+	if loads := c.waitLoads(t, 1); loads[0] != "a.mp4" {
+		t.Errorf("loaded %v", loads)
+	}
+}
+
+func TestStartingOnAFailedLastItemTriesTheOthers(t *testing.T) {
+	isolate(t)
+	c := startCast(t, queueOptions{}, 1, linkA, "/nonexistent/b.mp4")
+	if loads := c.waitLoads(t, 1); loads[0] != "a.mp4" {
+		t.Errorf("loaded %v", loads)
+	}
+}
+
+func TestFailedLastItemIsNotConvertingForever(t *testing.T) {
+	isolate(t)
+	c := startCast(t, queueOptions{}, 0, linkA)
+	c.playing(t)
+	c.edit(1, linkA, "/nonexistent/b.mp4")
+	c.wait(t, "the error", func() bool { return len(c.events.errors()) > 0 })
+	c.wait(t, "phase casting", func() bool { return c.status()["phase"] == "casting" })
+}
+
+// Needs -race: a song's tags arrive while clients are being told the state.
+func TestStateWhileASongIsPrepared(t *testing.T) {
+	isolate(t)
+	c := startCast(t, queueOptions{}, 0, mediaFile(t, "a.mp3"), linkA)
+	c.wait(t, "playback", func() bool { c.sources(); return c.status()["playerState"] == "PLAYING" })
+}
+
+func TestEditStartsTheSlideshowTimer(t *testing.T) {
+	isolate(t)
+	const a, b, d = "http://127.0.0.1:1/a.jpg", "http://127.0.0.1:1/b.jpg", "http://127.0.0.1:1/d.jpg"
+	t.Run("one photo becomes two", func(t *testing.T) {
+		c := startCast(t, queueOptions{Interval: 1}, 0, a)
+		c.playing(t)
+		c.edit(0, a, b)
+		c.waitLoads(t, 2)
+	})
+	t.Run("photos added after the show ran out", func(t *testing.T) {
+		c := startCast(t, queueOptions{Interval: 1}, 0, a, b)
+		c.waitLoads(t, 2)
+		time.Sleep(1500 * time.Millisecond)
+		c.edit(1, a, b, d)
+		if loads := c.waitLoads(t, 3); loads[2] != "d.jpg" {
+			t.Errorf("loaded %v", loads)
+		}
+	})
+	t.Run("a repeating show shrinks to one photo and grows again", func(t *testing.T) {
+		c := startCast(t, queueOptions{Interval: 1, Repeat: "show"}, 0, a, b)
+		c.waitLoads(t, 1)
+		c.edit(0, a)
+		time.Sleep(1500 * time.Millisecond) // the timer runs out with nothing to go on to
+		_, before := c.tv.log()
+		c.edit(0, a, b)
+		if loads := c.waitLoads(t, len(before)+1); loads[len(before)] != "b.jpg" {
+			t.Errorf("loaded %v", loads)
+		}
+	})
+	t.Run("a running timer is left alone", func(t *testing.T) {
+		c := startCast(t, queueOptions{Interval: 2}, 0, a, b)
+		c.waitLoads(t, 1)
+		time.Sleep(1200 * time.Millisecond)
+		c.edit(0, a, b, d)
+		edited := time.Now()
+		c.waitLoads(t, 2)
+		if waited := time.Since(edited); waited > 1500*time.Millisecond {
+			t.Errorf("next photo %v after the edit: the timer started over", waited)
+		}
+	})
 }

@@ -38,6 +38,9 @@ The CPU encodes H.264 at 1080p at most and needs much more power.
 Videos the cast device can't play are converted to HEVC on the GPU, or else to H.264 on the CPU.
 Without GPU encoding, you need the CPU encoder package from the optional dependencies below.
 
+Mirroring from niri on an Intel GPU also needs `gst-plugins-good` (`gstreamer1.0-plugins-good` on Debian and Ubuntu), which is listed as optional below.
+Mirroring is fully supported with PipeWire 1.6 or newer. With older versions, resizing a shared window can end the cast (seen with PipeWire 1.0).
+
 NVENC needs NVIDIA's proprietary driver and GStreamer 1.24 or newer, plus these packages:
 
 - Arch Linux: `nvidia-utils`
@@ -149,7 +152,7 @@ nix build github:Conava/cast-helper
 ### Building from source / other distributions
 
 Install Avahi and these GStreamer packages under your distribution's names: `gstreamer`, `gst-plugins-base`, `gst-plugins-bad`, `gst-plugin-pipewire` and `gst-plugin-va`.
-Optionally install `gst-plugins-good`, `gst-plugins-ugly` (encoding on the CPU), `gst-libav` and `libheif`. 
+Optionally install `gst-plugins-good`, `gst-plugins-ugly` (encoding on the CPU), `gst-libav` and `libheif`.
 If your distribution packages GStreamer's OpenGL elements separately, install those too.
 Then build with Go 1.25 or newer:
 
@@ -199,7 +202,7 @@ Your files are served to the cast device and nothing else.
 | `~/.cache/dms/cast` | Converted files while they are playing, thumbnails, the log |
 | `~/.local/share/dms/cast` | AirPlay pairings, a downloaded cast-helper or doubletake |
 | `$XDG_RUNTIME_DIR/hypr/<signature>/` | Hyprland's own sockets, read and written (window list and close events) during a window cast, nothing is created there |
-| `$XDG_RUNTIME_DIR` | `cast-helper.sock` and `cast-helper.lock`, and `dms-cast/` during an AirPlay cast |
+| `$XDG_RUNTIME_DIR` | `cast-helper.sock`, `cast-helper.lock` and `cast-helper.start.lock` (in `~/.cache/dms/cast` if `$XDG_RUNTIME_DIR` is unset), and `dms-cast/` during an AirPlay cast |
 
 ## Issues and questions
 

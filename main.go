@@ -17,10 +17,12 @@ import (
 	"fmt"
 	"io"
 	"log"
+	"net"
 	"os"
 	"os/signal"
 	"path/filepath"
 	"slices"
+	"strconv"
 	"strings"
 	"sync"
 	"syscall"
@@ -154,11 +156,16 @@ type helper struct {
 	serving bool          // cast-helper serve: quits when idle
 	idle    chan struct{} // nothing connected and nothing casting
 
+	// Held from taking a state snapshot until every client has it, so that an
+	// older one can't arrive last. Taken before mu.
+	stateMu sync.Mutex
+
 	mu           sync.Mutex
 	devices      map[string]device
 	noCast       []string
 	stopDiscover context.CancelFunc
-	discoverers  int // the plugin's request plus a start waiting for its device
+	listShown    bool // some client shows the device list
+	lookups      int  // starts waiting for their device
 	sess         activeSession
 	owner        owner // the client that started sess
 	// The portal's restore tokens are single use: the newest one is kept for
@@ -223,27 +230,38 @@ func runStdio() error {
 	return nil
 }
 
+// maxCommand is the longest command line: a queue of tens of thousands of files.
+const maxCommand = 16 << 20
+
+// maxLogged bounds how much of a command goes into the log.
+const maxLogged = 1 << 10
+
 // serveClient reads one client's commands until it disconnects.
 func (h *helper) serveClient(c *client, r io.Reader) {
+	h.stateMu.Lock()
 	h.cmu.Lock()
 	h.clients[c] = true
 	h.cmu.Unlock()
 	c.send(h.stateEvent())
+	h.stateMu.Unlock()
 	sc := bufio.NewScanner(r)
-	sc.Buffer(make([]byte, 64<<10), 1<<20)
+	sc.Buffer(make([]byte, 64<<10), maxCommand)
 	for sc.Scan() {
 		var cmd command
 		if err := json.Unmarshal(sc.Bytes(), &cmd); err != nil {
-			log.Printf("bad command %q: %v", sc.Text(), err)
+			log.Printf("bad command %.*q: %.*v", maxLogged, sc.Bytes(), maxLogged, err)
 			continue
 		}
 		// Bug reports include this log: pair carries a PIN, start the portal's restore token.
 		if cmd.Cmd == "pair" || cmd.Cmd == "start" {
 			debugf("command from %s: %s", cmp.Or(c.owner.ID, "client"), cmd.Cmd)
 		} else {
-			debugf("command from %s: %s", cmp.Or(c.owner.ID, "client"), sc.Bytes())
+			debugf("command from %s: %.*s", cmp.Or(c.owner.ID, "client"), maxLogged, sc.Bytes())
 		}
 		h.handle(cmd, c)
+	}
+	if err := sc.Err(); err != nil && !errors.Is(err, net.ErrClosed) {
+		log.Printf("reading commands from %s: %v", cmp.Or(c.owner.ID, "client"), err)
 	}
 	h.cmu.Lock()
 	delete(h.clients, c)
@@ -254,11 +272,11 @@ func (h *helper) serveClient(c *client, r io.Reader) {
 }
 
 // version is this release; the release workflow checks the tag against it.
-const version = "0.3.1"
+const version = "0.3.2"
 
 // protocolVersion goes up when commands or events are added. Changes are
 // additive, so a client needs a helper with at least its own number.
-const protocolVersion = 7
+const protocolVersion = 8
 
 func (h *helper) handle(c command, from *client) {
 	switch c.Cmd {
@@ -340,7 +358,7 @@ func (h *helper) handle(c command, from *client) {
 		debug.Store(c.On)
 		log.Printf("detailed logging: %v", c.On)
 	default:
-		log.Printf("unknown command %q", c.Cmd)
+		log.Printf("unknown command %.*q", maxLogged, c.Cmd)
 	}
 }
 
@@ -368,6 +386,10 @@ func errorEvent(code string, err error) map[string]any {
 		if len(m.deps) > 0 {
 			msg["deps"] = m.deps // 6: why an installed package isn't usable
 		}
+	}
+	var old *oldPipeWireError
+	if errors.As(err, &old) {
+		msg["pipewire"] = old.version // 7: the installed version, older than fully supported
 	}
 	if err != nil {
 		msg["detail"] = err.Error()
@@ -414,7 +436,11 @@ func need(feature string) error {
 }
 
 // emitState pushes the full state; clients keep no state of their own.
-func (h *helper) emitState() { h.emit(h.stateEvent()) }
+func (h *helper) emitState() {
+	h.stateMu.Lock()
+	defer h.stateMu.Unlock()
+	h.emit(h.stateEvent())
+}
 
 func (h *helper) stateEvent() map[string]any {
 	h.mu.Lock()
@@ -432,7 +458,9 @@ func (h *helper) stateEvent() map[string]any {
 		sess = st
 	}
 	h.mu.Unlock()
-	slices.SortFunc(devs, func(a, b device) int { return strings.Compare(strings.ToLower(a.Name), strings.ToLower(b.Name)) })
+	slices.SortFunc(devs, func(a, b device) int {
+		return cmp.Or(strings.Compare(strings.ToLower(a.Name), strings.ToLower(b.Name)), strings.Compare(a.ID, b.ID))
+	})
 	return map[string]any{"event": "state", "devices": devs, "noCast": noCast, "session": sess}
 }
 
@@ -447,19 +475,16 @@ func (h *helper) setDiscovery(from *client, on bool) {
 	h.cmu.Unlock()
 	h.mu.Lock()
 	defer h.mu.Unlock()
-	if on == (h.discoverers&1 == 1) {
+	if on == h.listShown {
 		return
 	}
-	if on {
-		h.discoverers |= 1
-	} else {
-		h.discoverers &^= 1
-	}
+	h.listShown = on
 	h.updateDiscoveryLocked()
 }
 
 func (h *helper) updateDiscoveryLocked() {
-	if h.discoverers != 0 && h.stopDiscover == nil {
+	wanted := h.listShown || h.lookups > 0
+	if wanted && h.stopDiscover == nil {
 		ctx, cancel := context.WithCancel(context.Background())
 		h.stopDiscover = cancel
 		go func() {
@@ -482,7 +507,7 @@ func (h *helper) updateDiscoveryLocked() {
 			}
 		}()
 	}
-	if h.discoverers == 0 && h.stopDiscover != nil {
+	if !wanted && h.stopDiscover != nil {
 		h.stopDiscover()
 		h.stopDiscover = nil
 		h.noCast = nil
@@ -505,12 +530,12 @@ func (h *helper) lookup(id string) (device, bool) {
 		h.mu.Unlock()
 		return d, true
 	}
-	h.discoverers |= 2
+	h.lookups++
 	h.updateDiscoveryLocked()
 	h.mu.Unlock()
 	defer func() {
 		h.mu.Lock()
-		h.discoverers &^= 2
+		h.lookups--
 		h.updateDiscoveryLocked()
 		h.mu.Unlock()
 	}()
@@ -594,6 +619,14 @@ func (h *helper) move(id string) {
 	if s == nil || s.deviceID() == id {
 		return
 	}
+	mirror := func(opts castOptions) func(device) activeSession {
+		return func(d device) activeSession {
+			if d.has("airplay") && !d.has("chromecast") {
+				return newAirplaySession(h, d, opts)
+			}
+			return newSession(h, d, opts)
+		}
+	}
 	var create func(device) activeSession
 	switch s := s.(type) {
 	case *session:
@@ -601,15 +634,9 @@ func (h *helper) move(id string) {
 		if token != "" {
 			opts.RestoreToken = token
 		}
-		create = func(d device) activeSession { return newSession(h, d, opts) }
+		create = mirror(opts)
 	case *airplaySession:
-		opts := s.opts
-		create = func(d device) activeSession {
-			if d.has("airplay") && !d.has("chromecast") {
-				return newAirplaySession(h, d, opts)
-			}
-			return newSession(h, d, opts)
-		}
+		create = mirror(s.opts)
 	case *mediaSession:
 		index, at := s.position()
 		opts := s.opts
@@ -646,8 +673,9 @@ func (h *helper) shutdown() {
 	}
 }
 
-// removeStaleRemuxes deletes MP4 copies a crashed helper left in the cache.
-// Only one helper runs at a time, so none of them is in use.
+// removeStaleRemuxes deletes MP4 copies and other temporary files that a
+// crashed helper left in the cache. File names start with the PID of their
+// helper; a plain cast-helper can run next to the shared one.
 func removeStaleRemuxes() {
 	cache, err := os.UserCacheDir()
 	if err != nil {
@@ -657,6 +685,16 @@ func removeStaleRemuxes() {
 	// Helpers up to 0.0.2 named remuxes <pid>.mp4.
 	old, _ := filepath.Glob(filepath.Join(cache, "dms", "cast", "[0-9]*.mp4*"))
 	for _, f := range append(stale, old...) {
+		name := filepath.Base(f)
+		pid, _ := strconv.Atoi(name[:strings.IndexAny(name, "-.")])
+		// Our own PID can only be on a file from before it was reused.
+		if pid != os.Getpid() && ours(pid) {
+			continue
+		}
 		os.Remove(f)
 	}
 }
+
+// ours reports whether pid is a running process of this user, the only kind
+// that can own a file in the cache.
+func ours(pid int) bool { return pid > 0 && syscall.Kill(pid, 0) == nil }

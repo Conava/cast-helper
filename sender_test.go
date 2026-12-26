@@ -175,3 +175,111 @@ func TestLossReportResendsRecentFramesAndIgnoresEvictedOnes(t *testing.T) {
 		t.Errorf("no packets resent for a recent frame")
 	}
 }
+
+// closedPort returns a socket to a port nobody listens on, so that the first
+// packet sent draws an ICMP "port unreachable".
+func closedPort(t *testing.T) (*net.UDPConn, *net.UDPAddr) {
+	t.Helper()
+	l, err := net.ListenUDP("udp", &net.UDPAddr{IP: net.IPv4(127, 0, 0, 1)})
+	if err != nil {
+		t.Fatal(err)
+	}
+	addr := l.LocalAddr().(*net.UDPAddr)
+	l.Close()
+	conn, err := net.DialUDP("udp", nil, addr)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { conn.Close() })
+	return conn, addr
+}
+
+func TestFeedbackIsStillReadAfterAnICMPError(t *testing.T) {
+	conn, addr := closedPort(t)
+	s := newStream("video", conn, 1, 96, 90000, [16]byte{}, [16]byte{}, time.Now(), true)
+	heard := make(chan struct{}, 1)
+	s.keyframe = func() { heard <- struct{}{} }
+	ended := make(chan struct{})
+	go func() { readRTCP(conn, map[uint32]*stream{1: s}); close(ended) }()
+
+	conn.Write([]byte("x"))
+	time.Sleep(200 * time.Millisecond)
+
+	tv, err := net.ListenUDP("udp", addr)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer tv.Close()
+	pli := []byte{0x81, 206, 0, 2, 0, 0, 0, 9, 0, 0, 0, 1} // picture loss for ssrc 1
+	if _, err := tv.WriteToUDP(pli, conn.LocalAddr().(*net.UDPAddr)); err != nil {
+		t.Fatal(err)
+	}
+	select {
+	case <-heard:
+	case <-time.After(2 * time.Second):
+		t.Fatal("feedback after the error was not read")
+	}
+	conn.Close()
+	select {
+	case <-ended:
+	case <-time.After(2 * time.Second):
+		t.Fatal("the reader outlived its socket")
+	}
+}
+
+// An expired deadline makes every read fail at once, like a broken socket.
+func TestPermanentReadErrorIsLoggedOnce(t *testing.T) {
+	var buf bytes.Buffer
+	orig := log.Writer()
+	log.SetOutput(&buf)
+	t.Cleanup(func() { log.SetOutput(orig) })
+	conn, _ := closedPort(t)
+	conn.SetReadDeadline(time.Now().Add(-time.Second))
+	ended := make(chan struct{})
+	go func() { readRTCP(conn, nil); close(ended) }()
+
+	time.Sleep(300 * time.Millisecond)
+	conn.Close()
+	<-ended
+
+	if n := strings.Count(buf.String(), "rtcp:"); n != 1 {
+		t.Errorf("logged %d times, want once", n)
+	}
+}
+
+func TestARecurringReadErrorIsLoggedOncePerCast(t *testing.T) {
+	var logs bytes.Buffer
+	orig := log.Writer()
+	log.SetOutput(&logs)
+	t.Cleanup(func() { log.SetOutput(orig) })
+	conn, addr := closedPort(t)
+	s := newStream("video", conn, 1, 96, 90000, [16]byte{}, [16]byte{}, time.Now(), true)
+	heard := make(chan struct{}, 1)
+	s.keyframe = func() { heard <- struct{}{} }
+	ended := make(chan struct{})
+	go func() { readRTCP(conn, map[uint32]*stream{1: s}); close(ended) }()
+	refused := func() {
+		conn.Write([]byte("x"))
+		time.Sleep(200 * time.Millisecond)
+	}
+
+	refused()
+	tv, err := net.ListenUDP("udp", addr)
+	if err != nil {
+		t.Fatal(err)
+	}
+	tv.WriteToUDP([]byte{0x81, 206, 0, 2, 0, 0, 0, 9, 0, 0, 0, 1}, conn.LocalAddr().(*net.UDPAddr))
+	select {
+	case <-heard:
+	case <-time.After(2 * time.Second):
+		t.Fatal("no good read between the errors")
+	}
+	tv.Close()
+	refused()
+	conn.Close()
+	<-ended
+
+	if n := strings.Count(logs.String(), "connection refused"); n != 1 {
+		t.Errorf("logged %d times, want once: %s", n, logs.String())
+	}
+}

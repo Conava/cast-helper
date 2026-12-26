@@ -20,13 +20,13 @@ import (
 	"time"
 )
 
-// fakeTV is a Cast receiver on localhost that accepts one H.264 stream.
-type fakeTV struct {
+// mirrorTV is a Cast receiver on localhost that accepts one H.264 stream.
+type mirrorTV struct {
 	port int
 	cast chan *castConn // the connection of each cast that got its answer
 }
 
-func startFakeTV(t *testing.T) *fakeTV {
+func startMirrorTV(t *testing.T) *mirrorTV {
 	t.Helper()
 	key, err := ecdsa.GenerateKey(elliptic.P256(), rand.Reader)
 	if err != nil {
@@ -46,7 +46,7 @@ func startFakeTV(t *testing.T) *fakeTV {
 		t.Fatal(err)
 	}
 	t.Cleanup(func() { ln.Close(); udp.Close() })
-	tv := &fakeTV{port: ln.Addr().(*net.TCPAddr).Port, cast: make(chan *castConn, 10)}
+	tv := &mirrorTV{port: ln.Addr().(*net.TCPAddr).Port, cast: make(chan *castConn, 10)}
 	go func() {
 		for {
 			conn, err := ln.Accept()
@@ -59,7 +59,7 @@ func startFakeTV(t *testing.T) *fakeTV {
 	return tv
 }
 
-func (tv *fakeTV) serve(conn net.Conn, udpPort int) {
+func (tv *mirrorTV) serve(conn net.Conn, udpPort int) {
 	defer conn.Close()
 	c := &castConn{conn: conn}
 	r := bufio.NewReader(conn)
@@ -88,7 +88,7 @@ func (tv *fakeTV) serve(conn net.Conn, udpPort int) {
 }
 
 // castEvents is a helper with two TVs on tv, and the events it sends.
-func castEvents(t *testing.T, tv *fakeTV) (*helper, chan map[string]any) {
+func castEvents(t *testing.T, tv *mirrorTV) (*helper, chan map[string]any) {
 	set(t, &vaEncoder, func() bool { return true }) // the packages for encoding are there
 	if err := need("mirroring"); err != nil {
 		t.Skip(err)
@@ -115,7 +115,11 @@ func awaitState(t *testing.T, events chan map[string]any, fits func(cast map[str
 			cast, _ := e["session"].(map[string]any)
 			switch {
 			case e["event"] == "error":
-				codes = append(codes, e["code"].(string))
+				code := e["code"].(string)
+				if e["pipewire"] != nil {
+					code += " on an old PipeWire"
+				}
+				codes = append(codes, code)
 			case e["event"] == "state" && fits(cast):
 				return codes
 			}
@@ -129,7 +133,7 @@ func castOver(cast map[string]any) bool { return cast == nil }
 func casting(cast map[string]any) bool  { return cast["phase"] == "casting" }
 
 func TestSwitchDeviceWhileEncodersAreTested(t *testing.T) {
-	h, events := castEvents(t, &fakeTV{})
+	h, events := castEvents(t, &mirrorTV{})
 	fakeEncoders(t, "", "nvh264enc", "nvh265enc", "x264enc")
 	testing, giveUp := make(chan struct{}, 10), make(chan struct{})
 	set(t, &testEncode, func(ctx context.Context, _ string, _ time.Duration) error {
@@ -173,7 +177,8 @@ func TestHowACastEnds(t *testing.T) {
 	encoderFails := func(_ *castConn, p *gstPipeline) { p.failed <- "encoder failed" }
 	streamEnds := func(_ *castConn, p *gstPipeline) { p.Stop() }
 
-	tv := startFakeTV(t)
+	set(t, &pipewireVersion, func() string { return "1.0.5" })
+	tv := startMirrorTV(t)
 	h, events := castEvents(t, tv)
 	var remotes []*os.File
 	for range 20 {
@@ -192,19 +197,21 @@ func TestHowACastEnds(t *testing.T) {
 		name     string
 		encoders []string
 		pipeline string
-		starting func(*castConn, *gstPipeline) // happens during the start
+		starting func(*castConn, *gstPipeline) // happens during each start
 		running  func(*castConn, *gstPipeline) // happens once the TV gets a picture
 		code     string
 		forgets  bool // the results of the encoder tests
+		starts   int  // NVENC tries its second way after a failed first one
 	}{
-		{"VA-API, the app closes", va, encoded, nil, closeApp, "receiverStopped", false},
-		{"VA-API, the app closes during the start", va, encoded, closeApp, nil, "receiverStopped", false},
-		{"VA-API, the encoder fails", va, encoded, nil, encoderFails, "pipelineFailed", false},
-		{"NVENC, the app closes", nv, encoded, nil, closeApp, "receiverStopped", false},
-		{"NVENC, the app closes during the start", nv, noPicture, closeApp, nil, "receiverStopped", false},
-		{"NVENC, the TV disconnects during the start", nv, noPicture, disconnect, nil, "deviceLost", false},
-		{"NVENC, the encoder fails", nv, encoded, nil, encoderFails, "pipelineFailed", true},
-		{"NVENC, the stream ends", nv, encoded, nil, streamEnds, "pipelineFailed", true},
+		{"VA-API, the app closes", va, encoded, nil, closeApp, "receiverStopped", false, 1},
+		{"VA-API, the app closes during the start", va, encoded, closeApp, nil, "receiverStopped", false, 1},
+		{"VA-API, the encoder fails", va, encoded, nil, encoderFails, "pipelineFailed on an old PipeWire", false, 1},
+		{"NVENC, the app closes", nv, encoded, nil, closeApp, "receiverStopped", false, 1},
+		{"NVENC, the app closes during the start", nv, noPicture, closeApp, nil, "receiverStopped", false, 1},
+		{"NVENC, the TV disconnects during the start", nv, noPicture, disconnect, nil, "deviceLost", false, 1},
+		{"NVENC, the encoder fails", nv, encoded, nil, encoderFails, "pipelineFailed on an old PipeWire", true, 1},
+		{"NVENC, the stream ends", nv, encoded, nil, streamEnds, "pipelineFailed on an old PipeWire", true, 1},
+		{"NVENC, the source fails during the start", nv, noPicture, encoderFails, nil, "pipelineFailed on an old PipeWire", true, 2},
 	} {
 		t.Run(c.name, func(t *testing.T) {
 			fakeEncoders(t, "", c.encoders...)
@@ -212,13 +219,13 @@ func TestHowACastEnds(t *testing.T) {
 			var conn *castConn
 			var pipeline *gstPipeline
 			starts := 0
-			set(t, &startScreenCast, func(string, bool) (*gstPipeline, error) {
+			set(t, &startScreenCast, func(string, bool, func() (int, error)) (*gstPipeline, error) {
 				p, err := startScreenPipeline(c.pipeline, false)
 				if starts++; starts == 1 {
 					conn, pipeline = <-tv.cast, p
-					if c.starting != nil {
-						c.starting(conn, p)
-					}
+				}
+				if c.starting != nil {
+					c.starting(conn, p)
 				}
 				return p, err
 			})
@@ -231,8 +238,8 @@ func TestHowACastEnds(t *testing.T) {
 				c.running(conn, pipeline)
 			}
 			codes = append(codes, awaitState(t, events, castOver)...)
-			if want := []string{c.code}; !slices.Equal(codes, want) || starts != 1 {
-				t.Errorf("errors %v after %d starts, want %v after 1", codes, starts, want)
+			if want := []string{c.code}; !slices.Equal(codes, want) || starts != c.starts {
+				t.Errorf("errors %v after %d starts, want %v after %d", codes, starts, want, c.starts)
 			}
 			if kept, _ := lastTest("another"); kept == c.forgets {
 				t.Errorf("test results kept: %v", kept)

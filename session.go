@@ -10,6 +10,7 @@ import (
 	"log"
 	"net"
 	"path/filepath"
+	"regexp"
 	"strconv"
 	"strings"
 	"sync"
@@ -19,7 +20,7 @@ import (
 const mirroringAppID = "0F5096E8"
 
 type castOptions struct {
-	Audio        string `json:"audio"` // "tv" (the cast device only), "both", or "local" (this computer only)
+	Audio        string `json:"audio"` // "tv" (the cast device only, the default), "both", or "local" (this computer only)
 	Width        int    `json:"width"`
 	Height       int    `json:"height"`
 	FPS          int    `json:"fps"`
@@ -85,6 +86,9 @@ func (s *session) resize(w, h int) {
 }
 
 func (o *castOptions) defaults() {
+	if o.Audio != "both" && o.Audio != "local" {
+		o.Audio = "tv"
+	}
 	if o.Width == 0 || o.Height == 0 {
 		o.Width, o.Height = 1920, 1080
 	}
@@ -302,7 +306,7 @@ func (s *session) run() (code string, err error) {
 		return stopped(*reason, errors.New("the receiver ended the session"))
 	}
 	starting, started := untilClosed(s.ctx, portal.closed, windowClosed, receiverEnded)
-	vpipe, err := s.startScreen(starting, portal, video.codec)
+	vpipe, code, err := s.startScreen(starting, portal, video.codec)
 	cancelled := starting.Err() != nil
 	started()
 	if err != nil && cancelled {
@@ -314,7 +318,7 @@ func (s *session) run() (code string, err error) {
 		}
 	}
 	if err != nil {
-		return stopped("pipelineFailed", err)
+		return stopped(code, err)
 	}
 	undo.add(vpipe.Stop)
 	video.keyframe = vpipe.KeyFrame
@@ -390,11 +394,11 @@ func (s *session) run() (code string, err error) {
 	case <-vpipe.Lost():
 		return "", nil
 	case msg := <-vpipe.failed:
-		return videoFailed(errors.New(msg))
+		return videoFailed(videoError(errors.New(msg), pipewireVersion()))
 	case msg := <-audioFailed:
 		return stopped("pipelineFailed", errors.New(msg))
 	case err := <-videoEnded:
-		return videoFailed(fmt.Errorf("video ended: %v", err))
+		return videoFailed(videoError(fmt.Errorf("video ended: %v", err), pipewireVersion()))
 	}
 }
 
@@ -707,7 +711,10 @@ func (s *session) videoOffer(codec string, index, payloadType int, ssrc uint32, 
 	}
 }
 
-var startScreenCast = startScreenPipeline // tests replace it
+// startScreenCast starts a screen pipeline, see startPipeline. Tests replace it.
+var startScreenCast = func(desc string, bounded bool, reopen func() (int, error)) (*gstPipeline, error) {
+	return startPipeline(desc, true, bounded, reopen)
+}
 
 // untilClosed is ctx, cancelled as soon as the portal session, the window or
 // the receiver's app is gone. The watch ends with the returned function.
@@ -726,17 +733,18 @@ func untilClosed(ctx context.Context, portal, window, receiver <-chan struct{}) 
 }
 
 // startScreen starts encoding the shared screen with the encoder videoCodecs
-// chose. A failed VA-API start is not retried in another way.
-func (s *session) startScreen(ctx context.Context, portal *portalSession, codec string) (*gstPipeline, error) {
+// chose. VA-API has no second way to the encoder, see startVideo for the one
+// thing it retries. code is the error code that goes with err.
+func (s *session) startScreen(ctx context.Context, portal *portalSession, codec string) (p *gstPipeline, code string, err error) {
 	e, bounded := s.encoders[codec], reconnectsBounded(portal.sourceType)
 	major, minor, micro := gstRelease()
 	log.Printf("encoder: %s (%s), GStreamer %d.%d.%d", e.element, e.kind, major, minor, micro)
 	if e.kind == kindVAAPI {
-		return startScreenCast(s.videoPipeline(portal, codec), bounded)
+		return s.startVideo(ctx, portal, codec)
 	}
 	start := func(way captureWay) (*gstPipeline, error) {
 		p, err := startScreenCast(screenPipeline(e, way, portal.fd.Fd(), portal.node,
-			screenFormat{s.encW, s.encH, s.opts.FPS, s.kbps}), bounded)
+			screenFormat{s.encW, s.encH, s.opts.FPS, s.kbps}), bounded, s.reopenRemote(portal))
 		if err == nil {
 			p.watch.limitRate(s.opts.FPS)
 		}
@@ -747,17 +755,123 @@ func (s *session) startScreen(ctx context.Context, portal *portalSession, codec 
 		defer cancel()
 		return portal.openRemote(ctx)
 	}
-	p, err := startWays(ctx, captureWays(), firstPictureLimit, start, reconnect)
-	if err != nil && ctx.Err() == nil {
-		forgetTests()
+	p, err = startWays(ctx, captureWays(), firstPictureLimit, start, reconnect)
+	if err != nil {
+		if ctx.Err() == nil {
+			forgetTests()
+			err = videoError(err, pipewireVersion())
+		}
+		return nil, "pipelineFailed", err
 	}
-	return p, err
+	return p, "", nil
 }
 
 // bitrateFor adapts the bitrate of p, which encodes codec, to the receiver.
 func (s *session) bitrateFor(codec string, p *gstPipeline) *bitrateControl {
 	scale := s.encoders[codec].bitrateScale
 	return newBitrate(s.kbps, max(1000, s.kbps/4), func(kbps int) { p.SetBitrate(kbps * scale) })
+}
+
+// reopenRemote gives a running pipeline a new connection to PipeWire, see
+// sourceWatch.renegotiate. It outlives the start, so it takes the cast's context.
+func (s *session) reopenRemote(portal *portalSession) func() (int, error) {
+	return func() (int, error) {
+		ctx, cancel := context.WithTimeout(s.ctx, 5*time.Second)
+		defer cancel()
+		if err := portal.openRemote(ctx); err != nil {
+			return 0, err
+		}
+		return int(portal.fd.Fd()), nil
+	}
+}
+
+// startVideo starts the screen pipeline. Intel's iHD driver leaves BGRx out of
+// the surface formats it lists, so vapostproc refuses BGRx DMA-BUFs, and niri
+// up to 26.04 shares a monitor as nothing else. When the format negotiation
+// fails on such a driver, a second pipeline passes the frames on as BGRA, which
+// has the same layout. code is the error code that goes with err.
+func (s *session) startVideo(ctx context.Context, portal *portalSession, codec string) (p *gstPipeline, code string, err error) {
+	desc, bounded := s.videoPipeline(portal, codec), reconnectsBounded(portal.sourceType)
+	start := func(desc string) (*gstPipeline, error) { return startScreenCast(desc, bounded, s.reopenRemote(portal)) }
+	if p, err = start(desc); err == nil {
+		return p, "", nil
+	}
+	if ctx.Err() != nil {
+		return nil, "pipelineFailed", err
+	}
+	postproc, _, _ := vaElements(codec)
+	modifier, unlisted := unlistedBGRx(sinkTemplateCaps(postproc))
+	if unlisted && !hasElement("capssetter") {
+		rescan() // it may have been installed since
+	}
+	return retryRelabelled(err, desc, modifier, unlisted, hasElement("capssetter"), start)
+}
+
+// formatRefused is PipeWire's error when two sides of a link share no format.
+const formatRefused = "no more input formats"
+
+// retryRelabelled follows up the failed start of desc. unlisted and modifier
+// come from unlistedBGRx, capssetter says whether that element is installed.
+func retryRelabelled(first error, desc, modifier string, unlisted, capssetter bool,
+	start func(string) (*gstPipeline, error)) (*gstPipeline, string, error) {
+	if !unlisted || !strings.Contains(first.Error(), formatRefused) {
+		return nil, "pipelineFailed", first
+	}
+	if !capssetter {
+		log.Print(first)
+		return nil, "missingDependency", &missingError{feature: "mirroring", missing: []string{"gst-plugins-good"}}
+	}
+	log.Printf("%v, retrying with BGRx frames passed on as BGRA", first)
+	p, err := start(relabelBGRx(desc, modifier))
+	if err != nil {
+		return nil, "pipelineFailed", fmt.Errorf("%w, then with BGRx passed on as BGRA: %w", first, err)
+	}
+	return p, "", nil
+}
+
+// targetUsage is the encoder's balance of speed and quality, 1 (best) to 7 (fastest).
+const targetUsage = 4
+
+// captureCaps is what the normal pipeline takes from pipewiresrc.
+const captureCaps = "video/x-raw(ANY),pixel-aspect-ratio=1/1"
+
+var (
+	drmBGR   = regexp.MustCompile(`\b(AR24|XR24)\b(:0x[0-9a-f]+)?`)
+	bgrxWord = regexp.MustCompile(`\bBGRx\b`)
+)
+
+// unlistedBGRx reports whether vapostproc's sink caps take DMA-BUFs in BGRA but
+// not in BGRx, and returns the modifier suffix of BGRA ("" is linear).
+func unlistedBGRx(caps string) (modifier string, ok bool) {
+	for _, m := range drmBGR.FindAllStringSubmatch(caps, -1) {
+		if m[1] == "XR24" {
+			return "", false
+		}
+		modifier, ok = m[2], true
+	}
+	return modifier, ok
+}
+
+// lacksVABGRx reports whether vapostproc's caps list formats for VAMemory and
+// BGRx is not one of them.
+func lacksVABGRx(caps string) bool {
+	lacks := false
+	for _, structure := range strings.Split(caps, ";") {
+		if strings.HasPrefix(strings.TrimSpace(structure), "video/x-raw(memory:VAMemory)") {
+			if bgrxWord.MatchString(structure) {
+				return false
+			}
+			lacks = true
+		}
+	}
+	return lacks
+}
+
+// relabelBGRx makes a screen pipeline take BGRx DMA-BUFs with this modifier and
+// hand them on as BGRA.
+func relabelBGRx(desc, modifier string) string {
+	return strings.Replace(desc, captureCaps, "video/x-raw(memory:DMABuf),format=DMA_DRM,drm-format=XR24"+modifier+
+		",pixel-aspect-ratio=1/1 ! capssetter caps=video/x-raw,drm-format=AR24"+modifier, 1)
 }
 
 func (s *session) videoPipeline(portal *portalSession, codec string) string {
@@ -778,22 +892,25 @@ func (s *session) videoPipeline(portal *portalSession, codec string) string {
 	if !s.fitted {
 		scale = letterbox(postproc, s.encW, s.encH) + " ! " + raw
 	}
-	encoder := fmt.Sprintf("%s name=enc aud=true b-frames=0 key-int-max=%d rate-control=cbr bitrate=%d target-usage=4",
-		enc, 2*o.FPS, s.kbps)
-	// provide-clock=false: see startScreenPipeline.
-	return fmt.Sprintf("pipewiresrc name=src fd=%d path=%d do-timestamp=true keepalive-time=%d provide-clock=false ! "+
-		"video/x-raw(ANY),pixel-aspect-ratio=1/1 ! %s ! videorate skip-to-first=true ! %s,framerate=%d/1 ! "+
+	// async=false: while the sink waits for its first frame, restarting the
+	// source could block for good.
+	return fmt.Sprintf("pipewiresrc name=src fd=%d path=%d do-timestamp=true keepalive-time=%d ! "+
+		"%s ! %s ! videorate skip-to-first=true ! %s,framerate=%d/1 ! "+
 		"queue max-size-buffers=1 max-size-bytes=0 max-size-time=0 leaky=downstream ! "+
-		"%s ! %s,profile=main ! "+
-		"%s config-interval=-1 ! %s,stream-format=byte-stream,alignment=au ! appsink name=out sync=false max-buffers=4",
-		portal.fd.Fd(), portal.node, 1+999/o.FPS, scale, raw, o.FPS, encoder, caps, parse, caps)
+		"%s name=enc aud=true b-frames=0 key-int-max=%d rate-control=cbr bitrate=%d target-usage=%d ! %s,profile=main ! "+
+		"%s config-interval=-1 ! %s,stream-format=byte-stream,alignment=au ! appsink name=out sync=false async=false max-buffers=4",
+		portal.fd.Fd(), portal.node, 1+999/o.FPS, captureCaps, scale, raw, o.FPS, enc, 2*o.FPS, s.kbps, targetUsage, caps, parse, caps)
 }
 
 // letterbox scales into w x h at the input's aspect ratio, bordered on an RGB
 // surface. The caller converts to the encoder's format.
 func letterbox(postproc string, w, h int) string {
+	rgb := "BGRx"
+	if lacksVABGRx(sinkTemplateCaps(postproc)) {
+		rgb = "BGRA" // Intel, see startVideo
+	}
 	return fmt.Sprintf("%s disable-passthrough=true add-borders=true ! "+
-		"video/x-raw(memory:VAMemory),format=BGRx,width=%d,height=%d,pixel-aspect-ratio=1/1 ! %s", postproc, w, h, postproc)
+		"video/x-raw(memory:VAMemory),format=%s,width=%d,height=%d,pixel-aspect-ratio=1/1 ! %s", postproc, rgb, w, h, postproc)
 }
 
 // codecParameter describes a stream the way Chrome's mirroring does: Main
@@ -837,4 +954,35 @@ func randSSRC() uint32 {
 	var b [4]byte
 	rand.Read(b[:])
 	return uint32(b[0])<<24 | uint32(b[1])<<16 | uint32(b[2])<<8 | uint32(b[3])
+}
+
+// oldPipeWireError is a video failure on a PipeWire that is not fully
+// supported, see olderThanFullSupport.
+type oldPipeWireError struct {
+	err     error
+	version string
+}
+
+func (e *oldPipeWireError) Error() string {
+	return fmt.Sprintf("%v (PipeWire %s can cause this, 1.6 or newer is fully supported)", e.err, e.version)
+}
+
+func (e *oldPipeWireError) Unwrap() error { return e.err }
+
+// videoError is what a failed screen pipeline reports with this PipeWire.
+func videoError(err error, version string) error {
+	if olderThanFullSupport(version) {
+		return &oldPipeWireError{err, version}
+	}
+	return err
+}
+
+// olderThanFullSupport reports whether this is a PipeWire before 1.6, where
+// resizing a shared window can end the cast. An unreadable version is not.
+func olderThanFullSupport(version string) bool {
+	var major, minor int
+	if _, err := fmt.Sscanf(version, "%d.%d", &major, &minor); err != nil {
+		return false
+	}
+	return major < 1 || major == 1 && minor < 6
 }

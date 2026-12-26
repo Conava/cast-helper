@@ -338,8 +338,7 @@ func (e videoEncoder) scaleTo(way captureWay, w, h int) (desc, raw string) {
 // screenPipeline is videoPipeline for the encoders other than VA-API. The
 // stream is node, reached over the PipeWire connection fd.
 func screenPipeline(e videoEncoder, way captureWay, fd uintptr, node uint32, f screenFormat) string {
-	// provide-clock=false: see startScreenPipeline.
-	return fmt.Sprintf("pipewiresrc name=src fd=%d path=%d do-timestamp=true keepalive-time=%d provide-clock=false ! ",
+	return fmt.Sprintf("pipewiresrc name=src fd=%d path=%d do-timestamp=true keepalive-time=%d ! ",
 		fd, node, 1+999/f.fps) + e.fromCapture(way, f)
 }
 
@@ -347,9 +346,10 @@ func screenPipeline(e videoEncoder, way captureWay, fd uintptr, node uint32, f s
 func (e videoEncoder) fromCapture(way captureWay, f screenFormat) string {
 	scale, raw := e.scaleTo(way, f.width, f.height)
 	parse, caps := e.stream()
+	// async=false: as in videoPipeline.
 	return fmt.Sprintf("%s ! videorate skip-to-first=true ! %s,framerate=%d/1 ! "+
 		"queue max-size-buffers=1 max-size-bytes=0 max-size-time=0 leaky=downstream ! %s ! %s,profile=main ! "+
-		"%s config-interval=-1 ! %s,stream-format=byte-stream,alignment=au ! appsink name=out sync=false max-buffers=4",
+		"%s config-interval=-1 ! %s,stream-format=byte-stream,alignment=au ! appsink name=out sync=false async=false max-buffers=4",
 		scale, raw, f.fps, e.describe(f.fps, f.kbps), caps, parse, caps)
 }
 

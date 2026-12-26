@@ -173,16 +173,7 @@ func runAttach() error {
 	}
 	conn, err := net.Dial("unix", sock)
 	if err != nil {
-		if err := startServer(); err != nil {
-			return err
-		}
-		for range 100 {
-			time.Sleep(50 * time.Millisecond)
-			if conn, err = net.Dial("unix", sock); err == nil {
-				break
-			}
-		}
-		if err != nil {
+		if conn, err = dialNewServer(sock); err != nil {
 			return err
 		}
 	}
@@ -200,6 +191,36 @@ func runAttach() error {
 	default:
 		return errors.New("the helper closed the connection")
 	}
+}
+
+// dialNewServer starts a server and connects to it. Clients that attach at the
+// same time wait for each other: a second start would rotate the log again and
+// lose the previous run's.
+func dialNewServer(sock string) (net.Conn, error) {
+	// Opened for writing: on NFS, flock needs that. The lock only protects the
+	// log, so the server starts without it too.
+	lock, err := os.OpenFile(filepath.Join(filepath.Dir(sock), "cast-helper.start.lock"), os.O_CREATE|os.O_RDWR, 0o600)
+	if err == nil {
+		defer lock.Close()
+		err = syscall.Flock(int(lock.Fd()), syscall.LOCK_EX)
+	}
+	if err != nil {
+		log.Printf("start lock: %v", err)
+	}
+	if conn, err := net.Dial("unix", sock); err == nil {
+		return conn, nil
+	}
+	if err := startServer(); err != nil {
+		return nil, err
+	}
+	var conn net.Conn
+	for range 100 {
+		time.Sleep(50 * time.Millisecond)
+		if conn, err = net.Dial("unix", sock); err == nil {
+			break
+		}
+	}
+	return conn, err
 }
 
 // startServer runs cast-helper serve in its own session, so it outlives the

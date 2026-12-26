@@ -34,6 +34,7 @@ Every following `state` event shows the session moving from `starting` to `casti
 - `cast-helper attach`: what a client runs. It connects its stdin and stdout to the shared helper on `$XDG_RUNTIME_DIR/cast-helper.sock` and starts `cast-helper serve` first if none is running. It exits with 0 when its stdin closes and with 1 when the helper is gone. Clients can also connect to the socket directly.
 - Shared helper: sends every client a `state` event right after it connects, then one on every change. A cast keeps running when the client that started it disconnects. The helper exits a few seconds after the last client is gone and nothing is casting.
 - Plain `cast-helper`: speaks the same protocol on its own stdin and stdout for a single client, and stops its cast when stdin closes.
+- A command line can be up to 16 MiB. A longer one ends the connection.
 - Replies to `check`, `thumbnail` and `playlist`, and errors about the command itself (`busy`, `unsupportedLink`), only go to the client that sent the command. Everything else goes to all clients.
 
 ## Versions
@@ -51,7 +52,8 @@ Helpers that don't report a version speak protocol 1.
 | 4 | `noCast` in `state`, `debug` |
 | 5 | `nixos` as a `distro` in `check` |
 | 6 | `installed`, `reason` and `driver` for a package in `check`, `deps` in `missingDependency` errors and queue entries, `check` sees packages and drivers installed while the helper runs |
-| 7 | `encoder` in `check`, the reasons `nvidiaDriver` and `nvidiaEncoder` instead of `nvidiaOnly`, `gst-plugins-ugly` and `gst-plugins-base-gl` in `check`, `gst-plugin-va` can be missing without being required |
+| 7 | `pipewire` in `error` |
+| 8 | `encoder` in `check`, the reasons `nvidiaDriver` and `nvidiaEncoder` instead of `nvidiaOnly`, `gst-plugins-ugly` and `gst-plugins-base-gl` in `check`, `gst-plugin-va` can be missing without being required |
 
 ## Other subcommands
 
@@ -122,25 +124,26 @@ Next and previous always move on.
    "subtitles", "subtitlesOn", "index", "interval", "paused", "loop", "repeat", "times" /* 3 */,
    "queue": [{"source" /* 3: path or link */, "title", "artist", "album", "art"? /* links only */, "kind": "image|video|audio|link|youtube",
               "status": "waiting|preparing|ready|failed", "progress", "error"?, "feature"?, "missing"?, "deps"? /* 6 */}]}}
-{"event": "check", "protocol": 7, "version": "0.2.0", "distro": "arch|debian|fedora|opensuse|nixos|other" /* 5: nixos */,
- "encoder"?: "vaapi|nvenc|cpu" /* 7: what mirroring encodes with, left out when nothing works */,
+{"event": "check", "protocol": 8, "version": "0.2.0", "distro": "arch|debian|fedora|opensuse|nixos|other" /* 5: nixos */,
+ "encoder"?: "vaapi|nvenc|cpu" /* 8: what mirroring encodes with, left out when nothing works */,
  "missing": [required ids], "deps": [{"id", "package", "required", "present", "features": […], "manual"?, "hint"?,
-   "installed"?: true, "reason"?: "intelDriver|nvidiaDriver|nvidiaEncoder|noEncoder" /* 7: the NVIDIA ones */, "driver"? /* 6: see below */}]}
+   "installed"?: true, "reason"?: "intelDriver|nvidiaDriver|nvidiaEncoder|noEncoder" /* 8: the NVIDIA ones */, "driver"? /* 6: see below */}]}
 {"event": "restoreToken", "token": "…"}                      // keep it for the next mirroring start
 {"event": "thumbnail", "path": "…", "file": "~/.cache/dms/cast/thumbs/<hash>.jpg" | ""}
 {"event": "playlist", "path": "…", "items": [{"path"?, "url"?, "title"?}]}
 {"event": "error", "code": "…", "detail": "…", "feature"?: "mirroring", "missing"?: ["gst-plugin-va"],
- "deps"?: [{"id": "gst-plugin-va", "installed": true, "reason": "…", "driver"?: "…"}] /* 6 */}
+ "deps"?: [{"id": "gst-plugin-va", "installed": true, "reason": "…", "driver"?: "…"}] /* 6 */,
+ "pipewire"?: "1.0.5" /* 7: a running screen cast failed on a PipeWire older than 1.6 */}
 {"event": "warning", "code": "soundOnBoth", "feature": "tvOnlySound", "missing": ["pipewire"]}
 {"event": "warning", "code": "airplaySound"}                 // AirPlay sound stays on this computer
 ```
 
-`detail` is English text for logs. Clients show their own text for each `code`: `airplayFailed`, `airplayNoMedia`, `avahi`, `busy`, `deviceLost`, `deviceNotFound`, `encoderMissing`, `launchRefused`, `loadFailed`, `missingDependency`, `pipelineFailed`, `portalDenied`, `portInUse`, `receiverStopped`, `serverUnreachable`, `unsupportedFile`, `unsupportedLink`, `youtubeFailed`, `youtubeInQueue`.
+`detail` is English text for logs. Clients show their own text for each `code`: `airplayFailed`, `airplayNoMedia`, `authorizationTimeout`, `avahi`, `busy`, `deviceLost`, `deviceNotFound`, `encoderMissing`, `launchRefused`, `loadFailed`, `missingDependency`, `pipelineFailed`, `portalDenied`, `portInUse`, `receiverStopped`, `serverUnreachable`, `unsupportedFile`, `unsupportedLink`, `youtubeFailed`, `youtubeInQueue`.
 
 ## Encoders
 
 Mirroring to a Chromecast encodes with VA-API, else with NVENC on NVIDIA GPUs, else on the CPU.
-`encoder` in `check` (protocol 7) says which of them a cast with the codec `auto` uses.
+`encoder` in `check` (protocol 8) says which of them a cast with the codec `auto` uses.
 Converting a video can use another one, for example where VA-API has no HEVC encoder.
 NVENC is not started for `check`, so `nvenc` can still turn into `cpu` after the first cast.
 After a failed test, `check` reports the failure until a cast or conversion tests NVENC again.
@@ -171,10 +174,10 @@ The `deps` of a `missingDependency` error or queue entry have both too when `gst
 | `reason` | Meaning |
 |---|---|
 | `intelDriver` | There is an Intel GPU and Intel's VA-API driver is not installed. `driver` is its package name, and is left out where the distribution's own repositories have no driver that encodes (Fedora). The `hint` then has the fix |
-| `nvidiaDriver` | 7: NVIDIA's driver is not running, or one of its libraries `libcuda.so.1` and `libnvidia-encode.so.1` is missing. The log names which. There is no `driver`, because the package name depends on the distribution and its version |
-| `nvidiaEncoder` | 7: NVIDIA's driver is there, but GStreamer offers no NVENC encoder or the encoder failed its test. The GPU can lack NVENC, or the driver was updated without a restart |
+| `nvidiaDriver` | 8: NVIDIA's driver is not running, or one of its libraries `libcuda.so.1` and `libnvidia-encode.so.1` is missing. The log names which. There is no `driver`, because the package name depends on the distribution and its version |
+| `nvidiaEncoder` | 8: NVIDIA's driver is there, but GStreamer offers no NVENC encoder or the encoder failed its test. The GPU can lack NVENC, or the driver was updated without a restart |
 | `noEncoder` | No VA-API driver offers an H.264 or HEVC encoder. A `hint` can still name a fuller driver |
-| `nvidiaOnly` | Only sent by protocol 6, which did not support NVIDIA GPUs |
+| `nvidiaOnly` | Only sent by protocols 6 and 7, which did not support NVIDIA GPUs |
 
 Later versions can add reasons, so treat an unknown one like `noEncoder`.
 A missing package has none of these fields.
@@ -188,6 +191,7 @@ Neither can look while the helper is using GStreamer, such as during a cast, and
 ## Behavior
 
 - Dependencies: none are needed to start. Each feature checks its packages when it is used and fails with `missingDependency`, naming the missing ones. The features are `discovery`, `mirroring`, `sound`, `tvOnlySound`, `files`, `mkv`, `convert`, `photos`, `heic` and `thumbnails`.
+- Sound: `audio` in `start` is `tv` when left out. `tv` plays it on the cast device only, `both` there and on this computer, `local` on this computer only. Over AirPlay the sound always stays on this computer, and `tv` or `both` get the `airplaySound` warning.
 - Queue: a single `play` is a queue with one item. The current item and the next video or next two photos are prepared ahead (served, remuxed, converted, shrunk). Photos advance on the interval, everything else when it ends. A YouTube link plays on its own, in the YouTube app of the device.
 - Devices: a TV with Chromecast and AirPlay is one device and keeps its Chromecast id. Mirroring uses Chromecast unless `protocol` asks for AirPlay. Files, links and shows always use Chromecast.
 - Position: the receiver only reports it when it changes. While playing, count on from `positionAt`.

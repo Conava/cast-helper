@@ -1,0 +1,138 @@
+package main
+
+import (
+	"bufio"
+	"crypto/ecdsa"
+	"crypto/elliptic"
+	"crypto/rand"
+	"crypto/tls"
+	"crypto/x509"
+	"encoding/binary"
+	"io"
+	"math/big"
+	"net"
+	"testing"
+	"time"
+)
+
+// castTV is a TLS receiver running serve on the one connection it takes. tv
+// sends messages to the sender, next reads the type of the sender's next one.
+func castTV(t *testing.T, serve func(tv *castConn, next func() (string, error))) string {
+	t.Helper()
+	key, err := ecdsa.GenerateKey(elliptic.P256(), rand.Reader)
+	if err != nil {
+		t.Fatal(err)
+	}
+	tmpl := &x509.Certificate{SerialNumber: big.NewInt(1), NotAfter: time.Now().Add(time.Hour)}
+	der, err := x509.CreateCertificate(rand.Reader, tmpl, tmpl, &key.PublicKey, key)
+	if err != nil {
+		t.Fatal(err)
+	}
+	ln, err := tls.Listen("tcp", "127.0.0.1:0", &tls.Config{Certificates: []tls.Certificate{{Certificate: [][]byte{der}, PrivateKey: key}}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	done := make(chan struct{})
+	t.Cleanup(func() { close(done); ln.Close() })
+	go func() {
+		conn, err := ln.Accept()
+		if err != nil {
+			return
+		}
+		defer conn.Close()
+		if conn.(*tls.Conn).Handshake() != nil {
+			return
+		}
+		r := bufio.NewReader(conn)
+		serve(&castConn{conn: conn}, func() (string, error) {
+			var size uint32
+			if err := binary.Read(r, binary.BigEndian, &size); err != nil {
+				return "", err
+			}
+			body := make([]byte, size)
+			if _, err := io.ReadFull(r, body); err != nil {
+				return "", err
+			}
+			m, err := parseCastMessage(body)
+			return typeOf(m.payload), err
+		})
+		<-done // silent, but still connected
+	}()
+	return ln.Addr().(*net.TCPAddr).String()
+}
+
+// quickHeartbeat shortens the heartbeat timing for channels dialed afterwards.
+func quickHeartbeat(t *testing.T) {
+	ping, silence := castPing, castSilence
+	castPing, castSilence = 50*time.Millisecond, 500*time.Millisecond
+	t.Cleanup(func() { castPing, castSilence = ping, silence })
+}
+
+func pong(tv *castConn) {
+	tv.send(senderID, nsHeartbeat, map[string]string{"type": "PONG"})
+}
+
+// A TV that loses power keeps its connection open and says nothing more.
+func TestSilentReceiverEndsTheCastAsLost(t *testing.T) {
+	quickHeartbeat(t)
+	addr := castTV(t, func(tv *castConn, next func() (string, error)) {
+		next()
+		pong(tv)
+	})
+	cast, err := dialCast(addr)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer cast.Close()
+
+	ended, reason := newSession(newHelper(), device{}, castOptions{}).watchReceiver(cast, "s1")
+	select {
+	case <-ended:
+		if *reason != "deviceLost" {
+			t.Errorf("code %q, want deviceLost", *reason)
+		}
+	case <-time.After(3 * time.Second):
+		t.Error("the channel of a silent receiver stayed open")
+	}
+}
+
+func TestLiveReceiverStaysConnected(t *testing.T) {
+	for name, serve := range map[string]func(*castConn, func() (string, error)){
+		"answers every ping": func(tv *castConn, next func() (string, error)) {
+			for {
+				if _, err := next(); err != nil {
+					return
+				}
+				pong(tv)
+			}
+		},
+		"stops answering pings but keeps reporting": func(tv *castConn, next func() (string, error)) {
+			next()
+			pong(tv)
+			for tv.send(senderID, nsReceiver, map[string]string{"type": "RECEIVER_STATUS"}) == nil {
+				time.Sleep(50 * time.Millisecond)
+			}
+		},
+		"never takes part in the heartbeat": func(*castConn, func() (string, error)) {},
+	} {
+		t.Run(name, func(t *testing.T) {
+			quickHeartbeat(t)
+			cast, err := dialCast(castTV(t, serve))
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer cast.Close()
+
+			for end := time.After(1500 * time.Millisecond); ; {
+				select {
+				case _, ok := <-cast.msgs:
+					if !ok {
+						t.Fatal("the channel was closed")
+					}
+				case <-end:
+					return
+				}
+			}
+		})
+	}
+}

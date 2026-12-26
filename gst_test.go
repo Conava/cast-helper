@@ -1,8 +1,11 @@
 package main
 
 import (
+	"errors"
+	"fmt"
 	"io"
 	"os"
+	"runtime"
 	"slices"
 	"strings"
 	"sync"
@@ -69,6 +72,116 @@ func TestEncoderControl(t *testing.T) {
 	}
 }
 
+// TestForcedKeyFrames needs GStreamer and VA encoders. Every request has to
+// bring a frame a receiver can start from, in both codecs.
+func TestForcedKeyFrames(t *testing.T) {
+	for _, codec := range []string{"h264", "hevc"} {
+		t.Run(codec, func(t *testing.T) {
+			pp, enc, ok := vaElements(codec)
+			if !ok {
+				t.Skip("no VA encoder")
+			}
+			parse, caps := "h264parse", "video/x-h264"
+			if codec == "hevc" {
+				parse, caps = "h265parse", "video/x-h265"
+			}
+			p, err := startGstPipeline(fmt.Sprintf("videotestsrc is-live=true pattern=ball ! video/x-raw,width=640,height=360,framerate=30/1 ! "+
+				"%s ! %s name=enc aud=true b-frames=0 key-int-max=300 rate-control=cbr bitrate=4000 ! "+
+				"%s config-interval=-1 ! %s,stream-format=byte-stream,alignment=au ! appsink name=out sync=false", pp, enc, parse, caps))
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer p.Stop()
+			keys := make(chan bool, 1000)
+			go readAccessUnits(p, nalCodec{hevc: codec == "hevc"}, func(_ []byte, key bool) { keys <- key })
+			await := func(what string) {
+				t.Helper()
+				for i, timeout := 0, time.After(3*time.Second); ; i++ {
+					select {
+					case key := <-keys:
+						if key {
+							t.Logf("%s after %d frames", what, i)
+							return
+						}
+					case <-timeout:
+						t.Fatalf("no %s within 3 s (GOP is 10 s)", what)
+					}
+				}
+			}
+			await("first key frame")
+			for range 3 {
+				time.Sleep(300 * time.Millisecond)
+				for len(keys) > 0 {
+					<-keys
+				}
+				p.KeyFrame()
+				await("forced key frame")
+			}
+			set(t, &gstVersion, func(major, minor, micro, nano *uint32) { *major, *minor, *micro, *nano = 1, 24, 2, 0 })
+			var restarts int
+			setArg := gstUtilSetObjectArg
+			set(t, &gstUtilSetObjectArg, func(obj uintptr, name, value string) {
+				if name == "target-usage" {
+					restarts++
+				}
+				setArg(obj, name, value)
+			})
+			time.Sleep(300 * time.Millisecond)
+			for len(keys) > 0 {
+				<-keys
+			}
+			p.KeyFrame()
+			await("key frame on GStreamer 1.24.2")
+			if restarts != 1 {
+				t.Errorf("target-usage set %d times, want 1", restarts)
+			}
+		})
+	}
+}
+
+// TestForcedKeyFramesWithoutVA needs GStreamer and x264. NVENC and the CPU
+// encoders have no target-usage, so on an old GStreamer too they are asked with
+// the event.
+func TestForcedKeyFramesWithoutVA(t *testing.T) {
+	needElements(t, "videotestsrc", "x264enc", "h264parse")
+	p, err := startGstPipeline("videotestsrc is-live=true ! video/x-raw,format=NV12,width=320,height=180,framerate=30/1 ! " +
+		"x264enc name=enc tune=zerolatency aud=true key-int-max=300 ! h264parse config-interval=-1 ! " +
+		"video/x-h264,stream-format=byte-stream,alignment=au ! appsink name=out sync=false")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer p.Stop()
+	set(t, &gstVersion, func(major, minor, micro, nano *uint32) { *major, *minor, *micro, *nano = 1, 24, 2, 0 })
+	keys := make(chan bool, 1000)
+	go readAccessUnits(p, nalCodec{}, func(_ []byte, key bool) { keys <- key })
+	await := func(what string) {
+		t.Helper()
+		for timeout := time.After(5 * time.Second); ; {
+			select {
+			case key := <-keys:
+				if key {
+					return
+				}
+			case <-timeout:
+				t.Fatalf("no %s within 5 s (GOP is 10 s)", what)
+			}
+		}
+	}
+	await("first key frame")
+	p.KeyFrame()
+	await("forced key frame")
+}
+
+// TestForcesPlainI covers the GStreamer releases around the fix.
+func TestForcesPlainI(t *testing.T) {
+	for v, want := range map[[3]uint32]bool{{1, 22, 12}: true, {1, 24, 2}: true, {1, 24, 3}: true,
+		{1, 24, 4}: false, {1, 24, 13}: false, {1, 26, 0}: false, {1, 28, 10}: false, {2, 0, 0}: false} {
+		if got := forcesPlainI(v[0], v[1], v[2]); got != want {
+			t.Errorf("forcesPlainI(%v) = %v, want %v", v, got, want)
+		}
+	}
+}
+
 // TestPickVAElements covers the element names GStreamer gives VA devices: the
 // first device plain, the others by render node, and low-power encoders.
 func TestPickVAElements(t *testing.T) {
@@ -111,11 +224,11 @@ func TestLetterboxStaysBlack(t *testing.T) {
 		letterbox(pp, w, h) + " ! video/x-raw(memory:VAMemory),format=NV12,width=1280,height=720 ! " +
 		pp + " ! video/x-raw,format=NV12,width=1280,height=720 ! identity name=enc ! appsink name=out sync=false max-buffers=2")
 	if err != nil {
-		t.Skip(err)
+		t.Fatal(err)
 	}
 	defer p.Stop()
 	if _, err := p.Pull(); err != nil {
-		t.Skip(err)
+		t.Fatal(err)
 	}
 	cf := gstBinGetByName(p.pipe, "cf")
 	defer gstObjectUnref(cf)
@@ -150,40 +263,94 @@ func TestLetterboxStaysBlack(t *testing.T) {
 	}
 }
 
-// TestScreenPipelineZeroBaseTime needs GStreamer. Running time must equal clock
-// time for the keepalive stamps of pipewiresrc, so the pipeline's base time
-// has to stay 0 once it is PLAYING; a plain pipeline picks the clock's time.
-func TestScreenPipelineZeroBaseTime(t *testing.T) {
+// TestRefusedStartSaysWhy needs GStreamer: the reason on the bus belongs to the
+// error, because what follows a failed start depends on it.
+func TestRefusedStartSaysWhy(t *testing.T) {
+	if err := loadGst(); err != nil {
+		t.Skip(err)
+	}
+	p, err := startScreenPipeline("filesrc location=/nonexistent/none name=src ! identity name=enc ! appsink name=out", false)
+	if err == nil {
+		p.Stop()
+		t.Fatal("pipeline started")
+	}
+	if got := err.Error(); !strings.HasPrefix(got, `pipeline refused to start: Resource not found: No such file "/nonexistent/none"`) {
+		t.Errorf("err = %q", got)
+	}
+}
+
+// TestSinkTemplateCaps needs GStreamer.
+func TestSinkTemplateCaps(t *testing.T) {
+	if !hasElement("videoconvert") {
+		t.Skip("no videoconvert")
+	}
+	if got := sinkTemplateCaps("videoconvert"); !strings.HasPrefix(got, "video/x-raw") || !strings.Contains(got, "BGRx") {
+		t.Errorf("caps = %.200q", got)
+	}
+	if got := sinkTemplateCaps("nosuchelement"); got != "" {
+		t.Errorf("caps of a missing element = %q", got)
+	}
+}
+
+// TestScreenPipelineIgnoresSourceTime needs GStreamer. A frame stamped an hour
+// ahead has to come out right away, stamped with its arrival time.
+func TestScreenPipelineIgnoresSourceTime(t *testing.T) {
+	p, err := startScreenPipeline("videotestsrc name=src is-live=true ! video/x-raw,width=16,height=16,framerate=60/1 ! "+
+		"identity name=enc ! appsink name=out sync=false max-buffers=1", false)
+	if err != nil {
+		t.Skip(err)
+	}
+	defer p.Stop()
+	pull := func() time.Duration {
+		t.Helper()
+		sample := gstAppSinkTryPullSample(p.sink, uint64(2*time.Second))
+		if sample == 0 {
+			t.Fatal("no frame within 2 s")
+		}
+		defer gstMiniObjectUnref(sample)
+		return time.Duration((*gstBuffer)(gstSampleGetBuffer(sample)).pts)
+	}
+	first := pull()
+	began, last := time.Now(), first
+	gstUtilSetObjectArg(p.watch.src, "timestamp-offset", "3600000000000")
+	for range 10 { // more than the pipeline holds from before the jump
+		pts := pull()
+		if pts < last || pts-first > time.Since(began)+time.Second {
+			t.Fatalf("frame stamped %v after one stamped %v, the first was %v", pts, last, first)
+		}
+		last = pts
+	}
+}
+
+// TestScreenPipelineHasNoClock needs GStreamer. pipewiresrc offers a clock of
+// its own, so having none has to be forced.
+func TestScreenPipelineHasNoClock(t *testing.T) {
 	const desc = "videotestsrc is-live=true ! identity name=enc ! appsink name=out sync=false"
 	p, err := startScreenPipeline(desc, false)
 	if err != nil {
 		t.Skip(err)
 	}
 	defer p.Stop()
-	if _, err := p.Pull(); err != nil {
-		t.Fatal(err)
-	}
-	var getBase func(el uintptr) uint64
-	lib, err := purego.Dlopen("libgstreamer-1.0.so.0", purego.RTLD_NOW|purego.RTLD_GLOBAL)
-	if err != nil {
-		t.Skip(err)
-	}
-	purego.RegisterLibFunc(&getBase, lib, "gst_element_get_base_time")
-	if got := getBase(p.pipe); got != 0 {
-		t.Errorf("screen pipeline base time = %d, want 0", got)
-	}
-
 	plain, err := startGstPipeline(desc)
 	if err != nil {
 		t.Fatal(err)
 	}
 	defer plain.Stop()
-	if _, err := plain.Pull(); err != nil {
+	lib, err := purego.Dlopen("libgstreamer-1.0.so.0", purego.RTLD_NOW|purego.RTLD_GLOBAL)
+	if err != nil {
 		t.Fatal(err)
 	}
-	if getBase(plain.pipe) == 0 {
-		t.Error("plain pipeline base time is 0, so the check above proves nothing")
+	var getClock func(el uintptr) uintptr
+	purego.RegisterLibFunc(&getClock, lib, "gst_element_get_clock")
+	if clock := getClock(p.pipe); clock != 0 {
+		gstObjectUnref(clock)
+		t.Error("the screen pipeline has a clock")
 	}
+	clock := getClock(plain.pipe)
+	if clock == 0 {
+		t.Fatal("a plain pipeline has no clock, so the check above proves nothing")
+	}
+	gstObjectUnref(clock)
 }
 
 func TestSourceWatchObserve(t *testing.T) {
@@ -443,6 +610,152 @@ func TestSourceWatchLostSignals(t *testing.T) {
 	}
 }
 
+// failSource makes the source of a screen pipeline fail like pipewiresrc does,
+// with an EOS sent downstream and these errors on the bus.
+func failSource(t *testing.T, p *gstPipeline, errors ...string) {
+	t.Helper()
+	lib, err := purego.Dlopen("libgstreamer-1.0.so.0", purego.RTLD_NOW|purego.RTLD_GLOBAL)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var (
+		quark     func() uint32
+		newError  func(domain uint32, code int32, text string) uintptr
+		newMsg    func(src, gerr uintptr, debug string) uintptr
+		post      func(el, msg uintptr) bool
+		newEOS    func() uintptr
+		sendEvent func(el, event uintptr) bool
+	)
+	purego.RegisterLibFunc(&quark, lib, "gst_resource_error_quark")
+	purego.RegisterLibFunc(&newError, lib, "g_error_new_literal")
+	purego.RegisterLibFunc(&newMsg, lib, "gst_message_new_error")
+	purego.RegisterLibFunc(&post, lib, "gst_element_post_message")
+	purego.RegisterLibFunc(&newEOS, lib, "gst_event_new_eos")
+	purego.RegisterLibFunc(&sendEvent, lib, "gst_element_send_event")
+	sendEvent(p.watch.src, newEOS())
+	for deadline := time.Now().Add(5 * time.Second); ; {
+		sample := gstAppSinkTryPullSample(p.sink, uint64(100*time.Millisecond))
+		if sample == 0 {
+			break // the source has stopped
+		}
+		gstMiniObjectUnref(sample)
+		if time.Now().After(deadline) {
+			t.Fatal("the source keeps running")
+		}
+	}
+	for _, e := range errors {
+		post(p.watch.src, newMsg(p.watch.src, newError(quark(), 1, e), ""))
+	}
+}
+
+// TestSourceSurvivesForgottenFormat needs GStreamer. The way pipewiresrc 1.4
+// fails on a resize restarts it on a new connection, and frames keep coming.
+func TestSourceSurvivesForgottenFormat(t *testing.T) {
+	reopened := make(chan bool, 10)
+	p, err := startPipeline("fakesrc name=src is-live=true do-timestamp=true sizetype=fixed sizemax=4 ! identity sleep-time=5000 name=enc ! "+
+		"appsink name=out sync=false max-buffers=1 drop=true", true, false, func() (int, error) {
+		reopened <- true
+		return 0, errors.New("no portal in this test")
+	})
+	if err != nil {
+		t.Skip(err)
+	}
+	defer p.Stop()
+	for i := range 3 { // a resize is a series of format changes
+		failSource(t, p, "stream error: "+formatForgotten, "Internal data stream error.")
+		select {
+		case <-reopened:
+		case reason := <-p.failed:
+			t.Fatalf("resize %d ended the pipeline: %s", i, reason)
+		case <-time.After(5 * time.Second):
+			t.Fatalf("resize %d: no reconnect", i)
+		}
+		for range 5 { // more than the pipeline holds from before
+			sample := gstAppSinkTryPullSample(p.sink, uint64(2*time.Second))
+			if sample == 0 {
+				t.Fatalf("resize %d: no frame within 2 s, at the end of the stream: %v", i, gstAppSinkIsEOS(p.sink))
+			}
+			gstMiniObjectUnref(sample)
+		}
+	}
+	failSource(t, p, "stream error: target not found")
+	select {
+	case reason := <-p.failed:
+		if reason != "stream error: target not found" {
+			t.Errorf("failed with %q", reason)
+		}
+	case <-time.After(5 * time.Second):
+		t.Error("another error did not end the pipeline")
+	}
+}
+
+// Reconnects that fail are repeated only for a window that was just resized.
+func TestSourceWatchMayBeClosing(t *testing.T) {
+	for _, c := range []struct{ bounded, renegotiating, want bool }{
+		{true, true, true}, {true, false, false}, {false, true, false},
+	} {
+		w := &sourceWatch{bounded: c.bounded, renegotiating: c.renegotiating}
+		if got := w.mayBeClosing(); got != c.want {
+			t.Errorf("%+v: got %v", c, got)
+		}
+		w.observe(1, 1, time.Unix(1000, 0))
+		if w.mayBeClosing() {
+			t.Errorf("%+v: still closing after a new frame", c)
+		}
+	}
+}
+
+// TestStopCutsReconnectShort needs GStreamer: Stop flushes a source that is
+// stuck in a reconnect, which is what ends pipewiresrc's wait.
+func TestStopCutsReconnectShort(t *testing.T) {
+	p, err := startScreenPipeline("videotestsrc is-live=true name=src ! identity name=enc ! appsink name=out sync=false max-buffers=1 drop=true", false)
+	if err != nil {
+		t.Skip(err)
+	}
+	p.watch.reconnect.Lock()
+	done := make(chan struct{})
+	go func() { p.Stop(); close(done) }()
+	defer func() { p.watch.reconnect.Unlock(); <-done }()
+	for deadline := time.Now().Add(3 * time.Second); time.Now().Before(deadline); {
+		sample := gstAppSinkTryPullSample(p.sink, uint64(300*time.Millisecond))
+		if sample == 0 {
+			return
+		}
+		gstMiniObjectUnref(sample)
+	}
+	t.Error("the source was not flushed")
+}
+
+// TestResizeInSharedMemory needs GStreamer and a VA postproc. As with
+// pipewiresrc, no allocation query follows the format change.
+func TestResizeInSharedMemory(t *testing.T) {
+	pp, _, ok := vaElements("h264")
+	if !ok {
+		t.Skip("no VA postproc")
+	}
+	p, err := startScreenPipeline("videotestsrc is-live=true ! capsfilter name=cf caps=video/x-raw,format=BGRx,framerate=30/1,width=640,height=360 ! "+
+		"identity name=src ! "+pp+" ! video/x-raw(memory:VAMemory),format=NV12,width=320,height=180 ! identity name=enc ! "+
+		"appsink name=out sync=false max-buffers=1", false)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer p.Stop()
+	if _, err := p.Pull(); err != nil {
+		t.Fatal(err)
+	}
+	cf := gstBinGetByName(p.pipe, "cf")
+	defer gstObjectUnref(cf)
+	gstUtilSetObjectArg(p.watch.src, "drop-allocation", "true")
+	gstUtilSetObjectArg(cf, "caps", "video/x-raw,format=BGRx,framerate=30/1,width=600,height=340")
+	for i := range 15 {
+		sample := gstAppSinkTryPullSample(p.sink, uint64(2*time.Second))
+		if sample == 0 {
+			t.Fatalf("no frame %d after the resize, errors: %q", i, busErrors(p.pipe))
+		}
+		gstMiniObjectUnref(sample)
+	}
+}
+
 var finalized sync.Map // GObject -> struct{}, filled by the weak ref callback
 
 var finalizedCallback = sync.OnceValue(func() uintptr {
@@ -471,14 +784,21 @@ func watchFinalize(t *testing.T, object uintptr) func() bool {
 
 const pictures = "videotestsrc is-live=true name=src ! identity name=enc ! appsink name=out sync=false max-buffers=1 drop=true"
 
-// What a stopped pipeline keeps, threads and GPU memory included, stays until
-// the helper exits.
+func openFiles(t *testing.T) int {
+	t.Helper()
+	fds, err := os.ReadDir("/proc/self/fd")
+	if err != nil {
+		t.Skip(err)
+	}
+	return len(fds)
+}
+
+// TestStopReleasesPipeline needs GStreamer: after Stop, or a refused start,
+// nothing of a pipeline stays behind.
 func TestStopReleasesPipeline(t *testing.T) {
-	needElements(t, "videotestsrc", "appsink")
-	for name, start := range map[string]func() (*gstPipeline, error){
-		"plain":  func() (*gstPipeline, error) { return startGstPipeline(pictures) },
-		"screen": func() (*gstPipeline, error) { return startScreenPipeline(pictures, false) },
-	} {
+	needElements(t, "videotestsrc", "appsink", "filesrc")
+	cycle := func(t *testing.T, start func() (*gstPipeline, error), check bool) {
+		t.Helper()
 		p, err := start()
 		if err != nil {
 			t.Fatal(err)
@@ -486,20 +806,57 @@ func TestStopReleasesPipeline(t *testing.T) {
 		if _, err := p.Pull(); err != nil {
 			t.Fatal(err)
 		}
-		bus := gstElementGetBus(p.pipe)
-		freed := map[string]func() bool{"bus": watchFinalize(t, bus), "pipeline": watchFinalize(t, p.pipe),
-			"encoder": watchFinalize(t, p.enc), "sink": watchFinalize(t, p.sink)}
-		gstObjectUnref(bus)
-		if p.watch != nil {
-			freed["source"] = watchFinalize(t, p.watch.src)
-			freed["source pad"] = watchFinalize(t, p.watch.pad)
-		}
-		p.Stop()
-		for object, done := range freed {
-			if !done() {
-				t.Errorf("%s: %s still referenced after Stop", name, object)
+		freed := map[string]func() bool{}
+		if check {
+			bus := gstElementGetBus(p.pipe)
+			freed["bus"] = watchFinalize(t, bus)
+			gstObjectUnref(bus)
+			freed["pipeline"] = watchFinalize(t, p.pipe)
+			freed["encoder"] = watchFinalize(t, p.enc)
+			freed["sink"] = watchFinalize(t, p.sink)
+			if p.watch != nil {
+				freed["source"] = watchFinalize(t, p.watch.src)
+				freed["source pad"] = watchFinalize(t, p.watch.pad)
 			}
 		}
+		p.Stop()
+		for name, done := range freed {
+			if !done() {
+				t.Errorf("%s still referenced after Stop", name)
+			}
+		}
+	}
+	for name, start := range map[string]func() (*gstPipeline, error){
+		"plain":  func() (*gstPipeline, error) { return startGstPipeline(pictures) },
+		"screen": func() (*gstPipeline, error) { return startScreenPipeline(pictures, false) },
+		"refused": func() (*gstPipeline, error) {
+			p, err := startScreenPipeline("filesrc location=/nonexistent/none name=src ! identity name=enc ! appsink name=out", false)
+			if err == nil {
+				return p, nil
+			}
+			return startGstPipeline(pictures)
+		},
+		"no encoder": func() (*gstPipeline, error) {
+			if p, err := startGstPipeline("videotestsrc ! appsink name=out"); err == nil {
+				return p, nil
+			}
+			return startGstPipeline(pictures)
+		},
+	} {
+		t.Run(name, func(t *testing.T) {
+			cycle(t, start, true)
+			goroutines, files := runtime.NumGoroutine(), openFiles(t)
+			for range 20 {
+				cycle(t, start, false)
+			}
+			// Goroutines of earlier tests may still be ending, so only growth counts.
+			if got := runtime.NumGoroutine(); got > goroutines+2 {
+				t.Errorf("%d goroutines after 20 more casts, %d before", got, goroutines)
+			}
+			if got := openFiles(t); got > files+4 {
+				t.Errorf("%d open files after 20 more casts, %d before", got, files)
+			}
+		})
 	}
 }
 

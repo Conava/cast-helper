@@ -132,7 +132,7 @@ func probeVideo(file string) (videoInfo, error) {
 	first := videos.data
 	v.width, v.height = int(discovererVideoWidth(first)), int(discovererVideoHeight(first))
 	if caps := discovererStreamCaps(first); caps != 0 {
-		v.codec = cString(gstStructureGetName(gstCapsGetStructure(caps, 0)))
+		v.codec = goString(gstStructureGetName(gstCapsGetStructure(caps, 0)))
 		gstMiniObjectUnref(caps)
 	}
 	if audios := discovererAudioStreams(info); audios != nil {
@@ -302,14 +302,3 @@ func cacheDir() (string, error) {
 }
 
 type gList struct{ data, next, prev uintptr }
-
-func cString(p *byte) string {
-	if p == nil {
-		return ""
-	}
-	n := 0
-	for *(*byte)(unsafe.Add(unsafe.Pointer(p), n)) != 0 {
-		n++
-	}
-	return strings.Clone(string(unsafe.Slice(p, n)))
-}

@@ -58,6 +58,8 @@ Tests that run OpenGL pipelines do so in a child process (`inGLChild`), because 
 
 ## Shipping
 
-- Commits: `cast-helper: short lowercase summary`, or `ci:` and `repo:` for everything else.
+- Commits: Conventional Commits, `kind(area): short what and why`, for example `fix(photos): advance slideshows made of links, which stuck on the first photo`. Someone who has never seen the code should understand what changed.
+  - A breaking change gets a `!` after `kind(area)` and is explained in a `BREAKING CHANGE:` footer.
+  - Add a description only when something important doesn't fit in the subject, and keep it to a few plain sentences.
 - Releases: `./release X.Y.Z` sets `const version`, runs the checks above, commits, tags and pushes `master` and the tag atomically. It refuses off `master`, with a dirty tree, behind or ahead of origin, or for an existing tag, and restores `main.go` when a check fails. The result is a `vX.Y.Z` tag that matches `const version` in `main.go`. CI then builds `cast-helper-x86_64`, `cast-helper-aarch64` and `SHA256SUMS` and publishes the release. The asset names follow `uname -m`, because the install commands and the updater of the Cast plugin download them by that name. `nix/package.nix` reads its version from `main.go`. After a `go.mod` change, update `vendorHash` in `nix/package.nix` too.
 - AUR: after a release, `cast-helper` and `cast-helper-bin` are bumped to it. `cast-helper-git` builds `master` and needs nothing.

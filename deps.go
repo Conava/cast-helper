@@ -347,6 +347,20 @@ func missingFor(distro, feature string) (missing []depState) {
 	return missing
 }
 
+// needPackage is need narrowed to one of a feature's packages.
+func needPackage(feature, id string) error {
+	distro := distroFamily()
+	is := func(d depState) bool { return d.ID == id }
+	if !slices.ContainsFunc(missingFor(distro, feature), is) {
+		return nil
+	}
+	rescan()
+	if !slices.ContainsFunc(missingFor(distro, feature), is) {
+		return nil
+	}
+	return &missingError{feature: feature, missing: []string{id}}
+}
+
 // dependencyReport is the answer to "check": every package with what it's
 // for, whether it's there, and its name on this distro.
 func dependencyReport() map[string]any { return reportFor(distroFamily()) }
@@ -383,7 +397,7 @@ func reportFor(distro string) map[string]any {
 	// missing (required only) keeps the setup view working as before.
 	report := map[string]any{"event": "check", "protocol": protocolVersion, "distro": distro, "deps": deps, "missing": missing}
 	if encoder != "" {
-		report["encoder"] = encoder // 7: what mirroring uses
+		report["encoder"] = encoder // 8: what mirroring uses
 	}
 	return report
 }

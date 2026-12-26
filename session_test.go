@@ -112,15 +112,16 @@ func TestVideoOfferUsesFittedSize(t *testing.T) {
 func TestVideoPipelineBorders(t *testing.T) {
 	p := &portalSession{}
 	s := newSession(nil, device{}, castOptions{})
-	letterboxed := "add-borders=true ! video/x-raw(memory:VAMemory),format=BGRx,"
-	if got := s.videoPipeline(p, "h264"); !strings.Contains(got, letterboxed) {
+	// Borders are only black on an RGB surface; which RGB format depends on the GPU.
+	letterboxed := regexp.MustCompile(`add-borders=true ! video/x-raw\(memory:VAMemory\),format=(BGRx|BGRA),width=1920,height=1080,`)
+	if got := s.videoPipeline(p, "h264"); !letterboxed.MatchString(got) {
 		t.Errorf("unknown screen size should letterbox on an RGB surface: %s", got)
 	}
 	s.fitToScreen(1536, 960, sourceMonitor)
 	for _, st := range []uint32{0, sourceMonitor} {
 		p.sourceType = st
 		got := s.videoPipeline(p, "h264")
-		if strings.Contains(got, "add-borders=true") || strings.Contains(got, "BGRx") ||
+		if strings.Contains(got, "add-borders=true") || strings.Contains(got, "format=BGR") ||
 			!strings.Contains(got, "width=1728,height=1080") || !strings.Contains(got, fmt.Sprintf("bitrate=%d", s.kbps)) {
 			t.Errorf("monitor pipeline (source type %d) = %s", st, got)
 		}
@@ -128,8 +129,207 @@ func TestVideoPipelineBorders(t *testing.T) {
 	w := newSession(nil, device{}, castOptions{})
 	p.sourceType = sourceWindow
 	w.fitToScreen(1901, 2076, p.sourceType)
-	if got := w.videoPipeline(p, "h264"); !strings.Contains(got, letterboxed+"width=1920,height=1080") {
+	if got := w.videoPipeline(p, "h264"); !letterboxed.MatchString(got) {
 		t.Errorf("window pipeline should letterbox into the whole box: %s", got)
+	}
+}
+
+// gst_parse_launch fails on a property the element doesn't have, and Debian 13
+// and Ubuntu 24.04 ship PipeWire 1.4 and 1.0.
+func TestPipeWireSourcesSuitOldPipeWire(t *testing.T) {
+	video := newSession(nil, device{}, castOptions{}).videoPipeline(&portalSession{}, "h264")
+	// name=src attaches startScreenPipeline's sourceWatch.
+	if !strings.HasPrefix(video, "pipewiresrc name=src ") {
+		t.Errorf("video pipeline = %s", video)
+	}
+	inPipeWire1_0 := []string{"name", "fd", "path", "do-timestamp", "keepalive-time", "stream-properties"}
+	nvenc := videoEncoder{codec: "h264", element: "nvh264enc", format: "NV12", glMemory: true, live: "gop-size=%d bitrate=%d"}
+	for name, desc := range map[string]string{
+		"video": video, "audio both": audioPipelineFor("both"), "audio tv": audioPipelineFor("tv"),
+		"OpenGL way": screenPipeline(nvenc, wayGL, 0, 0, screenFormat{1280, 720, 30, 4000}),
+		"copy way":   screenPipeline(testX264, wayCopy, 0, 0, screenFormat{1280, 720, 30, 4000}),
+	} {
+		src, _, _ := strings.Cut(desc, " ! ")
+		fields := strings.Fields(src)
+		if fields[0] != "pipewiresrc" {
+			t.Errorf("%s: source = %s", name, src)
+			continue
+		}
+		for _, f := range fields[1:] {
+			if prop, _, _ := strings.Cut(f, "="); !slices.Contains(inPipeWire1_0, prop) {
+				t.Errorf("%s: %s may be missing from the pipewiresrc of PipeWire 1.0", name, prop)
+			}
+		}
+	}
+}
+
+func TestStreamSourceType(t *testing.T) {
+	props := map[string]dbus.Variant{"source_type": dbus.MakeVariant(uint32(2))}
+	if got := streamSourceType([]any{uint32(7), props}); got != 2 {
+		t.Errorf("got %d", got)
+	}
+	if got := streamSourceType([]any{uint32(7), map[string]dbus.Variant{}}); got != 0 {
+		t.Errorf("missing source_type: got %d", got)
+	}
+}
+
+func TestStreamSize(t *testing.T) {
+	props := map[string]dbus.Variant{"size": dbus.MakeVariant([]any{int32(1536), int32(960)})}
+	if w, h := streamSize([]any{uint32(7), props}); w != 1536 || h != 960 {
+		t.Errorf("got %dx%d", w, h)
+	}
+	if w, h := streamSize([]any{uint32(7), map[string]dbus.Variant{}}); w != 0 || h != 0 {
+		t.Errorf("missing size: got %dx%d", w, h)
+	}
+	if w, h := streamSize([]any{uint32(7)}); w != 0 || h != 0 {
+		t.Errorf("no properties: got %dx%d", w, h)
+	}
+}
+
+func TestUnlistedBGRx(t *testing.T) {
+	for _, c := range []struct {
+		name, caps, modifier string
+		ok                   bool
+	}{
+		{"iHD", `video/x-raw(memory:DMABuf), format=(string)DMA_DRM, drm-format=(string){ NV12:0x0100000000000002, AR24:0x0100000000000002, XB24:0x0100000000000002 }; video/x-raw, format=(string){ NV12, BGRA, BGRx }`, ":0x0100000000000002", true},
+		{"linear", `video/x-raw(memory:DMABuf), drm-format=(string){ NV12, AR24, XB24 }`, "", true},
+		{"radeonsi", `video/x-raw(memory:DMABuf), drm-format=(string){ NV12, AR24, XB24, XR24 }`, "", false},
+		{"no DMA-BUF", `video/x-raw, format=(string){ NV12, BGRA, BGRx }`, "", false},
+	} {
+		if modifier, ok := unlistedBGRx(c.caps); modifier != c.modifier || ok != c.ok {
+			t.Errorf("%s: got %q, %v", c.name, modifier, ok)
+		}
+	}
+}
+
+func TestRelabelBGRx(t *testing.T) {
+	desc := newSession(nil, device{}, castOptions{}).videoPipeline(&portalSession{}, "h264")
+	got := relabelBGRx(desc, ":0x0100000000000002")
+	want := "drm-format=XR24:0x0100000000000002,pixel-aspect-ratio=1/1 ! capssetter caps=video/x-raw,drm-format=AR24:0x0100000000000002 ! "
+	if strings.Contains(got, captureCaps) || !strings.Contains(got, want) {
+		t.Errorf("pipeline = %s", got)
+	}
+}
+
+func TestLacksVABGRx(t *testing.T) {
+	const dmabuf = `video/x-raw(memory:DMABuf), drm-format=(string){ NV12, AR24, XB24 }; video/x-raw, format=(string){ NV12, BGRA, BGRx }`
+	for _, c := range []struct {
+		name, caps string
+		want       bool
+	}{
+		{"not listed for VAMemory", `video/x-raw(memory:VAMemory), width=(int)[ 1, 16384 ], format=(string){ NV12, RGBA, BGRA, RGBx }; ` + dmabuf, true},
+		{"listed for VAMemory", `video/x-raw(memory:VAMemory), width=(int)[ 1, 16384 ], format=(string){ NV12, BGRA, BGRx }; ` + dmabuf, false},
+		{"listed in a later VAMemory structure", `video/x-raw(memory:VAMemory), format=(string)NV12; video/x-raw(memory:VAMemory), format=(string)BGRx`, false},
+		{"no VAMemory caps", dmabuf, false},
+		{"no element", "", false},
+	} {
+		if got := lacksVABGRx(c.caps); got != c.want {
+			t.Errorf("%s: got %v", c.name, got)
+		}
+	}
+}
+
+func TestRetryRelabelled(t *testing.T) {
+	refused := errors.New("pipeline refused to start: stream error: no more input formats; Internal data stream error.")
+	second := errors.New("pipeline refused to start: second")
+	desc := newSession(nil, device{}, castOptions{}).videoPipeline(&portalSession{}, "h264")
+	for _, c := range []struct {
+		name                 string
+		first                error
+		unlisted, capssetter bool
+		retryErr             error
+		retried              bool
+		code                 string
+		causes               []error
+	}{
+		{"GPU that lists BGRx", refused, false, true, nil, false, "pipelineFailed", []error{refused}},
+		{"parse error", errors.New(`parse: no element "vah264enc"`), true, true, nil, false, "pipelineFailed", nil},
+		{"dead portal stream", errors.New("pipeline refused to start: stream error: target not found"), true, true, nil, false, "pipelineFailed", nil},
+		{"failure without a reason", errors.New("pipeline refused to start"), true, false, nil, false, "pipelineFailed", nil},
+		{"no capssetter", refused, true, false, nil, false, "missingDependency", nil},
+		{"retry works", refused, true, true, nil, true, "", nil},
+		{"retry fails too", refused, true, true, second, true, "pipelineFailed", []error{refused, second}},
+	} {
+		var started []string
+		p, code, err := retryRelabelled(c.first, desc, ":0x1", c.unlisted, c.capssetter, func(d string) (*gstPipeline, error) {
+			started = append(started, d)
+			if c.retryErr != nil {
+				return nil, c.retryErr
+			}
+			return &gstPipeline{}, nil
+		})
+		var want []string
+		if c.retried {
+			want = []string{relabelBGRx(desc, ":0x1")}
+		}
+		if !slices.Equal(started, want) || code != c.code || (p != nil) != (c.code == "") || (err == nil) != (c.code == "") {
+			t.Errorf("%s: started %d, pipeline %v, code %q, err %v", c.name, len(started), p != nil, code, err)
+		}
+		for _, cause := range c.causes {
+			if !errors.Is(err, cause) {
+				t.Errorf("%s: %v lost %v", c.name, err, cause)
+			}
+		}
+		var missing *missingError
+		switch {
+		case c.code == "missingDependency":
+			if !errors.As(err, &missing) || !slices.Equal(missing.missing, []string{"gst-plugins-good"}) {
+				t.Errorf("%s: err %v", c.name, err)
+			}
+		case c.code == "pipelineFailed" && c.causes == nil:
+			if err != c.first {
+				t.Errorf("%s: err %v, want the first one unchanged", c.name, err)
+			}
+		}
+	}
+}
+
+func TestAudioDefaultsToTheTV(t *testing.T) {
+	for given, want := range map[string]string{"": "tv", "tv": "tv", "both": "both", "local": "local", "TV": "tv"} {
+		if got := newSession(nil, device{}, castOptions{Audio: given}).opts.Audio; got != want {
+			t.Errorf("audio %q became %q, want %q", given, got, want)
+		}
+	}
+}
+
+func TestOldPipeWire(t *testing.T) {
+	for version, old := range map[string]bool{"0.3.65": true, "1.0.5": true, "1.2.7": true, "1.4.2": true,
+		"1.5.85": true, "1.6": false, "1.6.0": false, "1.6.12": false, "1.10.0": false, "2.0.0": false,
+		"": false, "1": false, "unknown": false} {
+		if got := olderThanFullSupport(version); got != old {
+			t.Errorf("olderThanFullSupport(%q) = %v, want %v", version, got, old)
+		}
+	}
+}
+
+// A video pipeline that fails on a PipeWire older than 1.6 says so in the event.
+func TestVideoErrorNamesOldPipeWire(t *testing.T) {
+	cause := errors.New("Internal data stream error.")
+	got := errorEvent("pipelineFailed", videoError(cause, "1.0.5"))
+	want := map[string]any{"event": "error", "code": "pipelineFailed", "pipewire": "1.0.5",
+		"detail": "Internal data stream error. (PipeWire 1.0.5 can cause this, 1.6 or newer is fully supported)"}
+	if !reflect.DeepEqual(got, want) {
+		t.Errorf("got %v, want %v", got, want)
+	}
+	if !errors.Is(videoError(cause, "1.0.5"), cause) {
+		t.Error("the cause is lost")
+	}
+	for _, version := range []string{"1.6.0", ""} {
+		got := errorEvent("pipelineFailed", videoError(cause, version))
+		want := map[string]any{"event": "error", "code": "pipelineFailed", "detail": cause.Error()}
+		if !reflect.DeepEqual(got, want) {
+			t.Errorf("version %q: got %v, want %v", version, got, want)
+		}
+	}
+}
+
+// TestPipeWireVersion needs GStreamer and the PipeWire plugin.
+func TestPipeWireVersion(t *testing.T) {
+	if !hasElement("pipewiresrc") {
+		t.Skip("no pipewiresrc")
+	}
+	if got := pipewireVersion(); !regexp.MustCompile(`^\d+\.\d+\.\d+`).MatchString(got) {
+		t.Errorf("version = %q", got)
 	}
 }
 
@@ -137,7 +337,7 @@ func TestVideoPipelineBorders(t *testing.T) {
 // element names depend on the machine.
 func TestVideoPipelineVAAPI(t *testing.T) {
 	const (
-		head = "pipewiresrc name=src fd=0 path=7 do-timestamp=true keepalive-time={keepalive} provide-clock=false ! " +
+		head = "pipewiresrc name=src fd=0 path=7 do-timestamp=true keepalive-time={keepalive} ! " +
 			"video/x-raw(ANY),pixel-aspect-ratio=1/1 ! "
 		screenRaw = "video/x-raw(memory:VAMemory),format=NV12,width=1728,height=1080,pixel-aspect-ratio=1/1"
 		screen    = "{postproc} disable-passthrough=true add-borders=false ! " + screenRaw
@@ -149,7 +349,7 @@ func TestVideoPipelineVAAPI(t *testing.T) {
 			"{encoder} name=enc aud=true b-frames=0 key-int-max={gop} rate-control=cbr bitrate={kbps} target-usage=4 ! "
 		h264 = "video/x-h264,profile=main ! h264parse config-interval=-1 ! video/x-h264,stream-format=byte-stream,alignment=au ! "
 		hevc = "video/x-h265,profile=main ! h265parse config-interval=-1 ! video/x-h265,stream-format=byte-stream,alignment=au ! "
-		sink = "appsink name=out sync=false max-buffers=4"
+		sink = "appsink name=out sync=false async=false max-buffers=4"
 	)
 	for _, tc := range []struct {
 		codec                     string
@@ -183,40 +383,6 @@ func TestVideoPipelineVAAPI(t *testing.T) {
 				t.Errorf("pipeline =\n%s\nwant\n%s", got, want)
 			}
 		})
-	}
-}
-
-// A renegotiation restarts PipeWire's clock, and a pipeline running on it
-// stalls; see startScreenPipeline.
-func TestVideoPipelineAvoidsPipeWireClock(t *testing.T) {
-	s := newSession(nil, device{}, castOptions{})
-	// name=src attaches startScreenPipeline's sourceWatch.
-	if got := s.videoPipeline(&portalSession{}, "h264"); !strings.Contains(got, "pipewiresrc name=src ") ||
-		!strings.Contains(got, "provide-clock=false") {
-		t.Errorf("pipeline = %s", got)
-	}
-}
-
-func TestStreamSourceType(t *testing.T) {
-	props := map[string]dbus.Variant{"source_type": dbus.MakeVariant(uint32(2))}
-	if got := streamSourceType([]any{uint32(7), props}); got != 2 {
-		t.Errorf("got %d", got)
-	}
-	if got := streamSourceType([]any{uint32(7), map[string]dbus.Variant{}}); got != 0 {
-		t.Errorf("missing source_type: got %d", got)
-	}
-}
-
-func TestStreamSize(t *testing.T) {
-	props := map[string]dbus.Variant{"size": dbus.MakeVariant([]any{int32(1536), int32(960)})}
-	if w, h := streamSize([]any{uint32(7), props}); w != 1536 || h != 960 {
-		t.Errorf("got %dx%d", w, h)
-	}
-	if w, h := streamSize([]any{uint32(7), map[string]dbus.Variant{}}); w != 0 || h != 0 {
-		t.Errorf("missing size: got %dx%d", w, h)
-	}
-	if w, h := streamSize([]any{uint32(7)}); w != 0 || h != 0 {
-		t.Errorf("no properties: got %dx%d", w, h)
 	}
 }
 
@@ -365,13 +531,14 @@ func errText(err error) string {
 type started struct {
 	desc    string
 	bounded bool
+	reopens bool // a source that fails on a resize can get a new connection
 }
 
 // failStarts records the pipelines instead of starting them. Each one fails.
 func failStarts(t *testing.T) *[]started {
 	all := new([]started)
-	set(t, &startScreenCast, func(desc string, bounded bool) (*gstPipeline, error) {
-		*all = append(*all, started{desc, bounded})
+	set(t, &startScreenCast, func(desc string, bounded bool, reopen func() (int, error)) (*gstPipeline, error) {
+		*all = append(*all, started{desc, bounded, reopen != nil})
 		return nil, fmt.Errorf("start %d failed", len(*all))
 	})
 	return all
@@ -387,11 +554,11 @@ func TestVAAPIStartsAsBefore(t *testing.T) {
 			t.Fatal(err)
 		}
 		portal := &portalSession{fd: os.Stdin, node: 7, sourceType: sourceType}
-		_, err := s.startScreen(t.Context(), portal, "hevc")
+		_, _, err := s.startScreen(t.Context(), portal, "hevc")
 		if errText(err) != "start 1 failed" {
 			t.Errorf("got %v, want the error as it is", err)
 		}
-		if want := []started{{s.videoPipeline(portal, "hevc"), sourceType == sourceWindow}}; !slices.Equal(*starts, want) {
+		if want := []started{{s.videoPipeline(portal, "hevc"), sourceType == sourceWindow, true}}; !slices.Equal(*starts, want) {
 			t.Errorf("started %v\nwant %v", *starts, want)
 		}
 	}
@@ -437,9 +604,9 @@ func secondWay(t *testing.T, sourceType uint32, width int) {
 	e := pickEncoders("h264")[0]
 	format := screenFormat{width, 1080, 60, 8000}
 	bounded := sourceType == sourceWindow
-	want := []started{{screenPipeline(e, ways[0], first.Fd(), 7, format), bounded}}
-	_, err := s.startScreen(s.ctx, portal, "h264")
-	want = append(want, started{screenPipeline(e, ways[1], portal.fd.Fd(), 7, format), bounded})
+	want := []started{{screenPipeline(e, ways[0], first.Fd(), 7, format), bounded, true}}
+	_, _, err := s.startScreen(s.ctx, portal, "h264")
+	want = append(want, started{screenPipeline(e, ways[1], portal.fd.Fd(), 7, format), bounded, true})
 	if !slices.Equal(*starts, want) {
 		t.Errorf("started %v\nwant %v", *starts, want)
 	}
@@ -506,7 +673,7 @@ func TestShareThatEndsDuringTheStart(t *testing.T) {
 			}()
 			ctx, started := untilClosed(s.ctx, portal.closed, window, nil)
 			defer started()
-			if _, err := s.startScreen(ctx, portal, "h264"); !errors.Is(err, context.Canceled) {
+			if _, _, err := s.startScreen(ctx, portal, "h264"); !errors.Is(err, context.Canceled) {
 				t.Errorf("got %v", err)
 			}
 			if took := time.Since(ended); took > time.Second {

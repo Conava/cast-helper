@@ -78,7 +78,7 @@ func TestChooseEncoders(t *testing.T) {
 // most machines, CI included, can't run them.
 func TestScreenPipelineNVENC(t *testing.T) {
 	const (
-		src     = "pipewiresrc name=src fd=5 path=7 do-timestamp=true keepalive-time={keepalive} provide-clock=false ! "
+		src     = "pipewiresrc name=src fd=5 path=7 do-timestamp=true keepalive-time={keepalive} ! "
 		size    = "width=1920,height=1080,pixel-aspect-ratio=1/1"
 		glRaw   = "video/x-raw(memory:GLMemory),format=NV12,colorimetry=bt709," + size
 		copyRaw = "video/x-raw,format=NV12,colorimetry=bt709," + size
@@ -91,7 +91,7 @@ func TestScreenPipelineNVENC(t *testing.T) {
 		old24  = " name=enc preset=p4 tune=low-latency rate-control=cbr zero-reorder-delay=true aud=true repeat-sequence-header=true gop-size={gop} bitrate=12000"
 		h264   = " ! video/x-h264,profile=main ! h264parse config-interval=-1 ! video/x-h264,stream-format=byte-stream,alignment=au"
 		hevc   = " ! video/x-h265,profile=main ! h265parse config-interval=-1 ! video/x-h265,stream-format=byte-stream,alignment=au"
-		sink   = " ! appsink name=out sync=false max-buffers=4"
+		sink   = " ! appsink name=out sync=false async=false max-buffers=4"
 	)
 	for _, c := range []struct {
 		minor uint32
@@ -130,7 +130,7 @@ func TestScreenPipelineNVENC(t *testing.T) {
 
 func TestScreenPipelineCPU(t *testing.T) {
 	const (
-		src  = "pipewiresrc name=src fd=5 path=7 do-timestamp=true keepalive-time=17 provide-clock=false ! "
+		src  = "pipewiresrc name=src fd=5 path=7 do-timestamp=true keepalive-time=17 ! "
 		size = "width=1920,height=1080,pixel-aspect-ratio=1/1"
 		gl   = "video/x-raw(ANY),pixel-aspect-ratio=1/1 ! glupload ! glcolorconvert ! {shader} ! video/x-raw(memory:GLMemory)," + size +
 			" ! glcolorconvert ! video/x-raw(memory:GLMemory),format={format},colorimetry=bt709," + size + " ! gldownload ! "
@@ -139,7 +139,7 @@ func TestScreenPipelineCPU(t *testing.T) {
 		rate   = raw + " ! videorate skip-to-first=true ! " + raw +
 			",framerate=60/1 ! queue max-size-buffers=1 max-size-bytes=0 max-size-time=0 leaky=downstream ! "
 		out = " ! video/x-h264,profile=main ! h264parse config-interval=-1 ! video/x-h264,stream-format=byte-stream,alignment=au" +
-			" ! appsink name=out sync=false max-buffers=4"
+			" ! appsink name=out sync=false async=false max-buffers=4"
 	)
 	for _, c := range []struct{ element, format, properties string }{
 		{"x264enc", "NV12", "speed-preset=superfast tune=zerolatency threads={threads} vbv-buf-capacity=200 key-int-max=120 bitrate=18000"},
@@ -604,7 +604,7 @@ func cpuMirrors(t *testing.T, element string) {
 	set(t, &encoderTests, map[string]error{})
 	set(t, &rescan, func() {})
 	logged := captureLog(t)
-	set(t, &startScreenCast, func(desc string, bounded bool) (*gstPipeline, error) {
+	set(t, &startScreenCast, func(desc string, bounded bool, _ func() (int, error)) (*gstPipeline, error) {
 		desc = regexp.MustCompile(`^pipewiresrc .*? ! `).ReplaceAllString(desc,
 			"videotestsrc is-live=true pattern=zone-plate kx=30 ky=20 kt=3 kx2=40 ky2=60 ! video/x-raw,format=BGRx,width=800,height=600,framerate=144/1 ! identity name=src ! ")
 		// A dropped frame would leave its share of the bitrate to the next one.
@@ -616,7 +616,7 @@ func cpuMirrors(t *testing.T, element string) {
 	if _, err := s.videoCodecs(t.Context()); err != nil {
 		t.Fatal(err)
 	}
-	p, err := s.startScreen(t.Context(), &portalSession{fd: os.Stdin, sourceType: sourceWindow}, "h264")
+	p, _, err := s.startScreen(t.Context(), &portalSession{fd: os.Stdin, sourceType: sourceWindow}, "h264")
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -730,5 +730,46 @@ func TestAnyEncoderIsEnoughToMirror(t *testing.T) {
 				t.Errorf("VA-API %v (installed %v), NVENC %v, CPU %v, fake GPU %q: works %v, want %v", c.va, installed, c.nv, c.cpu, c.fake, got, c.want)
 			}
 		}
+	}
+}
+
+// A resize of a shared window reaches these ways too, where no allocation query
+// follows the change of the format either.
+func TestResizeWithoutVA(t *testing.T) { inGLChild(t, resizeWithoutVA) }
+
+func resizeWithoutVA(t *testing.T) {
+	needElements(t, "x264enc", "h264parse", "videoconvertscale", "glshader")
+	for _, way := range []captureWay{wayGL, wayCopy} {
+		t.Run(string(way), func(t *testing.T) {
+			p, err := startScreenPipeline("videotestsrc is-live=true ! capsfilter name=cf caps=video/x-raw,format=BGRx,framerate=30/1,width=640,height=360 ! "+
+				keptFrames+testX264.fromCapture(way, screenFormat{640, 360, 30, 2000})+keptFramesSink, false)
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer p.Stop()
+			p.watch.limitRate(30)
+			pull := func(what string) {
+				sample := gstAppSinkTryPullSample(p.sink, uint64(5*time.Second))
+				if sample == 0 {
+					t.Fatalf("no frame %s, errors: %q", what, busErrors(p.pipe))
+				}
+				gstMiniObjectUnref(sample)
+			}
+			pull("at the start")
+			cf := gstBinGetByName(p.pipe, "cf")
+			defer gstObjectUnref(cf)
+			gstUtilSetObjectArg(p.watch.src, "drop-allocation", "true")
+			for _, size := range []string{"600,height=340", "900,height=700", "320,height=200"} {
+				gstUtilSetObjectArg(cf, "caps", "video/x-raw,format=BGRx,framerate=30/1,width="+size)
+				for i := range 15 {
+					pull(fmt.Sprintf("%d after the resize to width=%s", i, size))
+				}
+			}
+			select {
+			case reason := <-p.failed:
+				t.Errorf("the pipeline failed: %s", reason)
+			default:
+			}
+		})
 	}
 }

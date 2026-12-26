@@ -60,6 +60,7 @@ type mediaSession struct {
 	working   bool  // the preparing goroutine runs
 	prep      sync.WaitGroup
 	srv       *server
+	video     *queueItem // what the YouTube app plays, nil in the media app
 	stopMpris func()
 	player    *Player
 }
@@ -99,6 +100,12 @@ type queueItem struct {
 	files    []string // temporary files to delete
 	err      error
 	code     string
+}
+
+// photo says whether the item stays on screen until the slideshow moves on. A
+// link's content type is only known once it is prepared. Called with mu held.
+func (it *queueItem) photo() bool {
+	return it.kind == "image" || strings.HasPrefix(it.media.contentType, "image/")
 }
 
 func newQueueItem(src queueSource) *queueItem {
@@ -301,28 +308,18 @@ func (m *mediaSession) run() (code string, err error) {
 	if !m.dev.has("chromecast") {
 		return "airplayNoMedia", errors.New("files and links play over Chromecast only")
 	}
-	youtube := len(m.items) == 1 && m.items[0].kind == "youtube"
+	undo.add(func() {
+		if m.srv != nil {
+			m.srv.close()
+		}
+	})
+	youtube := onlyYouTube(m.sources())
+	m.mu.Lock()
+	markYouTube(m.items, nil)
+	m.mu.Unlock()
 	if !youtube {
-		for _, it := range m.items {
-			if it.kind == "youtube" {
-				it.status, it.code, it.err = "failed", "youtubeInQueue", errors.New("YouTube links play alone")
-			}
-		}
-		needsServer := false
-		for _, it := range m.items {
-			needsServer = needsServer || (it.kind != "link" && it.kind != "youtube") || filepath.IsAbs(it.art)
-		}
-		if needsServer {
-			ip, err := sourceIP(m.dev.Host)
-			if err != nil {
-				return "deviceLost", err
-			}
-			srv, err := newServer(net.JoinHostPort(ip, strconv.Itoa(m.opts.Port)), m.dev.Host)
-			if err != nil {
-				return "portInUse", err
-			}
-			undo.add(srv.close)
-			m.srv = srv
+		if code, err := m.serveFiles(m.sources()); err != nil {
+			return code, err
 		}
 		// Start preparing while the device app launches.
 		m.prepareAhead()
@@ -336,43 +333,103 @@ func (m *mediaSession) run() (code string, err error) {
 	m.mu.Lock()
 	m.cast = cast
 	m.mu.Unlock()
-	app := defaultMediaAppID
-	if youtube {
-		app = youtubeAppID
+	var transport, sessionID string
+	undo.add(func() {
+		if sessionID != "" {
+			cast.send(platformID, nsReceiver, map[string]any{"type": "STOP", "sessionId": sessionID, "requestId": 2})
+			time.Sleep(200 * time.Millisecond)
+		}
+	})
+	// launch starts the app the queue needs, replacing the one that runs.
+	launch := func() (string, error) {
+		app := defaultMediaAppID
+		if youtube {
+			app = youtubeAppID
+		}
+		tr, sid, st, code, err := launchApp(m.ctx, cast, app, func() { m.setPhase("authorizing") })
+		if err != nil {
+			// The device may start the app after a stop; wait for it, so it can be closed.
+			if m.ctx.Err() != nil {
+				if raw, err := cast.await(context.Background(), nsReceiver, 2*time.Second, func(p []byte) bool { return appSession(p, app) != "" }); err == nil {
+					sessionID = appSession(raw, app)
+				}
+			}
+			return code, err
+		}
+		transport, sessionID = tr, sid
+		m.updateVolume(st)
+		m.mu.Lock()
+		m.transport = tr
+		m.mu.Unlock()
+		return "", nil
 	}
-	transport, sessionID, st, code, err := launchApp(m.ctx, cast, app, func() { m.setPhase("authorizing") })
-	if err != nil {
+	playYouTube := func() error {
+		m.mu.Lock()
+		m.st = playerStatus{follow: true}
+		m.subsOn, m.paused = false, false
+		m.video = m.items[m.index]
+		yt, _ := parseYouTube(m.video.source)
+		yt.start = max(yt.start, int(m.opts.StartAt))
+		m.opts.StartAt = 0
+		m.mu.Unlock()
+		if err := playOnYouTube(m.ctx, cast, transport, yt); err != nil {
+			return err
+		}
+		cast.send(transport, nsMedia, map[string]any{"type": "GET_STATUS", "requestId": 9})
+		return nil
+	}
+	if code, err := launch(); err != nil {
 		return stopped(code, err)
 	}
-	m.updateVolume(st)
-	undo.add(func() {
-		cast.send(platformID, nsReceiver, map[string]any{"type": "STOP", "sessionId": sessionID, "requestId": 2})
-		time.Sleep(200 * time.Millisecond)
-	})
 	m.mu.Lock()
-	m.transport = transport
 	m.requestID = 10
 	m.mu.Unlock()
 	m.stopMpris = m.startMpris()
 	undo.add(func() { m.stopMpris() })
 
 	if youtube {
-		m.mu.Lock()
-		m.items[0].status = "ready"
-		m.st.follow = true
-		m.mu.Unlock()
-		yt, _ := parseYouTube(m.items[0].source)
-		yt.start = max(yt.start, int(m.opts.StartAt))
-		if err := playOnYouTube(m.ctx, cast, transport, yt); err != nil {
+		if err := playYouTube(); err != nil {
 			return stopped("youtubeFailed", err)
 		}
-		cast.send(transport, nsMedia, map[string]any{"type": "GET_STATUS", "requestId": 9})
 	}
 
 	var pending *queueItem // an item waiting to be shown once it's prepared
 	var advance <-chan time.Time
 	var unreachable <-chan time.Time
+	var failCode string // why the cast has to end, with failErr
+	var failErr error
+	// switchApp replaces the running app; it reports false when that fails.
+	switchApp := func(toYouTube bool) bool {
+		youtube = toYouTube
+		advance, pending, unreachable = nil, nil, nil
+		m.mu.Lock()
+		m.st = playerStatus{}
+		if !youtube {
+			m.video = nil
+			markYouTube(m.items, nil)
+		}
+		m.mu.Unlock()
+		m.setPhase("starting")
+		code, err := launch()
+		failCode, failErr = code, err
+		return err == nil
+	}
 	show := func(i int) {
+		if youtube {
+			m.mu.Lock()
+			it, video := m.items[i], m.video
+			m.mu.Unlock()
+			switch {
+			case it == video:
+				return
+			case it.kind == "youtube":
+				// Not worth stopping the video for.
+				m.h.emitError("youtubeInQueue", errors.New("YouTube links play alone"))
+				return
+			case !switchApp(false):
+				return
+			}
+		}
 		advance = nil
 		m.mu.Lock()
 		if i != m.index {
@@ -380,7 +437,7 @@ func (m *mediaSession) run() (code string, err error) {
 		}
 		m.index = i
 		it := m.items[i]
-		status := it.status
+		status, photo := it.status, it.photo()
 		m.mu.Unlock()
 		debugf("showing %d of %d: %s (%s)", i+1, len(m.items), it.source, status)
 		m.prune()
@@ -391,11 +448,16 @@ func (m *mediaSession) run() (code string, err error) {
 			if m.srv != nil && it.kind != "link" && unreachable == nil && !m.srv.fetched.Load() {
 				unreachable = time.After(10 * time.Second)
 			}
-			if it.kind == "image" && m.autoAdvance() {
+			if photo && m.autoAdvance() {
 				advance = time.After(time.Duration(m.opts.Interval) * time.Second)
 			}
 		case "failed":
 			pending = nil
+			if m.allFailed() {
+				failCode, failErr = it.code, it.err
+				return
+			}
+			m.setPhase("casting") // nothing may follow the last item
 			m.h.emitError(it.code, it.err)
 			if len(m.items) > 1 {
 				advance = time.After(2 * time.Second)
@@ -410,6 +472,9 @@ func (m *mediaSession) run() (code string, err error) {
 	// step moves by delta, wrapping while the show repeats; it reports false at an end.
 	step := func(delta int) bool {
 		m.mu.Lock()
+		if youtube {
+			delta = m.pastYouTube(delta)
+		}
 		i := m.stepTo(delta)
 		m.mu.Unlock()
 		if i < 0 {
@@ -423,13 +488,14 @@ func (m *mediaSession) run() (code string, err error) {
 	ended := func() bool {
 		m.mu.Lock()
 		i := m.afterEnd()
-		photo := i == m.index && m.items[i].kind == "image"
+		photo := i == m.index && m.items[i].photo()
 		m.mu.Unlock()
 		if i < 0 {
 			return false
 		}
 		// A repeated photo stays on screen for another interval.
 		if photo {
+			advance = nil // it has fired, and an edit starts a new one
 			if m.autoAdvance() {
 				advance = time.After(time.Duration(m.opts.Interval) * time.Second)
 			}
@@ -441,15 +507,32 @@ func (m *mediaSession) run() (code string, err error) {
 	}
 	if !youtube {
 		show(m.index)
-		if len(m.items) == 1 && m.items[0].status == "failed" {
-			return m.items[0].code, m.items[0].err
-		}
 	}
 
+	var ticker *time.Ticker // updates the MPRIS position, only while it moves
+	var position <-chan time.Time
+	defer func() {
+		if ticker != nil {
+			ticker.Stop()
+		}
+	}()
 	for {
+		switch ticking := m.ticking(); {
+		case ticking && ticker == nil:
+			ticker = time.NewTicker(500 * time.Millisecond)
+			position = ticker.C
+		case !ticking && ticker != nil:
+			ticker.Stop()
+			ticker, position = nil, nil
+		}
+		if failErr != nil {
+			return stopped(failCode, failErr)
+		}
 		select {
 		case <-m.ctx.Done():
 			return "", nil
+		case <-position:
+			m.player.setPosition(m)
 		case <-unreachable:
 			unreachable = nil
 			if !m.srv.fetched.Load() {
@@ -458,9 +541,6 @@ func (m *mediaSession) run() (code string, err error) {
 		case it := <-m.ready:
 			if it != pending {
 				continue
-			}
-			if len(m.items) == 1 && m.items[0].status == "failed" {
-				return stopped(m.items[0].code, m.items[0].err)
 			}
 			if i := m.indexOf(it); i >= 0 {
 				show(i)
@@ -483,9 +563,42 @@ func (m *mediaSession) run() (code string, err error) {
 				if len(c.sources) == 0 {
 					continue
 				}
-				if m.edit(c.sources, c.Index) {
+				// A YouTube link alone plays in the YouTube app, everything
+				// else in the media app.
+				wantYouTube := onlyYouTube(c.sources)
+				if !wantYouTube {
+					if code, err := m.serveFiles(c.sources); err != nil {
+						m.h.emitError(code, err)
+						continue
+					}
+				}
+				changed := m.edit(c.sources, c.Index)
+				// A YouTube video that stays at index plays on, and the app is
+				// only replaced once something else is shown.
+				if wantYouTube {
+					switched := !youtube
+					if switched && !switchApp(true) {
+						continue
+					}
+					if switched || changed {
+						if err := playYouTube(); err != nil {
+							return stopped("youtubeFailed", err)
+						}
+					}
+				} else if changed {
+					if youtube && !switchApp(false) {
+						continue
+					}
 					show(m.index)
 					continue
+				}
+				// The photo on screen may have had no timer: it was alone, or
+				// the last. One that runs is left alone.
+				m.mu.Lock()
+				photo := m.items[m.index].photo()
+				m.mu.Unlock()
+				if advance == nil && pending == nil && photo && m.autoAdvance() {
+					advance = time.After(time.Duration(m.opts.Interval) * time.Second)
 				}
 				m.prune()
 				m.prepareAhead()
@@ -501,12 +614,13 @@ func (m *mediaSession) run() (code string, err error) {
 			case "slideshow":
 				m.mu.Lock()
 				m.opts.Interval, m.paused = c.Interval, false
-				cur := m.items[m.index]
+				photo := m.items[m.index].photo()
 				m.mu.Unlock()
 				advance = nil
-				if cur.kind == "image" && m.autoAdvance() {
+				if photo && m.autoAdvance() {
 					advance = time.After(time.Duration(c.Interval) * time.Second)
 				}
+				m.player.update(m)
 				m.h.emitState()
 			case "pause":
 				m.mu.Lock()
@@ -514,16 +628,18 @@ func (m *mediaSession) run() (code string, err error) {
 				m.mu.Unlock()
 				advance = nil
 				m.send("PAUSE", nil)
+				m.player.update(m)
 				m.h.emitState()
 			case "resume":
 				m.mu.Lock()
 				m.paused = false
-				cur := m.items[m.index]
+				photo := m.items[m.index].photo()
 				m.mu.Unlock()
 				m.send("PLAY", nil)
-				if cur.kind == "image" && m.autoAdvance() {
+				if photo && m.autoAdvance() {
 					advance = time.After(time.Duration(m.opts.Interval) * time.Second)
 				}
+				m.player.update(m)
 				m.h.emitState()
 			case "seek":
 				m.send("SEEK", map[string]any{"currentTime": max(c.Position, 0)})
@@ -553,13 +669,14 @@ func (m *mediaSession) run() (code string, err error) {
 				}
 				idle, err := m.st.update(msg.payload)
 				cur := m.items[m.index]
+				title, photo := cur.title, cur.photo()
 				m.mu.Unlock()
 				m.player.update(m)
 				if err != nil {
 					if len(m.items) == 1 {
 						return stopped("loadFailed", err)
 					}
-					m.h.emitError("loadFailed", fmt.Errorf("%s: %w", cur.title, err))
+					m.h.emitError("loadFailed", fmt.Errorf("%s: %w", title, err))
 					advance = time.After(2 * time.Second)
 					continue
 				}
@@ -568,7 +685,7 @@ func (m *mediaSession) run() (code string, err error) {
 					return "", nil // stopped on the device
 				case idle == "FINISHED" && youtube:
 					// The YouTube app idles between playlist videos.
-				case idle == "FINISHED" && cur.kind != "image":
+				case idle == "FINISHED" && !photo:
 					if !ended() {
 						if len(m.items) == 1 {
 							return "", nil
@@ -595,6 +712,82 @@ func (m *mediaSession) run() (code string, err error) {
 	}
 }
 
+func onlyYouTube(srcs []queueSource) bool {
+	return len(srcs) == 1 && newQueueItem(srcs[0]).kind == "youtube"
+}
+
+// appSession is the session id of appID in a receiver status, or "".
+func appSession(p []byte, appID string) string {
+	for _, a := range parseReceiverStatus(p).Status.Applications {
+		if a.AppID == appID && a.TransportID != "" {
+			return a.SessionID
+		}
+	}
+	return ""
+}
+
+// pastYouTube widens a step from the YouTube app past other YouTube links, which
+// a queue can't play. Called with mu held.
+func (m *mediaSession) pastYouTube(delta int) int {
+	n := len(m.items)
+	for k := 1; k < n; k++ {
+		if m.items[((m.index+k*delta)%n+n)%n].kind != "youtube" {
+			return k * delta
+		}
+	}
+	return delta
+}
+
+// markYouTube fails the YouTube links that share the queue with other items,
+// except the one playing; a link on its own needs no preparing.
+func markYouTube(items []*queueItem, playing *queueItem) {
+	for _, it := range items {
+		switch {
+		case it.kind != "youtube":
+		case len(items) == 1 || it == playing:
+			it.status, it.code, it.err = "ready", "", nil
+		default:
+			it.status, it.code, it.err = "failed", "youtubeInQueue", errors.New("YouTube links play alone")
+		}
+	}
+}
+
+// serveFiles starts the file server once the queue has something to serve: a
+// file, or a local cover.
+func (m *mediaSession) serveFiles(srcs []queueSource) (code string, err error) {
+	needed := slices.ContainsFunc(srcs, func(s queueSource) bool {
+		it := newQueueItem(s)
+		return it.kind != "link" && it.kind != "youtube" || filepath.IsAbs(it.art)
+	})
+	if !needed || m.srv != nil {
+		return "", nil
+	}
+	ip, err := sourceIP(m.dev.Host)
+	if err != nil {
+		return "deviceLost", err
+	}
+	srv, err := newServer(net.JoinHostPort(ip, strconv.Itoa(m.opts.Port)), m.dev.Host)
+	if err != nil {
+		return "portInUse", err
+	}
+	m.mu.Lock()
+	m.srv = srv
+	m.mu.Unlock()
+	return "", nil
+}
+
+func (m *mediaSession) server() *server {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	return m.srv
+}
+
+func (m *mediaSession) allFailed() bool {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	return !slices.ContainsFunc(m.items, func(it *queueItem) bool { return it.status != "failed" })
+}
+
 func (m *mediaSession) autoAdvance() bool {
 	m.mu.Lock()
 	defer m.mu.Unlock()
@@ -609,11 +802,14 @@ func (m *mediaSession) load(it *queueItem) {
 	m.loadReq = id
 	m.st = playerStatus{}
 	m.subsOn = it.media.subURL != ""
+	if !it.photo() {
+		m.paused = false // a video or song plays as soon as it is loaded
+	}
 	start := m.opts.StartAt
 	m.opts.StartAt = 0
-	c, tr := m.cast, m.transport
+	c, tr, media := m.cast, m.transport, it.media
 	m.mu.Unlock()
-	c.send(tr, nsMedia, loadRequest(it.media, id, start))
+	c.send(tr, nsMedia, loadRequest(media, id, start))
 }
 
 func requestIDOf(p []byte) int64 {
@@ -684,9 +880,9 @@ func (m *mediaSession) artURL(it *queueItem) string {
 	switch {
 	case isLink(it.art):
 		return it.art
-	case filepath.IsAbs(it.art) && m.srv != nil:
+	case filepath.IsAbs(it.art) && m.server() != nil:
 		if _, err := os.Stat(it.art); err == nil {
-			return m.srv.add(fmt.Sprintf("%p-art%s", it, path.Ext(it.art)), it.art, typeByExt(it.art))
+			return m.server().add(fmt.Sprintf("%p-art%s", it, path.Ext(it.art)), it.art, typeByExt(it.art))
 		}
 	}
 	return ""
@@ -734,7 +930,12 @@ func (m *mediaSession) afterEnd() int {
 		}
 		return m.index
 	}
-	return m.stepTo(1)
+	i := m.stepTo(1)
+	// A cast that started on items it can't play tries the earlier ones too.
+	if i < 0 && it.status == "failed" && m.loadReq == 0 {
+		i = slices.IndexFunc(m.items, func(it *queueItem) bool { return it.status != "failed" })
+	}
+	return i
 }
 
 // nextToPrepare picks the first waiting item in the look-ahead window.
@@ -825,6 +1026,7 @@ func (m *mediaSession) edit(srcs []queueSource, index int) bool {
 			it.files, it.status = nil, "waiting"
 		}
 	}
+	markYouTube(items, m.video)
 	m.items, m.index = items, index
 	return items[index] != cur
 }
@@ -849,8 +1051,11 @@ func (m *mediaSession) setItemProgress(it *queueItem) func(float64) {
 // any conversion the device needs.
 func (m *mediaSession) prepare(it *queueItem) error {
 	if it.kind == "link" {
-		it.media = mediaInfo{url: it.source, contentType: remoteType(m.ctx, it.source), title: it.title,
+		media := mediaInfo{url: it.source, contentType: remoteType(m.ctx, it.source), title: it.title,
 			artist: it.artist, album: it.album, coverURL: m.artURL(it)}
+		m.mu.Lock()
+		it.media = media
+		m.mu.Unlock()
 		return nil
 	}
 	if _, err := os.Stat(it.source); err != nil {
@@ -866,31 +1071,37 @@ func (m *mediaSession) prepare(it *queueItem) error {
 	if err != nil {
 		return err
 	}
-	it.media = mediaInfo{url: m.srv.add(fmt.Sprintf("%p%s", it, path.Ext(file)), file, ct), contentType: ct, title: it.title}
+	media := mediaInfo{url: m.srv.add(fmt.Sprintf("%p%s", it, path.Ext(file)), file, ct), contentType: ct, title: it.title}
+	// Only this goroutine writes these, but status reads them, so they are
+	// stored at the end under the lock.
+	title, artist, album := it.title, it.artist, it.album
 	if it.kind == "audio" {
 		song := probeSong(it.source)
 		if song.title != "" && !it.named {
-			it.title = song.title
+			title = song.title
 		}
-		it.artist = cmp.Or(it.artist, song.artist)
-		it.album = cmp.Or(it.album, song.album)
-		it.media.title, it.media.artist, it.media.album = it.title, it.artist, it.album
+		artist = cmp.Or(artist, song.artist)
+		album = cmp.Or(album, song.album)
+		media.title, media.artist, media.album = title, artist, album
 		switch cover := folderCover(it.source); {
 		case it.art != "":
-			it.media.coverURL = m.artURL(it)
+			media.coverURL = m.artURL(it)
 		case song.cover != nil:
-			it.media.coverURL = m.srv.addBytes(fmt.Sprintf("%p-cover", it), song.cover, song.coverType)
+			media.coverURL = m.srv.addBytes(fmt.Sprintf("%p-cover", it), song.cover, song.coverType)
 		case cover != "":
-			it.media.coverURL = m.srv.add(fmt.Sprintf("%p-cover%s", it, path.Ext(cover)), cover, typeByExt(cover))
+			media.coverURL = m.srv.add(fmt.Sprintf("%p-cover%s", it, path.Ext(cover)), cover, typeByExt(cover))
 		}
 	}
 	if it.kind == "video" {
 		if sub := sidecarSubtitle(it.source); sub != "" {
 			if vtt, err := loadSubtitle(sub); err == nil {
-				it.media.subURL, it.media.subLang = m.srv.addBytes(fmt.Sprintf("%p.vtt", it), vtt, "text/vtt"), "und"
+				media.subURL, media.subLang = m.srv.addBytes(fmt.Sprintf("%p.vtt", it), vtt, "text/vtt"), "und"
 			}
 		}
 	}
+	m.mu.Lock()
+	it.media, it.title, it.artist, it.album = media, title, artist, album
+	m.mu.Unlock()
 	return nil
 }
 
