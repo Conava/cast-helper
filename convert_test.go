@@ -3,6 +3,7 @@ package main
 import (
 	"bytes"
 	"context"
+	"errors"
 	"fmt"
 	"os"
 	"path/filepath"
@@ -11,6 +12,7 @@ import (
 	"strconv"
 	"strings"
 	"testing"
+	"time"
 )
 
 func TestNeedsConvert(t *testing.T) {
@@ -162,7 +164,7 @@ func TestConversionEncoder(t *testing.T) {
 			set(t, &convertCPU, func() []videoEncoder {
 				return chooseCPU(func(n string) bool { return slices.Contains(c.elements, n) })
 			})
-			e, err := conversionEncoder()
+			e, err := conversionEncoder(t.Context())
 			msg := ""
 			if err != nil {
 				msg = err.Error()
@@ -171,6 +173,20 @@ func TestConversionEncoder(t *testing.T) {
 				t.Errorf("got %q, tested %q, error %q", e.element, *tested, msg)
 			}
 		})
+	}
+}
+
+func TestCancelledConversionTestsNoFurtherEncoder(t *testing.T) {
+	fakeEncoders(t, "", "nvh265enc")
+	set(t, &convertCPU, func() []videoEncoder { return []videoEncoder{testX264} })
+	ctx, cancel := context.WithCancel(t.Context())
+	runs := 0
+	set(t, &testEncode, func(ctx context.Context, _ string, _ time.Duration) error { runs++; cancel(); return ctx.Err() })
+	if _, err := conversionEncoder(ctx); !errors.Is(err, context.Canceled) || runs != 1 {
+		t.Errorf("%v after %d tests", err, runs)
+	}
+	if tested, err := lastTest("nvh265enc"); tested {
+		t.Errorf("the cancelled test left a result: %v", err)
 	}
 }
 
@@ -320,7 +336,7 @@ func TestConvertFile(t *testing.T) {
 	}
 	got, err := probeVideo(out)
 	t.Logf("output: %+v %v, last progress %.2f", got, err, last)
-	e, _ := conversionEncoder()
+	e, _ := conversionEncoder(t.Context())
 	if _, codec := e.stream(); got.width*got.height > maxPixels || got.codec != codec || got.audio != v.audio {
 		t.Errorf("bad output %+v", got)
 	}

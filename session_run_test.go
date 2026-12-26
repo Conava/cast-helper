@@ -1,0 +1,245 @@
+package main
+
+import (
+	"bufio"
+	"context"
+	"crypto/ecdsa"
+	"crypto/elliptic"
+	"crypto/rand"
+	"crypto/tls"
+	"crypto/x509"
+	"encoding/binary"
+	"encoding/json"
+	"errors"
+	"io"
+	"math/big"
+	"net"
+	"os"
+	"slices"
+	"testing"
+	"time"
+)
+
+// fakeTV is a Cast receiver on localhost that accepts one H.264 stream.
+type fakeTV struct {
+	port int
+	cast chan *castConn // the connection of each cast that got its answer
+}
+
+func startFakeTV(t *testing.T) *fakeTV {
+	t.Helper()
+	key, err := ecdsa.GenerateKey(elliptic.P256(), rand.Reader)
+	if err != nil {
+		t.Fatal(err)
+	}
+	template := &x509.Certificate{SerialNumber: big.NewInt(1), NotAfter: time.Now().Add(time.Hour)}
+	cert, err := x509.CreateCertificate(rand.Reader, template, template, &key.PublicKey, key)
+	if err != nil {
+		t.Fatal(err)
+	}
+	ln, err := tls.Listen("tcp", "127.0.0.1:0", &tls.Config{Certificates: []tls.Certificate{{Certificate: [][]byte{cert}, PrivateKey: key}}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	udp, err := net.ListenUDP("udp", &net.UDPAddr{IP: net.IPv4(127, 0, 0, 1)})
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { ln.Close(); udp.Close() })
+	tv := &fakeTV{port: ln.Addr().(*net.TCPAddr).Port, cast: make(chan *castConn, 10)}
+	go func() {
+		for {
+			conn, err := ln.Accept()
+			if err != nil {
+				return
+			}
+			go tv.serve(conn, udp.LocalAddr().(*net.UDPAddr).Port)
+		}
+	}()
+	return tv
+}
+
+func (tv *fakeTV) serve(conn net.Conn, udpPort int) {
+	defer conn.Close()
+	c := &castConn{conn: conn}
+	r := bufio.NewReader(conn)
+	for {
+		var size uint32
+		if binary.Read(r, binary.BigEndian, &size) != nil {
+			return
+		}
+		body := make([]byte, size)
+		if _, err := io.ReadFull(r, body); err != nil {
+			return
+		}
+		m, _ := parseCastMessage(body)
+		switch typeOf(m.payload) {
+		case "LAUNCH":
+			c.send(senderID, nsReceiver, map[string]any{"type": "RECEIVER_STATUS", "status": map[string]any{
+				"applications": []any{map[string]any{"appId": mirroringAppID, "transportId": "t", "sessionId": "s"}}}})
+		case "GET_CAPABILITIES":
+			c.send(senderID, nsWebrtc, map[string]any{"type": "CAPABILITIES_RESPONSE"})
+		case "OFFER":
+			tv.cast <- c
+			c.send(senderID, nsWebrtc, map[string]any{"type": "ANSWER", "result": "ok",
+				"answer": map[string]any{"udpPort": udpPort, "sendIndexes": []int{1}}})
+		}
+	}
+}
+
+// castEvents is a helper with two TVs on tv, and the events it sends.
+func castEvents(t *testing.T, tv *fakeTV) (*helper, chan map[string]any) {
+	set(t, &vaEncoder, func() bool { return true }) // the packages for encoding are there
+	if err := need("mirroring"); err != nil {
+		t.Skip(err)
+	}
+	h, events := newHelper(), make(chan map[string]any, 1000)
+	h.clients[newClient(writerFunc(func(p []byte) {
+		var e map[string]any
+		json.Unmarshal(p, &e)
+		events <- e
+	}), nil)] = true
+	for _, id := range []string{"tv", "tv2"} {
+		h.devices[id] = device{ID: id, Name: id, Host: "127.0.0.1", Port: tv.port}
+	}
+	return h, events
+}
+
+// awaitState returns the error codes sent until the state of the cast fits.
+func awaitState(t *testing.T, events chan map[string]any, fits func(cast map[string]any) bool) (codes []string) {
+	t.Helper()
+	guard := time.After(20 * time.Second)
+	for {
+		select {
+		case e := <-events:
+			cast, _ := e["session"].(map[string]any)
+			switch {
+			case e["event"] == "error":
+				codes = append(codes, e["code"].(string))
+			case e["event"] == "state" && fits(cast):
+				return codes
+			}
+		case <-guard:
+			t.Fatalf("the cast never got there, errors: %v", codes)
+		}
+	}
+}
+
+func castOver(cast map[string]any) bool { return cast == nil }
+func casting(cast map[string]any) bool  { return cast["phase"] == "casting" }
+
+func TestSwitchDeviceWhileEncodersAreTested(t *testing.T) {
+	h, events := castEvents(t, &fakeTV{})
+	fakeEncoders(t, "", "nvh264enc", "nvh265enc", "x264enc")
+	testing, giveUp := make(chan struct{}, 10), make(chan struct{})
+	set(t, &testEncode, func(ctx context.Context, _ string, _ time.Duration) error {
+		testing <- struct{}{}
+		select {
+		case <-ctx.Done():
+			return ctx.Err()
+		case <-giveUp:
+			return errors.New("no picture")
+		}
+	})
+	t.Cleanup(func() { close(giveUp) })
+
+	h.start("tv", nil, func(d device) activeSession { return newSession(h, d, castOptions{}) })
+	<-testing
+	h.move("tv2")
+	codes := awaitState(t, events, func(cast map[string]any) bool { return cast["device"] == "tv2" })
+	<-testing
+	h.handle(command{Cmd: "stop"}, nil)
+	codes = append(codes, awaitState(t, events, castOver)...)
+	if len(codes) > 0 || len(testing) > 0 {
+		t.Errorf("errors %v and %d more tests after stopping", codes, len(testing))
+	}
+	if tested, err := lastTest("nvh265enc"); tested {
+		t.Errorf("the stopped test left a result: %v", err)
+	}
+}
+
+func TestHowACastEnds(t *testing.T) {
+	needElements(t, "videotestsrc", "x264enc", "h264parse")
+	const (
+		source    = "videotestsrc name=src is-live=true ! video/x-raw,format=NV12,width=320,height=180,framerate=30/1 ! "
+		encoded   = source + "x264enc name=enc tune=zerolatency aud=true ! h264parse config-interval=-1 ! video/x-h264,stream-format=byte-stream,alignment=au ! appsink name=out sync=false"
+		noPicture = source + "valve drop=true ! identity name=enc ! appsink name=out sync=false"
+	)
+	va, nv := []string{"vapostproc", "vah264enc"}, []string{"nvh264enc"}
+	closeApp := func(c *castConn, _ *gstPipeline) {
+		c.send(senderID, nsReceiver, map[string]any{"type": "RECEIVER_STATUS", "status": map[string]any{}})
+	}
+	disconnect := func(c *castConn, _ *gstPipeline) { c.conn.Close() }
+	encoderFails := func(_ *castConn, p *gstPipeline) { p.failed <- "encoder failed" }
+	streamEnds := func(_ *castConn, p *gstPipeline) { p.Stop() }
+
+	tv := startFakeTV(t)
+	h, events := castEvents(t, tv)
+	var remotes []*os.File
+	for range 20 {
+		f, err := os.Open(os.DevNull)
+		if err != nil {
+			t.Fatal(err)
+		}
+		t.Cleanup(func() { f.Close() })
+		remotes = append(remotes, f)
+	}
+	portal, _ := startFakePortal(t, remotes...)
+	t.Setenv("DBUS_SESSION_BUS_ADDRESS", portal.address)
+	t.Setenv("CAST_CAPTURE", "")
+
+	for _, c := range []struct {
+		name     string
+		encoders []string
+		pipeline string
+		starting func(*castConn, *gstPipeline) // happens during the start
+		running  func(*castConn, *gstPipeline) // happens once the TV gets a picture
+		code     string
+		forgets  bool // the results of the encoder tests
+	}{
+		{"VA-API, the app closes", va, encoded, nil, closeApp, "receiverStopped", false},
+		{"VA-API, the app closes during the start", va, encoded, closeApp, nil, "receiverStopped", false},
+		{"VA-API, the encoder fails", va, encoded, nil, encoderFails, "pipelineFailed", false},
+		{"NVENC, the app closes", nv, encoded, nil, closeApp, "receiverStopped", false},
+		{"NVENC, the app closes during the start", nv, noPicture, closeApp, nil, "receiverStopped", false},
+		{"NVENC, the TV disconnects during the start", nv, noPicture, disconnect, nil, "deviceLost", false},
+		{"NVENC, the encoder fails", nv, encoded, nil, encoderFails, "pipelineFailed", true},
+		{"NVENC, the stream ends", nv, encoded, nil, streamEnds, "pipelineFailed", true},
+	} {
+		t.Run(c.name, func(t *testing.T) {
+			fakeEncoders(t, "", c.encoders...)
+			encoderTests["another"] = nil
+			var conn *castConn
+			var pipeline *gstPipeline
+			starts := 0
+			set(t, &startScreenCast, func(string, bool) (*gstPipeline, error) {
+				p, err := startScreenPipeline(c.pipeline, false)
+				if starts++; starts == 1 {
+					conn, pipeline = <-tv.cast, p
+					if c.starting != nil {
+						c.starting(conn, p)
+					}
+				}
+				return p, err
+			})
+			h.start("tv", nil, func(d device) activeSession {
+				return newSession(h, d, castOptions{Audio: "local", Codec: "h264", Width: 320, Height: 180})
+			})
+			var codes []string
+			if c.running != nil {
+				codes = awaitState(t, events, func(cast map[string]any) bool { return casting(cast) || castOver(cast) })
+				c.running(conn, pipeline)
+			}
+			codes = append(codes, awaitState(t, events, castOver)...)
+			if want := []string{c.code}; !slices.Equal(codes, want) || starts != 1 {
+				t.Errorf("errors %v after %d starts, want %v after 1", codes, starts, want)
+			}
+			if kept, _ := lastTest("another"); kept == c.forgets {
+				t.Errorf("test results kept: %v", kept)
+			}
+		})
+	}
+	if n := gstUsers.Load(); n != 0 {
+		t.Errorf("%d pipelines still running", n)
+	}
+}

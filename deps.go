@@ -2,6 +2,7 @@ package main
 
 import (
 	"bufio"
+	"context"
 	"fmt"
 	"io"
 	"log"
@@ -294,7 +295,7 @@ func installMissing(all bool) error {
 func findMissing(distro string, all bool) (install []dependency, notes []string) {
 	if fakeGPU == "" && !vaEncoder() {
 		for _, e := range nvEncoders() {
-			encoderWorks(e)
+			encoderWorks(context.Background(), e)
 		}
 	}
 	deps, _ := currentDependencies(distro)

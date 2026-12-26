@@ -206,11 +206,14 @@ var convertCPU = func() []videoEncoder { return chooseCPU(hasElement) }
 
 // conversionEncoder picks HEVC on the GPU, else H.264 on the CPU. The CPU also
 // stands in where VA-API only encodes H.264.
-func conversionEncoder() (videoEncoder, error) {
+func conversionEncoder(ctx context.Context) (videoEncoder, error) {
 	var failed []string
 	for _, e := range append(pickEncoders("hevc"), convertCPU()...) {
 		if e.kind != kindVAAPI {
-			if err := encoderWorks(e); err != nil {
+			if err := encoderWorks(ctx, e); err != nil {
+				if ctx.Err() != nil {
+					return videoEncoder{}, ctx.Err()
+				}
 				failed = append(failed, err.Error())
 				continue
 			}
@@ -227,7 +230,7 @@ func conversionEncoder() (videoEncoder, error) {
 // convertVideo re-encodes file into an MP4 the TV plays, reporting progress
 // from 0 to 1.
 func convertVideo(ctx context.Context, file string, v videoInfo, progress func(float64)) (string, error) {
-	e, err := conversionEncoder()
+	e, err := conversionEncoder(ctx)
 	if err != nil {
 		return "", err
 	}

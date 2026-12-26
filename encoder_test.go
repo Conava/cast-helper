@@ -539,11 +539,11 @@ func cancelWhileWaitingForAPicture(t *testing.T) {
 func TestEncoderWorks(t *testing.T) {
 	set(t, &encoderTests, map[string]error{})
 	runs, result := 0, errors.New("no device")
-	set(t, &testEncode, func(string, time.Duration) error { runs++; return result })
+	set(t, &testEncode, func(context.Context, string, time.Duration) error { runs++; return result })
 	e := videoEncoder{element: "someh264enc", live: "gop-size=%d bitrate=%d"}
 	check := func(name string, wantErr string, wantRuns int) {
 		t.Helper()
-		err := encoderWorks(e)
+		err := encoderWorks(t.Context(), e)
 		if fmt.Sprint(err) != wantErr || runs != wantRuns {
 			t.Errorf("%s: %v after %d runs, want %s after %d", name, err, runs, wantErr, wantRuns)
 		}
@@ -566,16 +566,16 @@ func TestEncoderWorks(t *testing.T) {
 
 func TestEncoderTestRuns(t *testing.T) {
 	needElements(t, "x264enc")
-	if err := encoderWorks(testX264); err != nil {
+	if err := encoderWorks(t.Context(), testX264); err != nil {
 		t.Error(err)
 	}
 	captureLog(t)
 	broken := testX264
 	broken.element = "nosuchencoder"
-	if err := encoderWorks(broken); err == nil || !strings.Contains(err.Error(), "nosuchencoder") {
+	if err := encoderWorks(t.Context(), broken); err == nil || !strings.Contains(err.Error(), "nosuchencoder") {
 		t.Errorf("a missing encoder: %v", err)
 	}
-	if err := testEncode("videotestsrc is-live=true ! fakesink", 100*time.Millisecond); fmt.Sprint(err) != "no picture within 100ms" {
+	if err := testEncode(t.Context(), "videotestsrc is-live=true ! fakesink", 100*time.Millisecond); fmt.Sprint(err) != "no picture within 100ms" {
 		t.Errorf("an encoder that hangs: %v", err)
 	}
 	if n := gstUsers.Load(); n != 0 {
@@ -613,7 +613,7 @@ func cpuMirrors(t *testing.T, element string) {
 	})
 
 	s := newSession(nil, device{}, castOptions{Width: 640, Height: 360, FPS: 30, Kbps: 6000})
-	if _, err := s.videoCodecs(); err != nil {
+	if _, err := s.videoCodecs(t.Context()); err != nil {
 		t.Fatal(err)
 	}
 	p, err := s.startScreen(t.Context(), &portalSession{fd: os.Stdin, sourceType: sourceWindow}, "h264")

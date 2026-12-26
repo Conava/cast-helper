@@ -98,7 +98,7 @@ var nvEncoders = func() (all []videoEncoder) {
 }
 
 // nvencProblem says why NVENC can't encode, nil if it can. It never starts
-// NVENC, so an encoder without a test result counts as working.
+// NVENC, so it counts as working until a test has failed.
 func nvencProblem() error {
 	if fakeGPU != "" {
 		return errors.New("this build hides NVENC")
@@ -111,10 +111,23 @@ func nvencProblem() error {
 	case !nvInstalled():
 		err = errors.New("GStreamer's nvcodec plugin is not installed")
 	}
+	var failed error
+	untested := false
 	for _, e := range nvEncoders() {
-		if _, err = lastTest(e.element); err == nil {
+		switch tested, last := lastTest(e.element); {
+		case !tested:
+			untested = true
+		case last == nil:
 			return nil
+		case failed == nil:
+			failed = last
 		}
+	}
+	switch {
+	case failed != nil:
+		return failed
+	case untested:
+		return nil
 	}
 	return err
 }
@@ -146,7 +159,7 @@ func encoderThreads(cpus int) int { return min(max(cpus/2, 1), 4) }
 // cpuEncoder reports whether an encoder that runs on the CPU works. Being
 // registered isn't enough: Fedora ships an OpenH264 library that does nothing.
 var cpuEncoder = func() bool {
-	return slices.ContainsFunc(chooseCPU(hasElement), func(e videoEncoder) bool { return encoderWorks(e) == nil })
+	return slices.ContainsFunc(chooseCPU(hasElement), func(e videoEncoder) bool { return encoderWorks(context.Background(), e) == nil })
 }
 
 // describe is the encoder as part of a mirroring pipeline, with a key frame
@@ -165,14 +178,21 @@ var (
 
 // encoderWorks encodes two frames, because an encoder can be registered and
 // still fail: after a driver update without a reboot, for example. A success
-// counts until forgetTests, a failure is tested again.
-func encoderWorks(e videoEncoder) error {
+// counts until forgetTests, a failure is tested again. A test that ctx cancels
+// says nothing about the encoder, so it leaves no result.
+func encoderWorks(ctx context.Context, e videoEncoder) error {
 	if tested, err := lastTest(e.element); tested && err == nil {
 		return nil
 	}
+	if err := ctx.Err(); err != nil {
+		return err
+	}
 	_, caps := e.stream()
-	err := testEncode(fmt.Sprintf("videotestsrc num-buffers=2 ! video/x-raw,format=%s,width=640,height=360,framerate=30/1 ! "+
+	err := testEncode(ctx, fmt.Sprintf("videotestsrc num-buffers=2 ! video/x-raw,format=%s,width=640,height=360,framerate=30/1 ! "+
 		"%s ! %s,profile=main ! fakesink", e.format, e.describe(30, 2000), caps), testLimit)
+	if err != nil && ctx.Err() != nil {
+		return ctx.Err()
+	}
 	if err != nil {
 		err = fmt.Errorf("%s failed its test: %w", e.element, err)
 		log.Print(err)
@@ -213,8 +233,8 @@ func lastTest(element string) (tested bool, err error) {
 }
 
 // testEncode runs a pipeline that ends by itself. Tests replace it.
-var testEncode = func(desc string, limit time.Duration) error {
-	ctx, cancel := context.WithTimeout(context.Background(), limit)
+var testEncode = func(ctx context.Context, desc string, limit time.Duration) error {
+	ctx, cancel := context.WithTimeout(ctx, limit)
 	defer cancel()
 	err := runGst(ctx, desc, nil, nil)
 	if errors.Is(err, context.DeadlineExceeded) {

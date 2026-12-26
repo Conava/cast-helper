@@ -5,6 +5,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"strings"
 	"testing"
 	"time"
 
@@ -72,6 +73,34 @@ func TestCloseOnSignal(t *testing.T) {
 type fakePortal struct {
 	remotes chan dbus.UnixFD
 	asked   chan dbus.ObjectPath // the session of each OpenPipeWireRemote
+	address string               // of the bus
+	conn    *dbus.Conn
+}
+
+// respond answers a request that asks the user, who agrees at once.
+func (f *fakePortal) respond(sender dbus.Sender, options, results map[string]dbus.Variant) (dbus.ObjectPath, *dbus.Error) {
+	name := strings.ReplaceAll(strings.TrimPrefix(string(sender), ":"), ".", "_")
+	request := dbus.ObjectPath(portalPath + "/request/" + name + "/" + options["handle_token"].Value().(string))
+	f.conn.Emit(request, reqIface+".Response", uint32(0), results)
+	return request, nil
+}
+
+func (f *fakePortal) CreateSession(sender dbus.Sender, options map[string]dbus.Variant) (dbus.ObjectPath, *dbus.Error) {
+	return f.respond(sender, options, map[string]dbus.Variant{"session_handle": dbus.MakeVariant(portalPath + "/session/1_2/cast_ses_2")})
+}
+
+func (f *fakePortal) SelectSources(sender dbus.Sender, _ dbus.ObjectPath, options map[string]dbus.Variant) (dbus.ObjectPath, *dbus.Error) {
+	return f.respond(sender, options, map[string]dbus.Variant{})
+}
+
+// Start shares a monitor.
+func (f *fakePortal) Start(sender dbus.Sender, _ dbus.ObjectPath, _ string, options map[string]dbus.Variant) (dbus.ObjectPath, *dbus.Error) {
+	type stream struct {
+		Node  uint32
+		Props map[string]dbus.Variant
+	}
+	return f.respond(sender, options, map[string]dbus.Variant{"streams": dbus.MakeVariant(
+		[]stream{{7, map[string]dbus.Variant{"source_type": dbus.MakeVariant(uint32(sourceMonitor))}}})})
 }
 
 func (f *fakePortal) OpenPipeWireRemote(session dbus.ObjectPath, _ map[string]dbus.Variant) (dbus.UnixFD, *dbus.Error) {
@@ -111,11 +140,12 @@ func startFakePortal(t *testing.T, remotes ...*os.File) (*fakePortal, *portalSes
 		t.Cleanup(func() { conn.Close() })
 		return conn
 	}
-	f := &fakePortal{remotes: make(chan dbus.UnixFD, len(remotes)), asked: make(chan dbus.ObjectPath, 10)}
+	f := &fakePortal{remotes: make(chan dbus.UnixFD, len(remotes)), asked: make(chan dbus.ObjectPath, 30), address: "unix:path=" + dir + "/s"}
 	for _, r := range remotes {
 		f.remotes <- dbus.UnixFD(r.Fd())
 	}
 	server := connect()
+	f.conn = server
 	server.Export(f, portalPath, scIface)
 	if _, err := server.RequestName(portalBus, dbus.NameFlagDoNotQueue); err != nil {
 		t.Fatal(err)

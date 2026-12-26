@@ -3,6 +3,7 @@ package main
 import (
 	"bytes"
 	"cmp"
+	"context"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -74,7 +75,8 @@ func TestNVENCWorksUntilATestFails(t *testing.T) {
 		{"not registered", false, nil, false},
 		{"not tested", true, nil, true},
 		{"tested", true, map[string]error{"nvh265enc": nil, "nvh264enc": nil}, true},
-		{"HEVC fails, H.264 not tested", true, map[string]error{"nvh265enc": broken}, true},
+		{"HEVC fails, H.264 not tested", true, map[string]error{"nvh265enc": broken}, false},
+		{"H.264 fails, HEVC not tested", true, map[string]error{"nvh264enc": broken}, false},
 		{"HEVC fails, H.264 works", true, map[string]error{"nvh265enc": broken, "nvh264enc": nil}, true},
 		{"both fail", true, map[string]error{"nvh265enc": broken, "nvh264enc": broken}, false},
 	} {
@@ -162,7 +164,7 @@ func fakeVA(t *testing.T, installed, encoder bool, gpus string) {
 	set(t, &vaEncoder, func() bool { return encoder })
 	fakeNVENC(t, false)
 	set(t, &cpuEncoder, func() bool { return false })
-	set(t, &testEncode, func(string, time.Duration) error { return nil })
+	set(t, &testEncode, func(context.Context, string, time.Duration) error { return nil })
 	set(t, &fakeGPU, "")
 	set(t, &intelDriverInstalled, func() bool { return false })
 	set(t, &nvidiaDriverProblem, func() error { return errors.New("no driver") })
@@ -472,7 +474,7 @@ func TestNVENCRecoversAfterAFailure(t *testing.T) {
 		set(t, &rescan, func() {})
 		set(t, &pickEncoders, func(string) []videoEncoder { return nvEncoders() })
 		runs, broken := 0, errors.New("out of memory")
-		set(t, &testEncode, func(string, time.Duration) error { runs++; return broken })
+		set(t, &testEncode, func(context.Context, string, time.Duration) error { runs++; return broken })
 		encoders := func() []string { // that need reports as missing
 			var m *missingError
 			errors.As(need(feature), &m)
@@ -483,7 +485,7 @@ func TestNVENCRecoversAfterAFailure(t *testing.T) {
 		}
 		s := &session{opts: castOptions{Codec: "auto"}}
 
-		if _, err := s.videoCodecs(); err == nil || !strings.Contains(err.Error(), "out of memory") {
+		if _, err := s.videoCodecs(t.Context()); err == nil || !strings.Contains(err.Error(), "out of memory") {
 			t.Errorf("%s: the failed start says %v", feature, err)
 		}
 		if got := encoderReport(t, "arch"); !strings.Contains(got, "reason=nvidiaEncoder") {
@@ -494,9 +496,27 @@ func TestNVENCRecoversAfterAFailure(t *testing.T) {
 			t.Errorf("%s: missing %v after a failed test, %d tests in need", feature, missing, runs-before)
 		}
 		broken = nil
-		if codecs, err := s.videoCodecs(); err != nil || len(codecs) != 2 {
+		if codecs, err := s.videoCodecs(t.Context()); err != nil || len(codecs) != 2 {
 			t.Errorf("%s: after the recovery: %v, %v", feature, codecs, err)
 		}
+	}
+}
+
+// Only a missing encoder makes the next cast or conversion test NVENC again.
+func TestOtherMissingPackagesKeepTheNVENCResult(t *testing.T) {
+	fakeVA(t, true, false, "nvidia")
+	fakeNVENC(t, true)
+	set(t, &nvidiaDriverProblem, func() error { return nil })
+	set(t, &cpuEncoder, func() bool { return true })
+	set(t, &rescan, func() {})
+	set(t, &fakeMissing, "gst-libav")
+	encoderTests["nvh265enc"], encoderTests["nvh264enc"] = errors.New("no device"), errors.New("no device")
+	var m *missingError
+	if err := need("convert"); !errors.As(err, &m) || !slices.Contains(m.missing, "gst-libav") {
+		t.Fatalf("got %v", err)
+	}
+	if got := encoderReport(t, "arch"); !strings.HasPrefix(got, "encoder cpu\n") {
+		t.Errorf("check no longer says cpu: %s", got)
 	}
 }
 
@@ -581,7 +601,7 @@ func TestInstallTestsNVENC(t *testing.T) {
 	fakeVA(t, true, false, "nvidia")
 	fakeNVENC(t, true)
 	set(t, &nvidiaDriverProblem, func() error { return nil })
-	set(t, &testEncode, func(string, time.Duration) error { return errors.New("no device") })
+	set(t, &testEncode, func(context.Context, string, time.Duration) error { return errors.New("no device") })
 	steps, notes := installEncoders("debian", true)
 	want := [][]string{{"sudo", "apt", "install", "gstreamer1.0-plugins-ugly"}}
 	if !reflect.DeepEqual(steps, want) || len(notes) != 1 || !strings.Contains(notes[0], "no device") {

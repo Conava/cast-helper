@@ -389,14 +389,15 @@ func (e *missingError) Error() string {
 // need returns a missingError when a feature's packages aren't installed.
 func need(feature string) error {
 	distro := distroFamily()
-	if len(missingFor(distro, feature)) == 0 {
+	missing := missingFor(distro, feature)
+	if len(missing) == 0 {
 		return nil
 	}
 	rescan()
-	if feature == "mirroring" || feature == "convert" {
+	if slices.ContainsFunc(missing, func(d depState) bool { return d.ID == gpuPackage || d.ID == cpuPackage }) {
 		forgetFailedNVENC() // the cast or conversion tests it again
 	}
-	missing := missingFor(distro, feature)
+	missing = missingFor(distro, feature)
 	if len(missing) == 0 {
 		return nil
 	}

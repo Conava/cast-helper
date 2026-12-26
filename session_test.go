@@ -229,7 +229,7 @@ func fakeEncoders(t *testing.T, failing string, elements ...string) (tested *[]s
 	set(t, &encoderTests, map[string]error{})
 	set(t, &rescan, func() {})
 	tested = new([]string)
-	set(t, &testEncode, func(desc string, _ time.Duration) error {
+	set(t, &testEncode, func(_ context.Context, desc string, _ time.Duration) error {
 		name := regexp.MustCompile(`(\w+) name=enc`).FindStringSubmatch(desc)[1]
 		*tested = append(*tested, name)
 		if name == failing {
@@ -269,7 +269,7 @@ func TestOfferHasOnlyWorkingEncoders(t *testing.T) {
 	} {
 		t.Run(c.name, func(t *testing.T) {
 			tested := fakeEncoders(t, c.failing, c.elements...)
-			got, err := newSession(nil, device{}, castOptions{Codec: c.codec}).videoCodecs()
+			got, err := newSession(nil, device{}, castOptions{Codec: c.codec}).videoCodecs(t.Context())
 			if text := errText(err); text != c.err {
 				t.Errorf("error %q, want %q", text, c.err)
 			}
@@ -304,7 +304,7 @@ func TestDriverInstalledSinceTheStart(t *testing.T) {
 			}
 		})
 		s := newSession(nil, device{}, castOptions{})
-		if _, err := s.videoCodecs(); err != nil {
+		if _, err := s.videoCodecs(t.Context()); err != nil {
 			t.Fatal(err)
 		}
 		if got := s.encoders["h264"].element; got != c.want || rescans != c.rescans {
@@ -337,7 +337,7 @@ func TestCPUMirrorsAt1080pAtMost(t *testing.T) {
 			fakeEncoders(t, "", c.encoder)
 			s := newSession(nil, device{}, c.opts)
 			before := s.opts
-			if _, err := s.videoCodecs(); err != nil {
+			if _, err := s.videoCodecs(t.Context()); err != nil {
 				t.Fatal(err)
 			}
 			s.fitToScreen(c.srcW, c.srcH, c.source)
@@ -383,7 +383,7 @@ func TestVAAPIStartsAsBefore(t *testing.T) {
 	for _, sourceType := range []uint32{sourceMonitor, sourceWindow} {
 		starts := failStarts(t)
 		s := newSession(nil, device{}, castOptions{})
-		if _, err := s.videoCodecs(); err != nil {
+		if _, err := s.videoCodecs(t.Context()); err != nil {
 			t.Fatal(err)
 		}
 		portal := &portalSession{fd: os.Stdin, node: 7, sourceType: sourceType}
@@ -430,7 +430,7 @@ func secondWay(t *testing.T, sourceType uint32, width int) {
 	starts := failStarts(t)
 
 	s := newSession(nil, device{}, castOptions{Kbps: 8000, FPS: 60})
-	if _, err := s.videoCodecs(); err != nil {
+	if _, err := s.videoCodecs(t.Context()); err != nil {
 		t.Fatal(err)
 	}
 	s.fitToScreen(1536, 960, sourceType)
@@ -466,14 +466,14 @@ func secondWay(t *testing.T, sourceType uint32, width int) {
 	}
 
 	*tested = nil
-	s.videoCodecs()
+	s.videoCodecs(t.Context())
 	if want := []string{"nvh265enc", "nvh264enc"}; !slices.Equal(*tested, want) {
 		t.Errorf("after a failed start %v were tested, want %v", *tested, want)
 	}
 	*tested = nil
 	s.cancel()
 	s.startScreen(s.ctx, portal, "h264")
-	s.videoCodecs()
+	s.videoCodecs(t.Context())
 	if len(*tested) > 0 {
 		t.Errorf("after a cancelled start %v were tested again", *tested)
 	}
@@ -494,7 +494,7 @@ func TestShareThatEndsDuringTheStart(t *testing.T) {
 			t.Setenv("CAST_CAPTURE", "")
 			failStarts(t)
 			s := newSession(nil, device{}, castOptions{})
-			if _, err := s.videoCodecs(); err != nil {
+			if _, err := s.videoCodecs(t.Context()); err != nil {
 				t.Fatal(err)
 			}
 			window := make(chan struct{})
@@ -504,7 +504,7 @@ func TestShareThatEndsDuringTheStart(t *testing.T) {
 				ended = time.Now()
 				close(map[string]chan struct{}{"portal session": portal.closed, "window": window}[what])
 			}()
-			ctx, started := untilClosed(s.ctx, portal.closed, window)
+			ctx, started := untilClosed(s.ctx, portal.closed, window, nil)
 			defer started()
 			if _, err := s.startScreen(ctx, portal, "h264"); !errors.Is(err, context.Canceled) {
 				t.Errorf("got %v", err)

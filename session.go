@@ -206,7 +206,7 @@ func (s *session) run() (code string, err error) {
 	}
 
 	if err := need("mirroring"); err != nil {
-		return "missingDependency", err
+		return stopped("missingDependency", err)
 	}
 	if s.opts.Audio == "tv" {
 		// Without pw-metadata the cast sink can't become the default output,
@@ -218,9 +218,9 @@ func (s *session) run() (code string, err error) {
 			s.opts.Audio = "both"
 		}
 	}
-	codecs, err := s.videoCodecs()
+	codecs, err := s.videoCodecs(s.ctx)
 	if err != nil {
-		return "encoderMissing", err
+		return stopped("encoderMissing", err)
 	}
 
 	// The portal picker comes first, so the TV prompt doesn't time out behind it.
@@ -297,12 +297,21 @@ func (s *session) run() (code string, err error) {
 		undo.add(stopWatch)
 	}
 
-	starting, started := untilClosed(s.ctx, portal.closed, windowClosed)
+	receiverEnded, reason := s.watchReceiver(cast, sessionID)
+	closedByReceiver := func() (string, error) {
+		return stopped(*reason, errors.New("the receiver ended the session"))
+	}
+	starting, started := untilClosed(s.ctx, portal.closed, windowClosed, receiverEnded)
 	vpipe, err := s.startScreen(starting, portal, video.codec)
-	shareEnded := starting.Err() != nil
+	cancelled := starting.Err() != nil
 	started()
-	if err != nil && shareEnded {
-		return "", nil
+	if err != nil && cancelled {
+		select {
+		case <-receiverEnded:
+			return closedByReceiver()
+		default:
+			return "", nil // the share ended
+		}
 	}
 	if err != nil {
 		return stopped("pipelineFailed", err)
@@ -360,12 +369,19 @@ func (s *session) run() (code string, err error) {
 	stopMpris := startMirrorMpris(s.dev.Name, s.Stop)
 	undo.add(stopMpris)
 
-	ended := s.watchReceiver(cast, sessionID)
+	// The driver can break after its test passed, by a suspend for example, so
+	// the next cast has to test it again.
+	videoFailed := func(err error) (string, error) {
+		if s.encoders[video.codec].kind != kindVAAPI && s.ctx.Err() == nil {
+			forgetTests()
+		}
+		return stopped("pipelineFailed", err)
+	}
 	select {
 	case <-s.ctx.Done():
 		return "", nil
-	case reason := <-ended:
-		return stopped(reason, errors.New("the receiver ended the session"))
+	case <-receiverEnded:
+		return closedByReceiver()
 	case <-portal.closed:
 		debugf("the portal closed the screen cast session")
 		return "", nil
@@ -374,11 +390,11 @@ func (s *session) run() (code string, err error) {
 	case <-vpipe.Lost():
 		return "", nil
 	case msg := <-vpipe.failed:
-		return stopped("pipelineFailed", errors.New(msg))
+		return videoFailed(errors.New(msg))
 	case msg := <-audioFailed:
 		return stopped("pipelineFailed", errors.New(msg))
 	case err := <-videoEnded:
-		return stopped("pipelineFailed", fmt.Errorf("video ended: %v", err))
+		return videoFailed(fmt.Errorf("video ended: %v", err))
 	}
 }
 
@@ -387,7 +403,7 @@ func (s *session) run() (code string, err error) {
 // it is the only one used. Other encoders have to pass a test first, because the
 // codec is fixed once the TV has picked one. The CPU encodes only when no GPU
 // does.
-func (s *session) videoCodecs() ([]string, error) {
+func (s *session) videoCodecs(ctx context.Context) ([]string, error) {
 	want := []string{"hevc", "h264"}
 	if s.opts.Codec != "auto" {
 		want = []string{s.opts.Codec}
@@ -406,7 +422,10 @@ func (s *session) videoCodecs() ([]string, error) {
 					continue
 				}
 				if e.kind != kindVAAPI {
-					if err := encoderWorks(e); err != nil {
+					if err := encoderWorks(ctx, e); err != nil {
+						if ctx.Err() != nil {
+							return nil, ctx.Err()
+						}
 						failed = append(failed, err.Error())
 						continue
 					}
@@ -557,10 +576,14 @@ func (s *session) updateVolume(st receiverStatus) {
 }
 
 // watchReceiver follows the control channel after setup: volume changes, and
-// the TV closing our app or the connection.
-func (s *session) watchReceiver(cast *castConn, sessionID string) <-chan string {
-	ended := make(chan string, 1)
+// the TV closing our app or the connection. reason is the error code for that
+// and may be read once ended is closed.
+func (s *session) watchReceiver(cast *castConn, sessionID string) (ended <-chan struct{}, reason *string) {
+	done := make(chan struct{})
+	reason = new(string)
+	*reason = "deviceLost"
 	go func() {
+		defer close(done)
 		for m := range cast.msgs {
 			switch {
 			case m.ns == nsReceiver && typeOf(m.payload) == "RECEIVER_STATUS":
@@ -571,17 +594,16 @@ func (s *session) watchReceiver(cast *castConn, sessionID string) <-chan string 
 					running = running || a.SessionID == sessionID
 				}
 				if !running {
-					ended <- "receiverStopped"
+					*reason = "receiverStopped"
 					return
 				}
 			case m.ns == nsConnection && typeOf(m.payload) == "CLOSE":
-				ended <- "receiverStopped"
+				*reason = "receiverStopped"
 				return
 			}
 		}
-		ended <- "deviceLost"
 	}()
-	return ended
+	return done, reason
 }
 
 type keys struct{ key, iv [16]byte }
@@ -687,15 +709,16 @@ func (s *session) videoOffer(codec string, index, payloadType int, ssrc uint32, 
 
 var startScreenCast = startScreenPipeline // tests replace it
 
-// untilClosed is ctx, cancelled as soon as the portal session or the window is
-// gone. The watch ends with the returned function.
-func untilClosed(ctx context.Context, portal, window <-chan struct{}) (context.Context, context.CancelFunc) {
+// untilClosed is ctx, cancelled as soon as the portal session, the window or
+// the receiver's app is gone. The watch ends with the returned function.
+func untilClosed(ctx context.Context, portal, window, receiver <-chan struct{}) (context.Context, context.CancelFunc) {
 	ctx, cancel := context.WithCancel(ctx)
 	go func() {
 		defer cancel()
 		select {
 		case <-portal:
 		case <-window:
+		case <-receiver:
 		case <-ctx.Done():
 		}
 	}()
