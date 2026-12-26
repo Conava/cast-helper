@@ -317,7 +317,7 @@ func (s *session) run() (code string, err error) {
 	var apipe *gstPipeline
 	audioFailed := make(chan string)
 	if audio != nil {
-		apipe, err = startGstPipeline(audioPipelineFor(s.opts.Audio))
+		apipe, err = startSound(s.opts.Audio)
 		if err != nil {
 			return stopped("pipelineFailed", err)
 		}
@@ -326,20 +326,7 @@ func (s *session) run() (code string, err error) {
 			undo.add(holdDefault())
 		}
 		audioFailed = apipe.failed
-		go func() {
-			var rtp uint32
-			for first := true; ; first = false {
-				p, err := apipe.Pull()
-				if err != nil {
-					return
-				}
-				if first {
-					rtp = audio.rtpNow(time.Now())
-				}
-				audio.enqueue(p, true, rtp)
-				rtp += 480 // 10 ms at 48 kHz, matches frame-size
-			}
-		}()
+		go sendSound(apipe.Pull, audio.rtpNow, func(packet []byte, rtp uint32) { audio.enqueue(packet, true, rtp) })
 	}
 
 	stopMpris := startMirrorMpris(s.dev.Name, s.Stop)
