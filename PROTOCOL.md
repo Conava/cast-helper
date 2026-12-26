@@ -51,6 +51,7 @@ Helpers that don't report a version speak protocol 1.
 | 4 | `noCast` in `state`, `debug` |
 | 5 | `nixos` as a `distro` in `check` |
 | 6 | `installed`, `reason` and `driver` for a package in `check`, `deps` in `missingDependency` errors and queue entries, `check` sees packages and drivers installed while the helper runs |
+| 7 | `encoder` in `check`, the reasons `nvidiaDriver` and `nvidiaEncoder` instead of `nvidiaOnly`, `gst-plugins-ugly` and `gst-plugins-base-gl` in `check`, `gst-plugin-va` can be missing without being required |
 
 ## Other subcommands
 
@@ -61,7 +62,8 @@ cast-helper install-missing [all|required]   # default all
 
 `install-missing` installs everything `check` reports as missing through the distribution's package manager, or through an AUR helper for AUR packages.
 On NixOS and other distributions without a known package manager it installs nothing and prints the package names to add to the system configuration.
-A `gst-plugin-va` that is installed but has no encoder is not installed again: with a `driver` it installs that instead, otherwise it only says why it installs nothing.
+A `gst-plugin-va` that is installed but has no encoder is not installed again: with a `driver` it installs that instead, otherwise it only says what is wrong.
+It never installs NVIDIA's driver.
 It is meant to run in a terminal, so it can ask for the password and for confirmation.
 A client that offers an install button should open a terminal with it.
 
@@ -120,9 +122,10 @@ Next and previous always move on.
    "subtitles", "subtitlesOn", "index", "interval", "paused", "loop", "repeat", "times" /* 3 */,
    "queue": [{"source" /* 3: path or link */, "title", "artist", "album", "art"? /* links only */, "kind": "image|video|audio|link|youtube",
               "status": "waiting|preparing|ready|failed", "progress", "error"?, "feature"?, "missing"?, "deps"? /* 6 */}]}}
-{"event": "check", "protocol": 6, "version": "0.2.0", "distro": "arch|debian|fedora|opensuse|nixos|other" /* 5: nixos */,
+{"event": "check", "protocol": 7, "version": "0.2.0", "distro": "arch|debian|fedora|opensuse|nixos|other" /* 5: nixos */,
+ "encoder"?: "vaapi|nvenc|cpu" /* 7: what mirroring encodes with, left out when nothing works */,
  "missing": [required ids], "deps": [{"id", "package", "required", "present", "features": […], "manual"?, "hint"?,
-   "installed"?: true, "reason"?: "intelDriver|nvidiaOnly|noEncoder", "driver"? /* 6: see below */}]}
+   "installed"?: true, "reason"?: "intelDriver|nvidiaDriver|nvidiaEncoder|noEncoder" /* 7: the NVIDIA ones */, "driver"? /* 6: see below */}]}
 {"event": "restoreToken", "token": "…"}                      // keep it for the next mirroring start
 {"event": "thumbnail", "path": "…", "file": "~/.cache/dms/cast/thumbs/<hash>.jpg" | ""}
 {"event": "playlist", "path": "…", "items": [{"path"?, "url"?, "title"?}]}
@@ -134,19 +137,50 @@ Next and previous always move on.
 
 `detail` is English text for logs. Clients show their own text for each `code`: `airplayFailed`, `airplayNoMedia`, `avahi`, `busy`, `deviceLost`, `deviceNotFound`, `encoderMissing`, `launchRefused`, `loadFailed`, `missingDependency`, `pipelineFailed`, `portalDenied`, `portInUse`, `receiverStopped`, `serverUnreachable`, `unsupportedFile`, `unsupportedLink`, `youtubeFailed`, `youtubeInQueue`.
 
+## Encoders
+
+Mirroring to a Chromecast encodes with VA-API, else with NVENC on NVIDIA GPUs, else on the CPU.
+`encoder` in `check` (protocol 7) says which of them a cast with the codec `auto` uses.
+Converting a video can use another one, for example where VA-API has no HEVC encoder.
+NVENC is not started for `check`, so `nvenc` can still turn into `cpu` after the first cast.
+After a failed test, `check` reports the failure until a cast or conversion tests NVENC again.
+
+Two packages in `check` stand for the encoders:
+
+- `gst-plugin-va`: encoding on the GPU, with VA-API or NVENC.
+- `gst-plugins-ugly`: encoding on the CPU. Its `package` can have another name, because OpenH264 works too. It is only listed when no GPU encodes and no package would change that, or when the CPU is what encodes.
+
+| Situation | `encoder` | `gst-plugin-va` | `gst-plugins-ugly` |
+|---|---|---|---|
+| A GPU encodes | `vaapi` or `nvenc` | present | not listed |
+| The CPU encodes, and installing `gst-plugin-va` or its `driver` would enable the GPU | `cpu` | not present, not required | present |
+| The CPU encodes, and no package enables the GPU | `cpu` | present, with a `reason` | present |
+| Nothing encodes, and installing `gst-plugin-va` or its `driver` would enable the GPU | left out | not present, required | not listed |
+| Nothing encodes, and no package enables the GPU | left out | not present, not required, with a `reason` | not present, required |
+
+`gst-plugins-base-gl` stands for the OpenGL elements of GStreamer.
+It is only listed when they are missing and NVENC or the CPU encodes or would have to, and it is never required.
+Without them mirroring needs more CPU time, and on niri it does not work.
+
 ## Installed but not usable
 
-GStreamer only offers a VA-API encoder when the GPU driver can encode, so `gst-plugin-va` can be installed and still count as missing (`present: false`).
-It then carries `installed: true` and a `reason`, in `check` and in the `deps` of a `missingDependency` error or queue entry:
+GStreamer only offers a GPU encoder when the driver of the GPU can encode, so `gst-plugin-va` can be installed and still be of no use.
+It then carries `installed: true` and a `reason` in `check`, even where it counts as present because the CPU encodes.
+The `deps` of a `missingDependency` error or queue entry have both too when `gst-plugin-va` is in `missing`:
 
 | `reason` | Meaning |
 |---|---|
 | `intelDriver` | There is an Intel GPU and Intel's VA-API driver is not installed. `driver` is its package name, and is left out where the distribution's own repositories have no driver that encodes (Fedora). The `hint` then has the fix |
-| `nvidiaOnly` | Only NVIDIA GPUs, which are not supported yet. No package helps |
+| `nvidiaDriver` | 7: NVIDIA's driver is not running, or one of its libraries `libcuda.so.1` and `libnvidia-encode.so.1` is missing. The log names which. There is no `driver`, because the package name depends on the distribution and its version |
+| `nvidiaEncoder` | 7: NVIDIA's driver is there, but GStreamer offers no NVENC encoder or the encoder failed its test. The GPU can lack NVENC, or the driver was updated without a restart |
 | `noEncoder` | No VA-API driver offers an H.264 or HEVC encoder. A `hint` can still name a fuller driver |
+| `nvidiaOnly` | Only sent by protocol 6, which did not support NVIDIA GPUs |
 
+Later versions can add reasons, so treat an unknown one like `noEncoder`.
 A missing package has none of these fields.
-The `packmanVA` hint is only sent with an AMD GPU, or when no GPU vendor could be determined.
+With only NVIDIA GPUs, `installed` is about the GStreamer plugin for NVENC, because `gst-plugin-va` does not help them.
+Without any GPU it is always sent, with the reason `noEncoder`, because no package helps there.
+The `packmanVA` hint is only sent with an AMD GPU, or when the vendor of the GPU could not be determined.
 `check` looks again for packages and drivers installed while the helper runs, and a feature looks again before it fails with `missingDependency`.
 A removed one is noticed after a restart.
 Neither can look while the helper is using GStreamer, such as during a cast, and once the helper has used the va plugin, a driver installed after that is also only noticed after a restart.

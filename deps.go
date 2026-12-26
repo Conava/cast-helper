@@ -4,10 +4,13 @@ import (
 	"bufio"
 	"fmt"
 	"io"
+	"log"
+	"maps"
 	"os"
 	"os/exec"
 	"slices"
 	"strings"
+	"sync"
 
 	"github.com/godbus/dbus/v5"
 )
@@ -23,9 +26,9 @@ type dependency struct {
 	ID       string // the package's name on Arch, used as a stable id
 	Required bool   // needed for discovery and mirroring, the core of the plugin
 	Features []string
-	present  func() bool
-	// diagnose says why an installed package still isn't usable.
-	diagnose func(distro string) *vaGap
+	present  func() bool // nil for the encoder packages, see encoding.apply
+	// Optional marks a package its features work without.
+	Optional bool
 	Packages map[string]string // distro family -> package; the ID is Arch's name and the upstream one
 	// Hints name an extra step a distro needs beyond its package, such as a
 	// third-party repository; the plugin turns the code into text.
@@ -43,16 +46,92 @@ func (d dependency) manualOn(distro string) bool {
 // handles them: a development build with -ldflags "-X main.fakeMissing=a,b".
 var fakeMissing string
 
-func (d dependency) faked() bool { return slices.Contains(strings.Split(fakeMissing, ","), d.ID) }
+func faked(id string) bool { return slices.Contains(strings.Split(fakeMissing, ","), id) }
 
-func (d dependency) installed() bool { return !d.faked() && d.present() }
+const (
+	gpuPackage = "gst-plugin-va"
+	cpuPackage = "gst-plugins-ugly"
+	glPackage  = "gst-plugins-base-gl"
+)
 
-// gap explains why d isn't usable although its package is installed.
-func (d dependency) gap(distro string) *vaGap {
-	if d.diagnose == nil || d.faked() {
-		return nil
+// encoding is what mirroring encodes with.
+type encoding struct {
+	kind string // empty when nothing works
+	// gap says why no GPU encodes. Without one, installing gst-plugin-va can help.
+	gap *vaGap
+}
+
+func findEncoding(distro, hint string) (e encoding) {
+	if !faked(gpuPackage) {
+		switch {
+		case fakeGPU == "" && vaEncoder():
+			return encoding{kind: kindVAAPI}
+		case nvencProblem() == nil:
+			return encoding{kind: kindNVENC}
+		}
+		e.gap = diagnoseGPU(distro, hint)
 	}
-	return d.diagnose(distro)
+	if !faked(cpuPackage) && cpuEncoder() {
+		e.kind = kindCPU
+	}
+	return e
+}
+
+// apply fits the entry of an encoder package to what encodes here, and says
+// whether to list it. gst-plugin-va only counts as missing while installing
+// something helps, and is only required while nothing else encodes. The other
+// two are left out where a GPU encodes, or will after that installation.
+func (e encoding) apply(d *depState) (listed bool) {
+	gpu := e.kind == kindVAAPI || e.kind == kindNVENC
+	installHelps := !gpu && (e.gap == nil || e.gap.Driver != "")
+	switch d.ID {
+	case gpuPackage:
+		d.gap = e.gap
+		d.present = gpu || e.kind == kindCPU && !installHelps
+		d.Required = gpu || e.kind == "" && installHelps
+		d.Optional = !d.Required
+	case cpuPackage:
+		d.present = e.kind == kindCPU
+		// Fedora installs a dummy OpenH264 library, which openh264 replaces.
+		if _, err := lastTest("openh264enc"); err != nil && !d.present {
+			d.Packages = maps.Clone(d.Packages)
+			d.Packages["fedora"] = "openh264"
+		}
+		return !gpu && (d.present || !installHelps)
+	case glPackage:
+		return !d.present && e.kind != kindVAAPI && (e.kind != "" || !installHelps)
+	}
+	return true
+}
+
+// depState is a dependency as it is on this system.
+type depState struct {
+	dependency
+	present bool
+	gap     *vaGap // why gst-plugin-va can't encode although it's installed
+}
+
+// currentDependencies is the state of what these features need, or of everything
+// without features, and the encoder if mirroring or converting is among them.
+func currentDependencies(distro string, features ...string) (deps []depState, encoder string) {
+	find := sync.OnceValue(func() encoding {
+		i := slices.IndexFunc(dependencies, func(d dependency) bool { return d.ID == gpuPackage })
+		return findEncoding(distro, dependencies[i].Hints[distro])
+	})
+	for _, d := range dependencies {
+		if len(features) > 0 && !slices.ContainsFunc(features, func(f string) bool { return slices.Contains(d.Features, f) }) {
+			continue
+		}
+		s := depState{dependency: d, present: d.present != nil && !faked(d.ID) && d.present()}
+		if slices.Contains([]string{gpuPackage, cpuPackage, glPackage}, d.ID) {
+			encoder = find().kind
+			if !find().apply(&s) {
+				continue
+			}
+		}
+		deps = append(deps, s)
+	}
+	return deps, encoder
 }
 
 func (d dependency) packageOn(distro string) string {
@@ -100,16 +179,24 @@ var dependencies = []dependency{
 	{ID: "gst-plugins-bad-libs", Required: true, Features: []string{"mirroring", "mkv"},
 		present:  elements("h264parse", "h265parse", "h264timestamper", "h265timestamper"),
 		Packages: map[string]string{"debian": "gstreamer1.0-plugins-bad", "fedora": "gstreamer1-plugins-bad-free", "opensuse": "gstreamer-plugins-bad", "nixos": "gst_all_1.gst-plugins-bad"}},
-	// A missing encoder can also mean a missing driver, or one built without
-	// H.264/HEVC for patent reasons (Fedora's and openSUSE's Mesa); see va.go.
-	// Mirroring works with NVENC and on the CPU too.
-	{ID: "gst-plugin-va", Required: true, Features: []string{"mirroring", "convert"},
-		present:  func() bool { return fakeGPU == "" && (vaEncoder() || nvEncoder()) || cpuEncoder() },
-		diagnose: diagnoseVA,
+	// Stands for encoding on the GPU, with NVENC too. A missing encoder can also
+	// mean a missing driver, or one built without H.264/HEVC for patent reasons
+	// (Fedora's and openSUSE's Mesa); see va.go.
+	{ID: gpuPackage, Required: true, Features: []string{"mirroring", "convert"},
 		Packages: map[string]string{"debian": "gstreamer1.0-plugins-bad", "fedora": "gstreamer1-plugins-bad-free", "opensuse": "gstreamer-plugins-bad", "nixos": "gst_all_1.gst-plugins-bad"},
 		Hints:    map[string]string{"fedora": "rpmfusionVA", "opensuse": "packmanVA"}},
+	// Stands for encoding on the CPU, with x264 or OpenH264. openSUSE has the
+	// OpenH264 plugin in gstreamer-plugins-bad with a dummy library. The real one
+	// has the same name, a higher version and its own repository, on by default.
+	{ID: cpuPackage, Required: true, Features: []string{"mirroring", "convert"},
+		Packages: map[string]string{"debian": "gstreamer1.0-plugins-ugly", "fedora": "gstreamer1-plugin-openh264", "opensuse": "libopenh264-8", "nixos": "gst_all_1.gst-plugins-ugly"}},
+	// Without OpenGL the picture is copied through memory, which costs more CPU
+	// time and doesn't work on niri.
+	{ID: glPackage, Optional: true, Features: []string{"mirroring"},
+		present:  elements("glupload", "glcolorconvert", "glshader", "gldownload"),
+		Packages: map[string]string{"arch": "gst-plugins-base-libs", "debian": "gstreamer1.0-gl", "fedora": "gstreamer1-plugins-base", "opensuse": "gstreamer-plugins-base", "nixos": "gst_all_1.gst-plugins-base", "other": "gst-plugins-base"}},
 	{ID: "gst-plugins-good", Features: []string{"mkv", "convert", "photos"},
-		present:  elements("matroskademux", "mp4mux", "qtdemux", "aacparse", "ac3parse", "jpegdec", "jpegenc", "pngdec", "videoflip"),
+		present:  elements("matroskademux", "mp4mux", "qtdemux", "aacparse", "ac3parse", "jpegdec", "jpegenc", "pngdec", "videoflip", "deinterlace"),
 		Packages: map[string]string{"debian": "gstreamer1.0-plugins-good", "fedora": "gstreamer1-plugins-good", "opensuse": "gstreamer-plugins-good", "nixos": "gst_all_1.gst-plugins-good"}},
 	{ID: "gst-libav", Features: []string{"convert"}, present: elements("avenc_aac"),
 		Packages: map[string]string{"debian": "gstreamer1.0-libav", "fedora": "gstreamer1-plugin-libav", "opensuse": "gstreamer-plugins-libav", "nixos": "gst_all_1.gst-libav"}},
@@ -176,12 +263,6 @@ func installSteps(distro, aur string, deps []dependency) (steps [][]string, manu
 // installMissing installs what's missing, for the plugin's one-click setup. It
 // runs in a terminal, so the package manager can ask for the password and confirmation.
 func installMissing(all bool) error {
-	var missing []dependency
-	for _, d := range dependencies {
-		if !d.installed() && (all || d.Required) {
-			missing = append(missing, d)
-		}
-	}
 	aur := ""
 	for _, tool := range []string{"paru", "yay"} {
 		if _, err := exec.LookPath(tool); err == nil {
@@ -190,7 +271,7 @@ func installMissing(all bool) error {
 		}
 	}
 	distro := distroFamily()
-	missing, notes := toInstall(distro, missing)
+	missing, notes := findMissing(distro, all)
 	for _, note := range notes {
 		fmt.Println(note)
 	}
@@ -208,20 +289,35 @@ func installMissing(all bool) error {
 	return nil
 }
 
+// findMissing is toInstall for this system. It tests NVENC first, because the
+// results of the running helper aren't known here.
+func findMissing(distro string, all bool) (install []dependency, notes []string) {
+	if fakeGPU == "" && !vaEncoder() {
+		for _, e := range nvEncoders() {
+			encoderWorks(e)
+		}
+	}
+	deps, _ := currentDependencies(distro)
+	return toInstall(distro, all, deps)
+}
+
 // toInstall swaps a package that is installed but unusable for what would fix
 // it, and says so where installing nothing can.
-func toInstall(distro string, missing []dependency) (install []dependency, notes []string) {
-	for _, d := range missing {
-		gap := d.gap(distro)
+func toInstall(distro string, all bool, deps []depState) (install []dependency, notes []string) {
+	for _, d := range deps {
+		gap := d.gap
 		switch {
+		case d.present && gap == nil, !all && !d.Required:
 		case gap == nil:
-			install = append(install, d)
+			install = append(install, d.dependency)
 		case gap.Driver != "":
 			install = append(install, intelDriver)
 		case gap.Reason == "intelDriver":
 			notes = append(notes, d.ID+" is installed, but the Intel driver that can encode comes from RPM Fusion: https://rpmfusion.org/Howto/Multimedia")
-		case gap.Reason == "nvidiaOnly":
-			notes = append(notes, d.ID+" is installed, but encoding on NVIDIA GPUs isn't supported yet.")
+		case gap.Reason == "nvidiaDriver":
+			notes = append(notes, fmt.Sprintf("Encoding on your NVIDIA GPU needs NVIDIA's driver with NVENC. Install it yourself (%v).", gap.cause))
+		case gap.Reason == "nvidiaEncoder":
+			notes = append(notes, fmt.Sprintf("NVIDIA's driver is installed, but offers no video encoder (%v).", gap.cause))
 		default:
 			notes = append(notes, d.ID+" is installed, but no VA-API driver offers an H.264 or HEVC encoder.")
 		}
@@ -240,15 +336,11 @@ func heifTool() string {
 }
 
 // missingFor lists the packages a feature needs that aren't there.
-func missingFor(features ...string) []string {
-	var missing []string
-	for _, d := range dependencies {
-		needed := false
-		for _, f := range features {
-			needed = needed || slices.Contains(d.Features, f)
-		}
-		if needed && !d.installed() {
-			missing = append(missing, d.ID)
+func missingFor(distro, feature string) (missing []depState) {
+	deps, _ := currentDependencies(distro, feature)
+	for _, d := range deps {
+		if !d.present && !d.Optional {
+			missing = append(missing, d)
 		}
 	}
 	return missing
@@ -259,26 +351,28 @@ func missingFor(features ...string) []string {
 func dependencyReport() map[string]any { return reportFor(distroFamily()) }
 
 func reportFor(distro string) map[string]any {
-	deps := make([]map[string]any, 0, len(dependencies))
+	states, encoder := currentDependencies(distro)
+	deps := make([]map[string]any, 0, len(states))
 	missing := []string{}
-	for _, d := range dependencies {
-		pkg := d.packageOn(distro)
-		present := d.installed()
-		if !present && d.Required {
+	for _, d := range states {
+		if !d.present && d.Required {
 			missing = append(missing, d.ID)
 		}
-		dep := map[string]any{"id": d.ID, "package": pkg, "required": d.Required,
-			"features": d.Features, "present": present}
+		dep := map[string]any{"id": d.ID, "package": d.packageOn(distro), "required": d.Required,
+			"features": d.Features, "present": d.present}
 		if d.manualOn(distro) {
 			dep["manual"] = true
 		}
 		hint, hinted := d.Hints[distro]
-		if !present {
-			if gap := d.gap(distro); gap != nil {
-				gap.addTo(dep)
-				// Fuller Mesa drivers don't help an NVIDIA GPU.
-				hinted = hinted && gap.Reason != "nvidiaOnly"
+		if d.gap != nil {
+			d.gap.addTo(dep)
+			if d.gap.cause != nil {
+				log.Printf("no NVENC: %v", d.gap.cause)
 			}
+		}
+		// Fuller Mesa drivers don't help an NVIDIA GPU, or without a GPU.
+		if d.ID == gpuPackage && (d.gap.nvidia() || encoder == kindNVENC || d.gap != nil && noGPU()) {
+			hinted = false
 		}
 		if hinted && hintHelps(hint, gpuVendors(drmClass)) {
 			dep["hint"] = hint
@@ -286,7 +380,11 @@ func reportFor(distro string) map[string]any {
 		deps = append(deps, dep)
 	}
 	// missing (required only) keeps the setup view working as before.
-	return map[string]any{"event": "check", "protocol": protocolVersion, "distro": distro, "deps": deps, "missing": missing}
+	report := map[string]any{"event": "check", "protocol": protocolVersion, "distro": distro, "deps": deps, "missing": missing}
+	if encoder != "" {
+		report["encoder"] = encoder // 7: what mirroring uses
+	}
+	return report
 }
 
 // distroFamily maps os-release to a package naming the table knows: arch,

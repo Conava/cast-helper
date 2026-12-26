@@ -320,7 +320,8 @@ func TestConvertFile(t *testing.T) {
 	}
 	got, err := probeVideo(out)
 	t.Logf("output: %+v %v, last progress %.2f", got, err, last)
-	if got.width*got.height > maxPixels || got.codec != "video/x-h265" || !got.audio {
+	e, _ := conversionEncoder()
+	if _, codec := e.stream(); got.width*got.height > maxPixels || got.codec != codec || got.audio != v.audio {
 		t.Errorf("bad output %+v", got)
 	}
 }

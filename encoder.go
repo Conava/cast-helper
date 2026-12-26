@@ -8,6 +8,7 @@ import (
 	"os"
 	"path/filepath"
 	"runtime"
+	"slices"
 	"sync"
 	"time"
 )
@@ -85,12 +86,37 @@ func chooseNVENC(codec string, has func(string) bool, gstMinor uint32) (videoEnc
 	return e, has(e.element)
 }
 
-// nvEncoder reports whether GStreamer offers any NVENC encoder.
-var nvEncoder = func() bool {
+// nvEncoders lists the NVENC encoders GStreamer offers. Tests replace it.
+var nvEncoders = func() (all []videoEncoder) {
 	_, minor, _ := gstRelease()
-	_, h264 := chooseNVENC("h264", hasElement, minor)
-	_, hevc := chooseNVENC("hevc", hasElement, minor)
-	return h264 || hevc
+	for _, codec := range []string{"hevc", "h264"} {
+		if e, ok := chooseNVENC(codec, hasElement, minor); ok {
+			all = append(all, e)
+		}
+	}
+	return all
+}
+
+// nvencProblem says why NVENC can't encode, nil if it can. It never starts
+// NVENC, so an encoder without a test result counts as working.
+func nvencProblem() error {
+	if fakeGPU != "" {
+		return errors.New("this build hides NVENC")
+	}
+	_, minor, _ := gstRelease()
+	err := errors.New("GStreamer's nvcodec plugin offers no encoder")
+	switch {
+	case minor > 0 && minor < nvencMinor:
+		err = fmt.Errorf("GStreamer 1.%d is too old for NVENC", minor)
+	case !nvInstalled():
+		err = errors.New("GStreamer's nvcodec plugin is not installed")
+	}
+	for _, e := range nvEncoders() {
+		if _, err = lastTest(e.element); err == nil {
+			return nil
+		}
+	}
+	return err
 }
 
 // The CPU encodes at most this size: 4K takes about four times the CPU time.
@@ -117,8 +143,11 @@ func chooseCPU(has func(string) bool) (all []videoEncoder) {
 // encoderThreads leaves half of the CPUs to whatever is being mirrored.
 func encoderThreads(cpus int) int { return min(max(cpus/2, 1), 4) }
 
-// cpuEncoder reports whether GStreamer offers an encoder that runs on the CPU.
-var cpuEncoder = func() bool { return len(chooseCPU(hasElement)) > 0 }
+// cpuEncoder reports whether an encoder that runs on the CPU works. Being
+// registered isn't enough: Fedora ships an OpenH264 library that does nothing.
+var cpuEncoder = func() bool {
+	return slices.ContainsFunc(chooseCPU(hasElement), func(e videoEncoder) bool { return encoderWorks(e) == nil })
+}
 
 // describe is the encoder as part of a mirroring pipeline, with a key frame
 // every two seconds.
@@ -160,6 +189,19 @@ func forgetTests() {
 	encoderTestsMu.Lock()
 	defer encoderTestsMu.Unlock()
 	clear(encoderTests)
+}
+
+// forgetFailedNVENC makes NVENC count as working until its next test. Some
+// failures pass, such as full GPU memory or too many sessions.
+func forgetFailedNVENC() {
+	encoders := nvEncoders()
+	encoderTestsMu.Lock()
+	defer encoderTestsMu.Unlock()
+	for _, e := range encoders {
+		if encoderTests[e.element] != nil {
+			delete(encoderTests, e.element)
+		}
+	}
 }
 
 // lastTest is the last result of encoderWorks for an element, without running it.

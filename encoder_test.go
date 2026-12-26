@@ -721,12 +721,14 @@ func TestAnyEncoderIsEnoughToMirror(t *testing.T) {
 		{true, true, false, "nvidia", false},
 		{true, true, true, "nvidia", true},
 	} {
-		set(t, &vaEncoder, func() bool { return c.va })
-		set(t, &nvEncoder, func() bool { return c.nv })
-		set(t, &cpuEncoder, func() bool { return c.cpu })
-		set(t, &fakeGPU, c.fake)
-		if got := !slices.Contains(missingFor("mirroring"), "gst-plugin-va"); got != c.want {
-			t.Errorf("VA-API %v, NVENC %v, CPU %v, fake GPU %q: present %v, want %v", c.va, c.nv, c.cpu, c.fake, got, c.want)
+		for _, installed := range []bool{true, false} {
+			fakeVA(t, installed, c.va, "amd")
+			fakeNVENC(t, c.nv)
+			set(t, &cpuEncoder, func() bool { return c.cpu })
+			set(t, &fakeGPU, c.fake)
+			if got := len(missingEncoders("mirroring")) == 0; got != c.want {
+				t.Errorf("VA-API %v (installed %v), NVENC %v, CPU %v, fake GPU %q: works %v, want %v", c.va, installed, c.nv, c.cpu, c.fake, got, c.want)
+			}
 		}
 	}
 }

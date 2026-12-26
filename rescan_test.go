@@ -89,7 +89,7 @@ func TestRescanProbesNVENC(t *testing.T) {
 		step := func(name string, va, nvenc, probed bool) {
 			t.Helper()
 			set(t, &vaEncoder, func() bool { return va })
-			set(t, &nvEncoder, func() bool { return nvenc })
+			fakeNVENC(t, nvenc)
 			before := find()
 			rescanRegistry()
 			if got := find() != before; got != probed {

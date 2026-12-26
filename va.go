@@ -1,14 +1,17 @@
 package main
 
 import (
+	"errors"
 	"os"
 	"path/filepath"
 	"slices"
 	"strings"
+
+	"github.com/ebitengine/purego"
 )
 
 // GStreamer's va plugin only registers an encoder when a VA-API driver can
-// encode, so an installed gst-plugin-va can still offer none. This works out why.
+// encode, and nvcodec only with NVIDIA's driver. This works out why there is none.
 
 // fakeGPU pretends these GPUs (intel, nvidia, amd) are the only ones and none
 // has an encoder: -ldflags "-X main.fakeGPU=intel,nvidia".
@@ -17,6 +20,8 @@ var fakeGPU string
 var drmClass = "/sys/class/drm"
 
 var vaInstalled = func() bool { return slices.ContainsFunc(vaPlugins, hasPlugin) }
+
+var nvInstalled = func() bool { return slices.ContainsFunc(nvPlugins, hasPlugin) }
 
 var vaEncoder = func() bool {
 	_, _, h264 := vaElements("h264")
@@ -32,22 +37,37 @@ var intelDriver = dependency{ID: "intel-media-driver", NoPackage: []string{"fedo
 	"opensuse": "intel-media-driver", "nixos": "intel-media-driver"}}
 
 type vaGap struct {
-	Reason string // intelDriver, nvidiaOnly or noEncoder
+	Reason string // intelDriver, nvidiaDriver, nvidiaEncoder or noEncoder
 	Driver string // for intelDriver: the package to install, if the distro has one
+	cause  error  // for the NVIDIA reasons: what exactly is missing
 }
 
-// diagnoseVA explains a missing encoder, or returns nil if gst-plugin-va
-// itself isn't installed.
-func diagnoseVA(distro string) *vaGap {
-	if !vaInstalled() {
+func (g *vaGap) nvidia() bool { return g != nil && strings.HasPrefix(g.Reason, "nvidia") }
+
+// diagnoseGPU explains why no GPU encodes, or returns nil if installing the
+// plugin for it can help. hint is the one the distro has for gst-plugin-va.
+func diagnoseGPU(distro, hint string) *vaGap {
+	vendors := gpuVendors(drmClass)
+	onlyNVIDIA := len(vendors) > 0 && !slices.ContainsFunc(vendors, notNVIDIA)
+	// Arch packages nvcodec without va, which wouldn't help an NVIDIA GPU.
+	if !vaInstalled() && !(onlyNVIDIA && nvInstalled()) && !noGPU() {
 		return nil
 	}
-	gap := &vaGap{Reason: encoderReason(gpuVendors(drmClass), intelDriverInstalled())}
+	hinted := hint != "" && !onlyNVIDIA && hintHelps(hint, vendors)
+	gap := encoderGap(vendors, hinted)
 	if gap.Reason == "intelDriver" && !slices.Contains(intelDriver.NoPackage, distro) {
 		gap.Driver = intelDriver.packageOn(distro)
 	}
 	return gap
 }
+
+// noGPU is true in most virtual machines, where no package brings an encoder.
+func noGPU() bool {
+	nodes, _ := filepath.Glob(filepath.Join(drmClass, "renderD*"))
+	return fakeGPU == "" && len(nodes) == 0
+}
+
+func notNVIDIA(vendor string) bool { return vendor != "nvidia" }
 
 func (g *vaGap) addTo(dep map[string]any) {
 	dep["installed"], dep["reason"] = true, g.Reason
@@ -56,16 +76,42 @@ func (g *vaGap) addTo(dep map[string]any) {
 	}
 }
 
-// encoderReason prefers what the user can fix: a hybrid laptop with an Intel GPU
-// only needs Intel's driver.
-func encoderReason(vendors []string, haveIntelDriver bool) string {
+// encoderGap prefers what is easiest to fix: a hybrid laptop with an Intel GPU
+// only needs Intel's driver. hinted says that a hint helps the GPU beside an
+// NVIDIA one.
+func encoderGap(vendors []string, hinted bool) *vaGap {
 	switch {
-	case slices.Contains(vendors, "intel") && !haveIntelDriver:
-		return "intelDriver"
-	case len(vendors) > 0 && !slices.ContainsFunc(vendors, func(v string) bool { return v != "nvidia" }):
-		return "nvidiaOnly"
+	case slices.Contains(vendors, "intel") && !intelDriverInstalled():
+		return &vaGap{Reason: "intelDriver"}
+	case !slices.Contains(vendors, "nvidia") || hinted:
+		return &vaGap{Reason: "noEncoder"}
 	}
-	return "noEncoder"
+	if err := nvidiaDriverProblem(); err != nil {
+		return &vaGap{Reason: "nvidiaDriver", cause: err}
+	}
+	return &vaGap{Reason: "nvidiaEncoder", cause: nvencProblem()}
+}
+
+// nvidiaDriverProblem says what NVENC needs and NVIDIA's driver doesn't offer.
+// Tests replace it.
+var nvidiaDriverProblem = func() error {
+	return checkNVIDIADriver("/proc/driver/nvidia/version", func(lib string) error {
+		// Never closed, because GStreamer uses the same libraries.
+		_, err := purego.Dlopen(lib, purego.RTLD_LAZY|purego.RTLD_LOCAL)
+		return err
+	})
+}
+
+func checkNVIDIADriver(version string, load func(lib string) error) error {
+	if _, err := os.Stat(version); err != nil {
+		return errors.New("NVIDIA's kernel module is not loaded")
+	}
+	for _, lib := range []string{"libcuda.so.1", "libnvidia-encode.so.1"} {
+		if err := load(lib); err != nil {
+			return err
+		}
+	}
+	return nil
 }
 
 // hintHelps drops packmanVA where it can't help: the client's advice for it is

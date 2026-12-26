@@ -258,7 +258,7 @@ const version = "0.3.1"
 
 // protocolVersion goes up when commands or events are added. Changes are
 // additive, so a client needs a helper with at least its own number.
-const protocolVersion = 6
+const protocolVersion = 7
 
 func (h *helper) handle(c command, from *client) {
 	switch c.Cmd {
@@ -388,23 +388,24 @@ func (e *missingError) Error() string {
 
 // need returns a missingError when a feature's packages aren't installed.
 func need(feature string) error {
-	missing := missingFor(feature)
-	if len(missing) == 0 {
+	distro := distroFamily()
+	if len(missingFor(distro, feature)) == 0 {
 		return nil
 	}
 	rescan()
-	if missing = missingFor(feature); len(missing) == 0 {
+	if feature == "mirroring" || feature == "convert" {
+		forgetFailedNVENC() // the cast or conversion tests it again
+	}
+	missing := missingFor(distro, feature)
+	if len(missing) == 0 {
 		return nil
 	}
-	err := &missingError{feature: feature, missing: missing}
-	distro := distroFamily()
-	for _, d := range dependencies {
-		if !slices.Contains(missing, d.ID) {
-			continue
-		}
-		if gap := d.gap(distro); gap != nil {
+	err := &missingError{feature: feature}
+	for _, d := range missing {
+		err.missing = append(err.missing, d.ID)
+		if d.gap != nil {
 			dep := map[string]any{"id": d.ID}
-			gap.addTo(dep)
+			d.gap.addTo(dep)
 			err.deps = append(err.deps, dep)
 		}
 	}

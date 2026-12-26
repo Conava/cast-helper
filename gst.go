@@ -604,9 +604,9 @@ func rescanRegistry() {
 	rescanMu.Lock()
 	defer rescanMu.Unlock()
 	var stale []string
-	if !vaEncoder() { // takes registryMu itself, like nvEncoder
+	if !vaEncoder() { // takes registryMu itself, like nvEncoders
 		stale = vaPlugins
-		if _, minor, _ := gstRelease(); minor >= nvencMinor && !nvEncoder() {
+		if _, minor, _ := gstRelease(); minor >= nvencMinor && len(nvEncoders()) == 0 {
 			stale = slices.Concat(vaPlugins, nvPlugins)
 		}
 	}
