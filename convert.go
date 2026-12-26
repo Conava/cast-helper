@@ -2,11 +2,13 @@ package main
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"log"
 	"net/url"
 	"os"
 	"path/filepath"
+	"runtime"
 	"strings"
 	"time"
 	"unsafe"
@@ -15,8 +17,8 @@ import (
 )
 
 // The TV decodes up to 4K in H.264, HEVC, VP9 and VP8. Anything beyond that
-// (an 8K phone video, AV1, MPEG-2) is converted on the GPU to 4K HEVC first;
-// everything else is sent untouched.
+// (an 8K phone video, AV1, MPEG-2) is converted first, to 4K HEVC on the GPU or
+// to 1080p H.264 on the CPU; everything else is sent untouched.
 const maxPixels = 3840 * 2160
 
 var tvCodecs = []string{"video/x-h264", "video/x-h265", "video/x-vp9", "video/x-vp8"}
@@ -40,6 +42,16 @@ func (v videoInfo) target() (w, h int) {
 	w, h = v.width, v.height
 	if w*h > maxPixels {
 		scale := min(3840/float64(max(w, h)), 2160/float64(min(w, h)))
+		w, h = int(float64(w)*scale), int(float64(h)*scale)
+	}
+	return w &^ 1, h &^ 1
+}
+
+// cpuTarget is target for the CPU, which gets at most 1080p, or 1080x1920 for
+// portrait videos.
+func (v videoInfo) cpuTarget() (w, h int) {
+	w, h = v.width, v.height
+	if scale := min(cpuMaxWidth/float64(max(w, h)), cpuMaxHeight/float64(min(w, h))); scale < 1 {
 		w, h = int(float64(w)*scale), int(float64(h)*scale)
 	}
 	return w &^ 1, h &^ 1
@@ -130,38 +142,123 @@ func probeVideo(file string) (videoInfo, error) {
 	return v, nil
 }
 
-// convertPipeline is the GStreamer description convertVideo runs. The caller
-// sets the file locations on src, sink and mux.
+// convertPipeline is the VA-API conversion, where the picture stays on the GPU.
+// The caller of this and systemPipeline sets the file locations on src, sink and
+// mux.
 func convertPipeline(v videoInfo) string {
 	w, h := v.target()
 	postproc, enc, _ := vaElements("hevc")
-	desc := fmt.Sprintf("filesrc name=src ! decodebin name=d "+
-		"d. ! queue ! %s ! video/x-raw(memory:VAMemory),width=%d,height=%d ! "+
-		"%s rate-control=cbr bitrate=30000 key-int-max=60 b-frames=0 ! h265parse ! video/x-h265,stream-format=hvc1 ! mux.video_0 ", postproc, w, h, enc)
+	return muxed(v, fmt.Sprintf("%s ! video/x-raw(memory:VAMemory),width=%d,height=%d ! "+
+		"%s rate-control=cbr bitrate=30000 key-int-max=60 b-frames=0 ! h265parse ! video/x-h265,stream-format=hvc1", postproc, w, h, enc))
+}
+
+// size is what e converts v to.
+func (v videoInfo) size(e videoEncoder) (w, h int) {
+	if e.kind == kindCPU {
+		return v.cpuTarget()
+	}
+	return v.target()
+}
+
+// systemPipeline is the conversion with NVENC or a CPU encoder, which take the
+// picture from system memory.
+func systemPipeline(v videoInfo, e videoEncoder) string {
+	w, h := v.size(e)
+	var enc string
+	switch {
+	case e.element == "x264enc":
+		enc = fmt.Sprintf("speed-preset=veryfast bitrate=12000 key-int-max=60 bframes=0 threads=%d", convertThreads(runtime.NumCPU()))
+	case e.element == "openh264enc":
+		enc = fmt.Sprintf("rate-control=bitrate bitrate=%d gop-size=60 multi-thread=%d slice-mode=auto",
+			12000*e.bitrateScale, convertThreads(runtime.NumCPU()))
+	default:
+		rate := "rc-mode"
+		if strings.HasPrefix(e.element, "nvcuda") { // GStreamer 1.24
+			rate = "rate-control"
+		}
+		enc = "preset=p4 tune=high-quality " + rate + "=cbr bitrate=30000 gop-size=60"
+	}
+	stream := "h265parse ! video/x-h265,stream-format=hvc1"
+	if e.codec == "h264" {
+		stream = "h264parse ! video/x-h264,stream-format=avc"
+		enc += " ! video/x-h264,profile=main"
+	}
+	// NVENC refuses interlaced frames, and OpenH264 encodes them combed.
+	return muxed(v, fmt.Sprintf("videoconvertscale n-threads=4 ! video/x-raw,format=%s,width=%d,height=%d ! deinterlace fields=top ! %s %s ! %s",
+		e.format, w, h, e.element, enc, stream))
+}
+
+// muxed puts the chain that converts the picture into an MP4 pipeline.
+func muxed(v videoInfo, video string) string {
+	desc := "filesrc name=src ! decodebin name=d d. ! queue ! " + video + " ! mux.video_0 "
 	if v.audio {
 		desc += "d. ! queue ! audioconvert ! audioresample ! avenc_aac bitrate=256000 ! aacparse ! mux.audio_0 "
 	}
 	return desc + "mp4mux name=mux faststart=true ! filesink name=sink"
 }
 
-// convertVideo re-encodes file to 4K HEVC in an MP4 on the GPU, reporting
-// progress from 0 to 1.
+// convertThreads is for the encoder. It is higher than encoderThreads, because
+// nothing here runs in real time.
+func convertThreads(cpus int) int { return min(max(cpus/2, 1), 8) }
+
+// convertCPU lists the CPU encoders. Tests replace it.
+var convertCPU = func() []videoEncoder { return chooseCPU(hasElement) }
+
+// conversionEncoder picks HEVC on the GPU, else H.264 on the CPU. The CPU also
+// stands in where VA-API only encodes H.264.
+func conversionEncoder() (videoEncoder, error) {
+	var failed []string
+	for _, e := range append(pickEncoders("hevc"), convertCPU()...) {
+		if e.kind != kindVAAPI {
+			if err := encoderWorks(e); err != nil {
+				failed = append(failed, err.Error())
+				continue
+			}
+		}
+		return e, nil
+	}
+	msg := "no working encoder to convert with"
+	if len(failed) > 0 {
+		msg += ": " + strings.Join(failed, "; ")
+	}
+	return videoEncoder{}, errors.New(msg)
+}
+
+// convertVideo re-encodes file into an MP4 the TV plays, reporting progress
+// from 0 to 1.
 func convertVideo(ctx context.Context, file string, v videoInfo, progress func(float64)) (string, error) {
-	w, h := v.target()
-	desc := convertPipeline(v)
+	e, err := conversionEncoder()
+	if err != nil {
+		return "", err
+	}
+	var desc string
+	if e.kind == kindVAAPI {
+		desc = convertPipeline(v)
+	} else {
+		desc = systemPipeline(v, e)
+	}
+	w, h := v.size(e)
 	out, err := newCacheFile("conv.mp4")
 	if err != nil {
 		return "", err
 	}
 	start := time.Now()
-	log.Printf("converting %dx%d %s to %dx%d HEVC: %s", v.width, v.height, v.codec, w, h, desc)
+	codec := map[string]string{"h264": "H.264", "hevc": "HEVC"}[e.codec]
+	log.Printf("converting %dx%d %s to %dx%d %s with %s (%s): %s", v.width, v.height, v.codec, w, h, codec, e.element, e.kind, desc)
 	err = runGst(ctx, desc, map[string]map[string]string{
 		"src":  {"location": file},
 		"sink": {"location": out},
 		"mux":  {"faststart-file": out + ".part"},
 	}, progress)
 	if err != nil {
+		// CUDA can break after its test passed, by a suspend for example.
+		if e.kind == kindNVENC && ctx.Err() == nil {
+			forgetTests()
+		}
 		return out, err
+	}
+	if progress != nil {
+		progress(1) // runGst only reports twice a second
 	}
 	log.Printf("converted in %s", time.Since(start).Round(time.Millisecond))
 	return out, nil
