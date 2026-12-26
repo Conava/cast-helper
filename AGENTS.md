@@ -24,6 +24,7 @@ Everything is one `main` package without subpackages.
 | `encoder.go` | Encoder choice (VA-API, NVENC, CPU), the NVENC and CPU mirroring pipelines, the OpenGL and copy capture ways |
 | `convert.go`, `remux.go`, `thumbs.go` | Video conversion, MKV remuxing, thumbnails |
 | `youtube.go` | YouTube links through the YouTube app of the TV |
+| `dmabuf.go` | Buffers of the screen that NVIDIA's driver would turn black in OpenGL |
 | `mpris.go` | The cast as an MPRIS player |
 | `gst.go` | GStreamer loaded at runtime through purego |
 | `deps.go` | The dependency table, distro detection, `check` and `install-missing` |

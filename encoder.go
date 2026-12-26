@@ -17,8 +17,8 @@ import (
 // choice, by the CPU. There are two ways to get the picture from the compositor
 // to the encoder: OpenGL, where the GPU scales it, and a copy through system
 // memory. Whether a compositor's buffers can be imported in OpenGL only shows
-// with the first frame, so startWays waits for one and otherwise tries the next
-// way.
+// with the first frame (see dmabuf.go), so startWays waits for one and otherwise
+// tries the next way.
 
 const (
 	kindVAAPI = "vaapi"
@@ -318,6 +318,9 @@ in vec2 a_texcoord;
 out vec2 v_texcoord;
 void main() { gl_Position = a_position; v_texcoord = a_texcoord; }"`
 
+// captureMemory are the caps of pictures in shared memory.
+const captureMemory = "video/x-raw,pixel-aspect-ratio=1/1"
+
 // scaleTo takes the compositor's picture and scales it into w x h with borders.
 // raw are the caps it ends in.
 func (e videoEncoder) scaleTo(way captureWay, w, h int) (desc, raw string) {
@@ -325,10 +328,10 @@ func (e videoEncoder) scaleTo(way captureWay, w, h int) (desc, raw string) {
 	format := fmt.Sprintf("format=%s,colorimetry=bt709,%s", e.format, size)
 	raw = "video/x-raw," + format
 	if way == wayCopy {
-		return "video/x-raw,pixel-aspect-ratio=1/1 ! videoconvertscale add-borders=true n-threads=2 ! " + raw, raw
+		return captureMemory + " ! videoconvertscale add-borders=true n-threads=2 ! " + raw, raw
 	}
 	gl := "video/x-raw(memory:GLMemory),"
-	desc = "video/x-raw(ANY),pixel-aspect-ratio=1/1 ! glupload ! glcolorconvert ! " + fitShader + " ! " + gl + size + " ! glcolorconvert ! " + gl + format
+	desc = "capsfilter name=capture caps=video/x-raw(ANY),pixel-aspect-ratio=1/1 ! glupload name=upload ! glcolorconvert ! " + fitShader + " ! " + gl + size + " ! glcolorconvert ! " + gl + format
 	if e.glMemory {
 		return desc, gl + format
 	}
@@ -412,12 +415,16 @@ func (p *gstPipeline) awaitOutput(ctx context.Context, limit time.Duration) erro
 			return ctx.Err()
 		default:
 		}
+		if p.watch != nil && p.watch.refused.Load() {
+			return errLinear
+		}
 		var b []byte
 		end := true // stays so when Stop has freed the pipeline
 		p.use(func() { b, end = p.tryPull() })
 		switch {
 		case len(b) > 0:
 			p.pending = b
+			p.delivered.Store(true)
 			return nil
 		case end:
 			select {

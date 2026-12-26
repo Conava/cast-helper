@@ -11,10 +11,14 @@ import (
 )
 
 // inE2EChild runs scenario in a child process with its own registry and cache,
-// and without a VA-API driver, as on a machine that has no GPU encoder.
+// and without a VA-API driver or NVENC, as on a machine that has no GPU encoder.
 func inE2EChild(t *testing.T, scenario func(t *testing.T)) {
 	if os.Getenv("CAST_E2E_CHILD") != "" {
 		set(t, &nvEncoders, func() []videoEncoder { return nil })
+		pick := pickEncoders
+		set(t, &pickEncoders, func(codec string) []videoEncoder {
+			return slices.DeleteFunc(pick(codec), func(e videoEncoder) bool { return e.kind == kindNVENC })
+		})
 		scenario(t)
 		return
 	}

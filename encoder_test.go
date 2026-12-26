@@ -82,7 +82,7 @@ func TestScreenPipelineNVENC(t *testing.T) {
 		size    = "width=1920,height=1080,pixel-aspect-ratio=1/1"
 		glRaw   = "video/x-raw(memory:GLMemory),format=NV12,colorimetry=bt709," + size
 		copyRaw = "video/x-raw,format=NV12,colorimetry=bt709," + size
-		gl      = "video/x-raw(ANY),pixel-aspect-ratio=1/1 ! glupload ! glcolorconvert ! {shader} ! " +
+		gl      = "capsfilter name=capture caps=video/x-raw(ANY),pixel-aspect-ratio=1/1 ! glupload name=upload ! glcolorconvert ! {shader} ! " +
 			"video/x-raw(memory:GLMemory)," + size + " ! glcolorconvert ! " + glRaw
 		copied = "video/x-raw,pixel-aspect-ratio=1/1 ! videoconvertscale add-borders=true n-threads=2 ! " + copyRaw
 		rate   = " ! videorate skip-to-first=true ! "
@@ -132,7 +132,7 @@ func TestScreenPipelineCPU(t *testing.T) {
 	const (
 		src  = "pipewiresrc name=src fd=5 path=7 do-timestamp=true keepalive-time=17 ! "
 		size = "width=1920,height=1080,pixel-aspect-ratio=1/1"
-		gl   = "video/x-raw(ANY),pixel-aspect-ratio=1/1 ! glupload ! glcolorconvert ! {shader} ! video/x-raw(memory:GLMemory)," + size +
+		gl   = "capsfilter name=capture caps=video/x-raw(ANY),pixel-aspect-ratio=1/1 ! glupload name=upload ! glcolorconvert ! {shader} ! video/x-raw(memory:GLMemory)," + size +
 			" ! glcolorconvert ! video/x-raw(memory:GLMemory),format={format},colorimetry=bt709," + size + " ! gldownload ! "
 		copied = "video/x-raw,pixel-aspect-ratio=1/1 ! videoconvertscale add-borders=true n-threads=2 ! "
 		raw    = "video/x-raw,format={format},colorimetry=bt709," + size
@@ -268,20 +268,24 @@ func windowKeepsItsShape(t *testing.T) {
 	red, black := [3]int{63, 102, 240}, [3]int{16, 128, 128}
 	software := videoEncoder{format: "NV12"}
 	nvenc := videoEncoder{format: "NV12", glMemory: true}
+	const inMemory = " ! " + ownMemory
 	for _, c := range []struct {
-		name, src, caps string // caps: of the frames the source hands over
+		name, src, caps string // caps: of the frames the source hands over, src: how it makes them
 		way             captureWay
 		enc             videoEncoder
 		out             string // brings the frames to system memory
 		needs           []string
 	}{
-		{"OpenGL", "", "video/x-raw", wayGL, software, "", []string{"glupload", "glshader"}},
+		{"OpenGL", inMemory, "video/x-raw", wayGL, software, "", []string{"glupload", "glshader"}},
 		{"OpenGL from DMA-BUFs", " ! vapostproc", "video/x-raw(memory:DMABuf),format=DMA_DRM", wayGL, software, "", []string{"glupload", "glshader", "vapostproc"}},
-		{"OpenGL into NVENC", "", "video/x-raw", wayGL, nvenc, "gldownload ! video/x-raw,format=NV12 ! ", []string{"glupload", "glshader"}},
-		{"copy", "", "video/x-raw", wayCopy, software, "", []string{"videoconvertscale"}},
+		{"OpenGL into NVENC", inMemory, "video/x-raw", wayGL, nvenc, "gldownload ! video/x-raw,format=NV12 ! ", []string{"glupload", "glshader"}},
+		{"copy", inMemory, "video/x-raw", wayCopy, software, "", []string{"videoconvertscale"}},
 	} {
 		t.Run(c.name, func(t *testing.T) {
 			needElements(t, c.needs...)
+			if _, minor, _ := gstRelease(); slices.Contains(c.needs, "vapostproc") && minor < 28 {
+				t.Skip("before GStreamer 1.28 vapostproc can name its layouts wrongly, and glupload may not link to it")
+			}
 			scale, _ := c.enc.scaleTo(c.way, w, h)
 			p, err := startGstPipeline("videotestsrc is-live=true pattern=red ! video/x-raw,format=BGRx,framerate=30/1" + c.src +
 				// delayed: otherwise a frame of the old size can fail the negotiation.
@@ -344,6 +348,11 @@ func windowKeepsItsShape(t *testing.T) {
 	}
 }
 
+// ownMemory follows a test source that stands in for pipewiresrc, which brings
+// its own memory. A test source would take DMA-BUFs from glupload 1.28 instead,
+// and those are linear.
+const ownMemory = "identity drop-allocation=true"
+
 // testX264 stands in for NVENC where the pipelines have to run.
 var testX264 = videoEncoder{kind: "test", codec: "h264", element: "x264enc", format: "NV12", bitrateScale: 1,
 	live: "speed-preset=ultrafast tune=zerolatency threads=2 key-int-max=%d bitrate=%d"}
@@ -373,7 +382,7 @@ func newWayStarter(t *testing.T, broken func(string) string) *wayStarter {
 }
 
 func (s *wayStarter) start(way captureWay) (*gstPipeline, error) {
-	desc := "videotestsrc name=src is-live=true pattern=ball ! video/x-raw,format=BGRx,width=640,height=360,framerate=30/1 ! identity ! " +
+	desc := "videotestsrc name=src is-live=true pattern=ball ! video/x-raw,format=BGRx,width=640,height=360,framerate=30/1 ! " + ownMemory + " ! " +
 		testX264.fromCapture(way, screenFormat{640, 360, 30, 2000})
 	if way == wayGL || s.bothBroken {
 		desc = s.broken(desc)

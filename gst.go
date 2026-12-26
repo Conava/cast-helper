@@ -150,6 +150,7 @@ type gstPipeline struct {
 	once            sync.Once
 	unuse           func() // see useGst
 	stopped         atomic.Bool
+	delivered       atomic.Bool // awaitOutput has seen a picture
 	failed          chan string // receives the error message if the pipeline fails
 	watch           *sourceWatch
 	busDone         chan struct{} // closed when the bus goroutine has returned
@@ -231,6 +232,7 @@ func startPipeline(desc string, screen, bounded bool, reopen func() (int, error)
 		if src := gstBinGetByName(pipe, "src"); src != 0 {
 			p.watch = watchSource(src, bounded)
 			p.watch.reopen = reopen
+			p.watch.watchUpload(pipe)
 		}
 	}
 	if gstElementSetState(pipe, gstStatePlaying) == 0 {
@@ -313,6 +315,11 @@ func (p *gstPipeline) watchScreen() {
 			switch {
 			case p.stopped.Load():
 				return
+			case w.awaitsMemory.Load() && (strings.Contains(reason, formatRefused) || strings.Contains(reason, "not-negotiated")):
+				reason = errLinear.Error() + ", and it offers no shared memory: " + reason
+				log.Printf("pipeline error: %s", reason)
+				p.failed <- reason
+				return
 			case strings.Contains(reason, formatForgotten):
 				w.renegotiate(p)
 			case w.mayBeClosing():
@@ -322,6 +329,12 @@ func (p *gstPipeline) watchScreen() {
 				p.failed <- reason
 				return
 			}
+		}
+		// Before the first picture, awaitOutput gives up on this pipeline instead.
+		if w.refused.Load() && p.delivered.Load() && !w.useSharedMemory(p) {
+			log.Printf("pipeline error: %v", errLinear)
+			p.failed <- errLinear.Error()
+			return
 		}
 		if !w.stale(time.Now()) {
 			continue
@@ -516,6 +529,11 @@ type sourceWatch struct {
 	lostOnce sync.Once
 
 	limit *rateLimit // nil passes every frame
+
+	linear       linearCheck
+	refused      atomic.Bool // a buffer was dropped because it would stay black
+	inMemory     bool        // the source was told to send shared memory
+	awaitsMemory atomic.Bool // no picture has come since
 }
 
 const (
@@ -565,8 +583,11 @@ func (w *sourceWatch) buffer(buf unsafe.Pointer) bool {
 	b := (*gstBuffer)(buf)
 	b.pts = uint64(now.Sub(w.started))
 	b.dts = b.pts
-	caps := gstPadGetCurrentCaps(w.pad)
-	pass, release := w.observe(caps, gstBufferPeekMemory(buf, 0), now)
+	caps, mem := gstPadGetCurrentCaps(w.pad), gstBufferPeekMemory(buf, 0)
+	pass, release := w.observe(caps, mem, now)
+	if release != caps && w.linear.upload != 0 {
+		w.linear.tiled = isTiled(caps)
+	}
 	if release != 0 {
 		if release != caps {
 			// vapostproc sizes its surfaces for frames in shared memory by the last
@@ -578,6 +599,11 @@ func (w *sourceWatch) buffer(buf unsafe.Pointer) bool {
 		}
 		gstMiniObjectUnref(release)
 	}
+	if w.linear.staysBlack(mem) {
+		w.refused.Store(true)
+		return false
+	}
+	w.awaitsMemory.Store(false)
 	return pass && w.due()
 }
 
@@ -647,7 +673,8 @@ func (w *sourceWatch) renegotiate(p *gstPipeline) {
 		return
 	}
 	debugf("the format of the screen cast changed, reconnecting to it")
-	gstElementSetState(w.src, gstStateNull)
+	w.stopSource()
+	w.refused.Store(false)
 	// After an error PipeWire 1.4 leaves unread messages on the connection, and
 	// the next client on it may never get an answer.
 	if w.reopen != nil {
@@ -676,12 +703,15 @@ func (w *sourceWatch) reconnectSource(stopped *atomic.Bool) bool {
 		return false
 	}
 	log.Printf("no new video frame since a format change, reconnecting to the screen cast")
-	gstElementSetState(w.src, gstStateNull)
+	w.stopSource()
 	// This freed the frame that the keepalive repeats. The next frame often gets
 	// its address, and a window that stands still sends only that one.
 	w.mu.Lock()
 	w.mem = 0
 	w.mu.Unlock()
+	if w.linear.upload != 0 {
+		gstElementSyncState(w.linear.upload)
+	}
 	gstElementSyncState(w.src)
 	return true
 }
@@ -701,6 +731,9 @@ func (w *sourceWatch) close() {
 	sources.Delete(w.id)
 	gstObjectUnref(w.pad)
 	gstObjectUnref(w.src)
+	if w.linear.upload != 0 {
+		gstObjectUnref(w.linear.upload)
+	}
 	w.mu.Lock()
 	if w.caps != 0 {
 		gstMiniObjectUnref(w.caps)
