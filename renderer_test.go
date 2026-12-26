@@ -8,6 +8,7 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"os"
+	"path"
 	"path/filepath"
 	"slices"
 	"strconv"
@@ -667,6 +668,24 @@ func TestASongThatBreaksOffIsPassedOver(t *testing.T) {
 				t.Errorf("errors %v", got)
 			}
 		})
+	}
+}
+
+// A paused song that is then stopped on the device was stopped by someone, also
+// when its stream has broken off meanwhile.
+func TestAPausedSongThatBrokeOffIsntPassedOver(t *testing.T) {
+	f := newFakeRenderer(t, "Study", false)
+	cast := castTo(t, f, queueOptions{}, 0, song(t, "a.mp3"), song(t, "b.mp3"))
+	cast.playing(t, 0)
+	cast.control(command{Cmd: "pause"})
+	cast.wait(t, "pause", func(st map[string]any) bool { return st["playerState"] == "PAUSED" })
+	f.mu.Lock()
+	uri := f.uri
+	f.mu.Unlock()
+	cast.server().note(path.Base(uri), true)
+	f.set(func() { f.state = "STOPPED" })
+	if code := cast.waitEnd(t); code != "receiverStopped" || count(f.did(), "SetAVTransportURI") != 1 {
+		t.Errorf("ended with %q, device did %v", code, f.did())
 	}
 }
 

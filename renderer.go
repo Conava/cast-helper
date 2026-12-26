@@ -832,7 +832,7 @@ func (l *rendererLoop) follow(info, where map[string]string) {
 	duration, _ := parseClock(where["TrackDuration"])
 
 	m.mu.Lock()
-	known := m.st.Duration
+	known, paused := m.st.Duration, m.st.PlayerState == "PAUSED"
 	m.mu.Unlock()
 	atEnd := known > 0 && expected >= known-endSlack
 	if state == "PLAYING" && l.next != nil && atEnd && hasPosition && at < endSlack && expected-at > endSlack && time.Now().After(l.settled) {
@@ -844,7 +844,7 @@ func (l *rendererLoop) follow(info, where map[string]string) {
 		broken := info["CurrentTransportStatus"] == "ERROR_OCCURRED" || m.srv.brokeOff(it.media.url)
 		switch {
 		case l.pending != nil:
-		case l.started && !atEnd && broken:
+		case l.started && !atEnd && broken && !paused:
 			l.failed("loadFailed", fmt.Errorf("%s: it broke off", it.title))
 		case !l.started && (info["CurrentTransportStatus"] == "ERROR_OCCURRED" || time.Since(l.loadedAt) > loadTime):
 			l.failed("loadFailed", fmt.Errorf("%s: the device doesn't play it", it.title))
