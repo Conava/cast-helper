@@ -10,6 +10,7 @@ import (
 	"os"
 	"path/filepath"
 	"slices"
+	"strconv"
 	"strings"
 	"testing"
 	"time"
@@ -267,6 +268,76 @@ func TestASlowRendererStaysInControl(t *testing.T) {
 	cast.waitEnd(t)
 	if d := time.Since(sent); d > 3500*time.Millisecond {
 		t.Errorf("stopping took %v", d)
+	}
+}
+
+// A client's commands are read one after the other, so a slow device must not
+// hold up the one that stops it.
+func TestStopDoesntWaitBehindOtherCommands(t *testing.T) {
+	f := newFakeRenderer(t, "Study", false)
+	songs := []queueSource{song(t, "a.mp3"), song(t, "b.mp3"), song(t, "c.mp3"), song(t, "d.mp3")}
+	cast := castTo(t, f, queueOptions{}, 0, songs...)
+	cast.playing(t, 0)
+	cast.h.mu.Lock()
+	cast.h.sess = cast.mediaSession
+	cast.h.mu.Unlock()
+	f.set(func() { f.delay = time.Second })
+	sent := time.Now()
+	for range 30 {
+		cast.h.handle(command{Cmd: "next"}, nil)
+		cast.h.handle(command{Cmd: "pause"}, nil)
+	}
+	cast.h.handle(command{Cmd: "stop"}, nil)
+	if d := time.Since(sent); d > 500*time.Millisecond {
+		t.Errorf("the stop was read after %v", d)
+	}
+	cast.waitEnd(t)
+}
+
+func TestWaitingCommandsAreMerged(t *testing.T) {
+	for name, c := range map[string]struct{ in, want string }{
+		"steps add up":                      {"next next previous next", "step+2"},
+		"steps that cancel out":             {"next previous", ""},
+		"only the last seek":                {"seek1 seek2 seek3", "seek3"},
+		"only the last of pause and play":   {"pause resume pause", "pause"},
+		"a pause before a step stays first": {"next pause next", "pause step+2"},
+		"a jump replaces steps":             {"next next jump5 next", "jump5 step+1"},
+		"an edit replaces what it names":    {"next jump5 edit1 next edit2", "edit2"},
+		"others stay in order":              {"repeat1 seek4 slideshow2", "repeat1 seek4 slideshow2"},
+	} {
+		o := newOrders()
+		for _, in := range strings.Fields(c.in) {
+			name := strings.TrimRight(in, "0123456789")
+			n, _ := strconv.Atoi(in[len(name):])
+			o.add(command{Cmd: name, Index: n, Position: float64(n)})
+		}
+		var got []string
+		for cmd, ok := o.take(); ok; cmd, ok = o.take() {
+			switch {
+			case cmd.Cmd == "step":
+				got = append(got, fmt.Sprintf("step%+d", cmd.Index))
+			case cmd.Index > 0:
+				got = append(got, fmt.Sprint(cmd.Cmd, cmd.Index))
+			default:
+				got = append(got, cmd.Cmd)
+			}
+		}
+		if s := strings.Join(got, " "); s != c.want {
+			t.Errorf("%s: %q became %q, want %q", name, c.in, s, c.want)
+		}
+	}
+}
+
+func TestMergedStepsStopAtTheEnds(t *testing.T) {
+	f := newFakeRenderer(t, "Study", false)
+	cast := castTo(t, f, queueOptions{}, 0, song(t, "a.mp3"), song(t, "b.mp3"), song(t, "c.mp3"))
+	cast.playing(t, 0)
+	cast.control(command{Cmd: "step", Index: 14})
+	cast.playing(t, 2)
+	cast.control(command{Cmd: "step", Index: -14})
+	cast.playing(t, 0)
+	if n := count(f.did(), "SetAVTransportURI"); n != 3 {
+		t.Errorf("loaded %d items, want each target once", n)
 	}
 }
 

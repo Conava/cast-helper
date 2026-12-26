@@ -23,6 +23,7 @@ Everything is one `main` package without subpackages.
 | `queue.go`, `media.go`, `music.go` | Files, links and queues on the media player of the receiver |
 | `upnp.go` | DLNA and Sonos: SSDP search, device descriptions, SOAP calls |
 | `renderer.go` | Queues on a DLNA or Sonos device, with its own loop |
+| `orders.go` | Commands waiting for a slow DLNA or Sonos device, merged |
 | `sonos.go` | Sonos groups and their volume |
 | `relay.go` | Links passed on to DLNA and Sonos devices, keeping links out of the log |
 | `convert.go`, `remux.go`, `thumbs.go` | GPU conversion, MKV remuxing, thumbnails |

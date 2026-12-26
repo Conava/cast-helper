@@ -548,28 +548,13 @@ func (l *rendererLoop) run(stopped func(string, error) (string, error)) (string,
 		case <-l.advance:
 			l.advance = nil
 			l.ended()
-		case c := <-m.cmds:
-			l.command(l.newestSeek(c))
+		case <-m.orders.added:
+			if c, ok := m.orders.take(); ok {
+				l.command(c)
+			}
 			poll.Reset(min(rendererPoll, 300*time.Millisecond))
 		}
 	}
-}
-
-// newestSeek skips to the last of several seeks, which a slow device would
-// otherwise work through one by one.
-func (l *rendererLoop) newestSeek(c command) command {
-	for c.Cmd == "seek" {
-		select {
-		case later := <-l.m.cmds:
-			if later.Cmd != "seek" {
-				l.command(c)
-			}
-			c = later
-		default:
-			return c
-		}
-	}
-	return c
 }
 
 func (l *rendererLoop) changed() {
@@ -945,13 +930,26 @@ func (l *rendererLoop) seek(to float64) {
 	l.settled = time.Now().Add(settleTime)
 }
 
+// step goes delta items on, as far as there are any.
 func (l *rendererLoop) step(delta int) {
 	m := l.m
+	one := 1
+	if delta < 0 {
+		one, delta = -1, -delta
+	}
 	m.mu.Lock()
-	i := m.stepTo(delta)
+	from, to := m.index, -1
+	for range delta {
+		i := m.stepTo(one)
+		if i < 0 {
+			break
+		}
+		m.index, to = i, i
+	}
+	m.index = from
 	m.mu.Unlock()
-	if i >= 0 {
-		l.show(i)
+	if to >= 0 {
+		l.show(to)
 	}
 }
 
@@ -967,10 +965,8 @@ func (l *rendererLoop) command(c command) {
 		}
 	}
 	switch c.Cmd {
-	case "next":
-		l.step(1)
-	case "previous":
-		l.step(-1)
+	case "step":
+		l.step(c.Index)
 	case "jump":
 		if c.Index >= 0 && c.Index < len(m.items) {
 			l.show(c.Index)

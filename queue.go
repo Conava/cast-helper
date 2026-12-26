@@ -63,6 +63,7 @@ type mediaSession struct {
 	video     *queueItem // what the YouTube app plays, nil in the media app
 	stopMpris func()
 	player    *Player
+	orders    *orders   // commands for a DLNA renderer or Sonos speaker
 	renderer  *renderer // while playing on a DLNA renderer or Sonos speaker
 }
 
@@ -142,7 +143,7 @@ func newQueueItem(src queueSource) *queueItem {
 func newMediaSession(h *helper, d device, sources []queueSource, index int, opts queueOptions) *mediaSession {
 	ctx, cancel := context.WithCancel(context.Background())
 	m := &mediaSession{h: h, dev: d, opts: opts, ctx: ctx, cancel: cancel, done: make(chan struct{}),
-		cmds: make(chan command, 8), ready: make(chan *queueItem, 8), phase: "starting", index: index}
+		cmds: make(chan command, 8), orders: newOrders(), ready: make(chan *queueItem, 8), phase: "starting", index: index}
 	for _, s := range sources {
 		m.items = append(m.items, newQueueItem(s))
 	}
@@ -262,6 +263,10 @@ func (m *mediaSession) SetVolume(level float64) {
 
 // control hands a command to the run loop, which owns the queue.
 func (m *mediaSession) control(c command) {
+	if m.dev.upnp != nil {
+		m.orders.add(c)
+		return
+	}
 	select {
 	case m.cmds <- c:
 	case <-m.ctx.Done():
