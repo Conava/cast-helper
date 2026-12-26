@@ -343,6 +343,8 @@ func (s *session) run() (code string, err error) {
 		return "", nil
 	case <-windowClosed:
 		return "", nil
+	case <-video.stuck:
+		return stopped("deviceLost", errors.New("the receiver stopped acknowledging video"))
 	case <-vpipe.Lost():
 		return "", nil
 	case msg := <-vpipe.failed:
