@@ -33,7 +33,7 @@ const (
 	maxUPnPBody = 256 << 10
 	// A round of the search has at most this many devices.
 	maxRenderers = 64
-	maxPerHost   = 4 // so that one can't take all of them
+	maxPerHost   = 16 // so that one can't take all of them, but a bridge fits
 	maxUPnPName  = 100
 
 	svcTransport   = "AVTransport"
