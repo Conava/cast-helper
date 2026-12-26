@@ -4,7 +4,8 @@ import "errors"
 
 // The VA-API H.264 encoder writes no colour description, so receivers have to
 // guess the matrix, and some guess BT.601 for the BT.709 frames vapostproc
-// produces. withBT709 rewrites an SPS NAL unit to state BT.709, limited range.
+// produces. withBT709 rewrites an SPS NAL unit, from any H.264 encoder, to state
+// BT.709, limited range.
 
 type bitReader struct {
 	b   []byte

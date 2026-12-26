@@ -21,12 +21,13 @@ Everything is one `main` package without subpackages.
 | `hyprland.go` | Hyprland event socket: finds the shared window and reports when it closes |
 | `airplay.go` | AirPlay mirroring through the control socket of doubletake |
 | `queue.go`, `media.go`, `music.go` | Files, links and queues on the media player of the receiver |
-| `convert.go`, `remux.go`, `thumbs.go` | GPU conversion, MKV remuxing, thumbnails |
+| `encoder.go` | Encoder choice (VA-API, NVENC, CPU), the NVENC and CPU mirroring pipelines, the OpenGL and copy capture ways |
+| `convert.go`, `remux.go`, `thumbs.go` | Video conversion, MKV remuxing, thumbnails |
 | `youtube.go` | YouTube links through the YouTube app of the TV |
 | `mpris.go` | The cast as an MPRIS player |
 | `gst.go` | GStreamer loaded at runtime through purego |
 | `deps.go` | The dependency table, distro detection, `check` and `install-missing` |
-| `va.go` | Why an installed va plugin offers no encoder: GPU vendors, the Intel driver |
+| `va.go` | Why no GPU encodes: GPU vendors, the Intel driver, NVIDIA's driver |
 | `flake.nix`, `nix/` | The Nix flake: package, doubletake package, NixOS module |
 
 ## Rules
@@ -49,8 +50,11 @@ echo '{"cmd": "check"}' | timeout 5 ./cast-helper
 Tests can't replace a real cast.
 For anything that reaches a device, build it through the dev script of the Cast plugin (`./dev reload Cast` in a dux-plugins checkout next to this one) and hand over the steps for a manual test on real hardware: what to cast, to which kind of device, and what the TV should show.
 `-ldflags "-X main.fakeMissing=a,b"` makes a build report those dependency ids as missing, to test how a client handles it.
-`-ldflags "-X main.fakeGPU=nvidia"` (or `intel`, `amd`, `intel,nvidia`) hides the VA-API encoders and fakes the GPUs.
-The va plugin and Intel driver checks stay real, so this needs `gst-plugin-va` installed, and `intel` gives `intelDriver` only where Intel's driver is not installed.
+`-ldflags "-X main.fakeGPU=nvidia"` (or `intel`, `amd`, `intel,nvidia`) hides VA-API and NVENC, which leads to the CPU encoder, and fakes the GPUs.
+The va plugin, Intel driver and NVIDIA driver checks stay real, so this needs `gst-plugin-va` installed, and `intel` gives `intelDriver` only where Intel's driver is not installed.
+`-ldflags "-X main.fakeMissing=gst-plugins-ugly"` hides the CPU encoder.
+`CAST_CAPTURE=gl` or `copy` limits NVENC and CPU mirroring to OpenGL or to the copy through memory.
+Tests that run OpenGL pipelines do so in a child process (`inGLChild`), because an AMD video encoder once faulted in a process that used both OpenGL and VA-API encoding.
 
 ## Shipping
 

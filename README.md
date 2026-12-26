@@ -8,7 +8,7 @@ You install it once, and every app that uses it shares the same cast, so you can
 
 ## Features
 
-- Screen mirroring incl. sound, encoded on the GPU in real time. Chromecast gets up to 1080p at 60 fps. AirPlay receivers such as an Apple TV work too.
+- Screen mirroring incl. sound, encoded in real time, on the GPU where it can. Chromecast gets up to 1080p at 60 fps. AirPlay receivers such as an Apple TV work too.
 - Sound on the cast device, on your computer, or on both.
 - Videos, photos and music on Chromecast devices, with title, artist and cover on the TV. Incompatible files like 8K video, AV1 or HEIC photos are converted on the fly.
 - Queues of files and links, photo shows on a timer, and `.m3u` and `.pls` playlists.
@@ -28,7 +28,21 @@ A TV that speaks both Chromecast and AirPlay allows to select the connection pro
 ## Installation
 
 cast-helper runs on Linux, on x86_64 and aarch64. 
-It finds devices through Avahi and uses GStreamer to encode and convert, and mirroring requires a GPU driver that can encode H.264 or HEVC through VA-API.
+It finds devices through Avahi and uses GStreamer to encode and convert.
+
+### Video encoding
+
+Mirroring to a Chromecast encodes on the GPU through VA-API when your driver can encode H.264 or HEVC that way.
+Otherwise it uses NVENC on NVIDIA GPUs, and if that doesn't work either, the CPU.
+The CPU encodes H.264 at 1080p at most and needs much more power.
+Videos the cast device can't play are converted to HEVC on the GPU, or else to H.264 on the CPU.
+Without GPU encoding, you need the CPU encoder package from the optional dependencies below.
+
+NVENC needs NVIDIA's proprietary driver and GStreamer 1.24 or newer, plus these packages:
+
+- Arch Linux: `nvidia-utils`
+- Debian: `libnvidia-encode1` and `libcuda1`, from `non-free`
+- Fedora: `xorg-x11-drv-nvidia-cuda-libs`, from RPM Fusion
 
 ### Arch Linux
 
@@ -45,12 +59,12 @@ yay -S cast-helper
 sudo systemctl enable --now avahi-daemon
 ```
 
-Optional dependencies for more formats, sound on the TV only, HEIC photos and AirPlay:
+Optional dependencies for more formats, encoding on the CPU, sound on the TV only, HEIC photos and AirPlay:
 ```bash
-yay -S --needed --asdeps gst-plugins-good gst-libav libheif pipewire libpulse doubletake-bin
+yay -S --needed --asdeps gst-plugins-good gst-plugins-ugly gst-libav libheif pipewire libpulse doubletake-bin
 ```
 
-Intel GPUs also need Intel's VA-API driver, `intel-media-driver`, for mirroring and video conversion.
+Intel GPUs also need Intel's VA-API driver, `intel-media-driver`, to encode on the GPU.
 
 ### Debian, Ubuntu, Fedora, openSUSE
 
@@ -60,21 +74,21 @@ Debian / Ubuntu:
 
 ```bash
 sudo apt install avahi-daemon gstreamer1.0-plugins-base gstreamer1.0-plugins-bad gstreamer1.0-pipewire \
-  gstreamer1.0-plugins-good gstreamer1.0-libav pipewire-bin libheif-examples
+  gstreamer1.0-plugins-good gstreamer1.0-plugins-ugly gstreamer1.0-gl gstreamer1.0-libav pipewire-bin libheif-examples
 ```
 
 Fedora:
 
 ```bash
 sudo dnf install avahi gstreamer1-plugins-base gstreamer1-plugins-bad-free pipewire-gstreamer \
-  gstreamer1-plugins-good gstreamer1-plugin-libav pipewire-utils libheif-tools
+  gstreamer1-plugins-good gstreamer1-plugin-openh264 openh264 gstreamer1-plugin-libav pipewire-utils libheif-tools
 ```
 
 openSUSE:
 
 ```bash
 sudo zypper install avahi gstreamer-plugins-base gstreamer-plugins-bad gstreamer-plugin-pipewire \
-  gstreamer-plugins-good gstreamer-plugins-libav pipewire-tools
+  gstreamer-plugins-good libopenh264-8 gstreamer-plugins-libav pipewire-tools
 ```
 
 Then start Avahi:
@@ -83,7 +97,7 @@ Then start Avahi:
 sudo systemctl enable --now avahi-daemon
 ```
 
-Fedora's and openSUSE's Mesa can't encode H.264 or HEVC. For mirroring, install the full drivers from [RPM Fusion](https://rpmfusion.org/Howto/Multimedia) or [Packman](https://en.opensuse.org/Additional_package_repositories#Packman).
+Fedora's and openSUSE's Mesa can't encode H.264 or HEVC. To encode on the GPU, install the full drivers from [RPM Fusion](https://rpmfusion.org/Howto/Multimedia) or [Packman](https://en.opensuse.org/Additional_package_repositories#Packman).
 Intel GPUs also need Intel's VA-API driver: `intel-media-driver` on Arch and openSUSE, `intel-media-va-driver` on Debian and Ubuntu (`intel-media-va-driver-non-free` if that one offers no encoder), and `intel-media-driver` from RPM Fusion on Fedora.
 
 Now install cast-helper:
@@ -135,7 +149,8 @@ nix build github:Conava/cast-helper
 ### Building from source / other distributions
 
 Install Avahi and these GStreamer packages under your distribution's names: `gstreamer`, `gst-plugins-base`, `gst-plugins-bad`, `gst-plugin-pipewire` and `gst-plugin-va`.
-Optionally install `gst-plugins-good`, `gst-libav` and `libheif`. 
+Optionally install `gst-plugins-good`, `gst-plugins-ugly` (encoding on the CPU), `gst-libav` and `libheif`. 
+If your distribution packages GStreamer's OpenGL elements separately, install those too.
 Then build with Go 1.25 or newer:
 
 ```bash
