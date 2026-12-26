@@ -210,7 +210,7 @@ func startScreenPipeline(desc string, bounded bool) (*gstPipeline, error) {
 	return startPipeline(desc, true, bounded, nil)
 }
 
-func startPipeline(desc string, screen, bounded bool, reopen func() (int, error)) (*gstPipeline, error) {
+func startPipeline(desc string, noClock, bounded bool, reopen func() (int, error)) (*gstPipeline, error) {
 	if err := loadGst(); err != nil {
 		return nil, fmt.Errorf("loading GStreamer: %w", err)
 	}
@@ -227,7 +227,7 @@ func startPipeline(desc string, screen, bounded bool, reopen func() (int, error)
 		p.release()
 		return nil, fmt.Errorf("pipeline needs elements named enc and out")
 	}
-	if screen {
+	if noClock {
 		gstPipelineUseClock(pipe, 0)
 		if src := gstBinGetByName(pipe, "src"); src != 0 {
 			p.watch = watchSource(src, bounded)

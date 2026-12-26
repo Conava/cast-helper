@@ -345,6 +345,18 @@ func TestScreenPipelineIgnoresSourceTime(t *testing.T) {
 	}
 }
 
+// pipelineClock returns a ref to the clock of p, 0 when it has none.
+func pipelineClock(t *testing.T, p *gstPipeline) uintptr {
+	t.Helper()
+	lib, err := purego.Dlopen("libgstreamer-1.0.so.0", purego.RTLD_NOW|purego.RTLD_GLOBAL)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var getClock func(el uintptr) uintptr
+	purego.RegisterLibFunc(&getClock, lib, "gst_element_get_clock")
+	return getClock(p.pipe)
+}
+
 // TestScreenPipelineHasNoClock needs GStreamer. pipewiresrc offers a clock of
 // its own, so having none has to be forced.
 func TestScreenPipelineHasNoClock(t *testing.T) {
@@ -359,17 +371,11 @@ func TestScreenPipelineHasNoClock(t *testing.T) {
 		t.Fatal(err)
 	}
 	defer plain.Stop()
-	lib, err := purego.Dlopen("libgstreamer-1.0.so.0", purego.RTLD_NOW|purego.RTLD_GLOBAL)
-	if err != nil {
-		t.Fatal(err)
-	}
-	var getClock func(el uintptr) uintptr
-	purego.RegisterLibFunc(&getClock, lib, "gst_element_get_clock")
-	if clock := getClock(p.pipe); clock != 0 {
+	if clock := pipelineClock(t, p); clock != 0 {
 		gstObjectUnref(clock)
 		t.Error("the screen pipeline has a clock")
 	}
-	clock := getClock(plain.pipe)
+	clock := pipelineClock(t, plain)
 	if clock == 0 {
 		t.Fatal("a plain pipeline has no clock, so the check above proves nothing")
 	}
