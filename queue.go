@@ -461,8 +461,8 @@ func (m *mediaSession) run() (code string, err error) {
 		case "ready":
 			pending = nil
 			m.load(it)
-			if m.srv != nil && it.kind != "link" && unreachable == nil && !m.srv.fetched.Load() {
-				unreachable = time.After(10 * time.Second)
+			if m.srv != nil && (it.kind != "link" || m.relays(it.source)) && unreachable == nil && !m.srv.fetched.Load() {
+				unreachable = time.After(unreachableAfter)
 			}
 			if photo && m.autoAdvance() {
 				advance = time.After(time.Duration(m.opts.Interval) * time.Second)

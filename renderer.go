@@ -666,7 +666,7 @@ func (l *rendererLoop) load(it *queueItem) {
 		l.failed("loadFailed", fmt.Errorf("%s: %w", it.title, err))
 	default:
 		if !m.srv.fetched.Load() && l.unreachable == nil {
-			l.unreachable = time.After(10 * time.Second)
+			l.unreachable = time.After(unreachableAfter)
 		}
 		if photo {
 			m.setPhase("casting")

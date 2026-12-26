@@ -213,7 +213,10 @@ func typeByExt(file string) string {
 	return ""
 }
 
-var serverHeaderTime = 10 * time.Second // to ask for something on a connection
+var (
+	serverHeaderTime = 10 * time.Second // to ask for something on a connection
+	unreachableAfter = 10 * time.Second // that the device asked for nothing at all
+)
 
 // server serves only the files added to it, under a random path prefix, and
 // only to the TV.

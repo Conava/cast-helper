@@ -9,6 +9,7 @@ import (
 	"net/netip"
 	"strings"
 	"testing"
+	"time"
 )
 
 func TestARedirectDoesntPassTheLinkOn(t *testing.T) {
@@ -172,5 +173,32 @@ func TestReachOfAnAddress(t *testing.T) {
 		if ip, _ := netip.ParsePrefix(a.String()); ip.IsValid() && reachOf(ip.Addr()) != thisComputer {
 			t.Errorf("an address of this computer is %d", reachOf(ip.Addr()))
 		}
+	}
+}
+
+// With a firewall that blocks the port, nothing of a relayed link arrives.
+func TestAChromecastThatCantReachARelayedLink(t *testing.T) {
+	isolate(t)
+	was := unreachableAfter
+	unreachableAfter = 200 * time.Millisecond
+	t.Cleanup(func() { unreachableAfter = was })
+	local := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "audio/mp4")
+	}))
+	defer local.Close()
+	// Reaches the fake TV like 127.0.0.1, but doesn't count as this computer.
+	h, tv := newHelper(), newFakeTV(t)
+	m := newMediaSession(h, device{ID: "tv", Host: "0.0.0.0", Port: tv.port, Protocols: []string{"chromecast"}}, asSources(local.URL+"/a.m4a"), 0, queueOptions{})
+	h.sess = m
+	ended := make(chan string, 1)
+	go func() { code, _ := m.run(); ended <- code }()
+	t.Cleanup(func() { m.Stop(); m.Wait(5 * time.Second) })
+	select {
+	case code := <-ended:
+		if code != "serverUnreachable" {
+			t.Errorf("ended with %q", code)
+		}
+	case <-time.After(5 * time.Second):
+		t.Errorf("no end, state %v", m.status())
 	}
 }
