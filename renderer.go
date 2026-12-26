@@ -10,8 +10,8 @@ import (
 	"math"
 	"net"
 	"net/http"
+	"os"
 	"path"
-	"path/filepath"
 	"slices"
 	"strconv"
 	"strings"
@@ -302,10 +302,26 @@ func (m *mediaSession) prepareRelay(it *queueItem) error {
 		return errors.New("the parts of a segmented stream can't be passed on")
 	}
 	ct, ok := m.renderer.accepts(ct)
-	if !ok {
+	media := mediaInfo{contentType: ct, title: it.title}
+	switch {
+	case ok:
+		media.url = m.server().relay(fmt.Sprintf("%p%s", it, extByType(ct)), it.source, ct)
+	case strings.HasPrefix(ct, "audio/"), ct == "application/ogg":
+		file, err := m.download(it, it.source)
+		if err != nil {
+			it.code = "loadFailed"
+			return err
+		}
+		out, name, err := m.convertSong(it, file)
+		os.Remove(file)
+		if err != nil {
+			return err
+		}
+		media.contentType = name
+		media.url = m.server().add(fmt.Sprintf("%p%s", it, path.Ext(out)), out, name)
+	default:
 		return fmt.Errorf("%s doesn't play %s", m.dev.Name, ct)
 	}
-	media := mediaInfo{url: m.server().relay(fmt.Sprintf("%p%s", it, extByType(ct)), it.source, ct), contentType: ct, title: it.title}
 	m.describeSong(it, &media)
 	m.mu.Lock()
 	it.media = media
@@ -338,13 +354,6 @@ func extByType(ct string) string {
 	return ""
 }
 
-// songFormats are what a song is converted to, the first the device plays.
-var songFormats = []struct{ contentType, ext, encoder string }{
-	{"audio/flac", ".flac", "flacenc"},
-	{"audio/mpeg", ".mp3", "lamemp3enc target=bitrate cbr=true bitrate=320"},
-	{"audio/wav", ".wav", "wavenc"},
-}
-
 // fitRenderer checks a prepared file against what the device plays, and
 // converts a song that it doesn't.
 func (m *mediaSession) fitRenderer(it *queueItem, file, ct string) (string, string, error) {
@@ -360,26 +369,7 @@ func (m *mediaSession) fitRenderer(it *queueItem, file, ct string) (string, stri
 			return "", "", unsupported
 		}
 	}
-	for _, f := range songFormats {
-		name, ok := m.renderer.accepts(f.contentType)
-		if !ok {
-			continue
-		}
-		element, _, _ := strings.Cut(f.encoder, " ")
-		if !hasElement(element) {
-			return "", "", &missingError{feature: "convert", missing: []string{"gst-plugins-good"}}
-		}
-		out, err := newCacheFile(strings.TrimSuffix(filepath.Base(file), path.Ext(file)) + f.ext)
-		if err != nil {
-			return "", "", err
-		}
-		it.files = append(it.files, out)
-		err = runGst(m.ctx, "filesrc name=src ! decodebin ! audioconvert ! audioresample ! "+
-			"audio/x-raw,format=S16LE,channels=[1,2],rate={44100,48000} ! "+f.encoder+" ! filesink name=sink",
-			map[string]map[string]string{"src": {"location": file}, "sink": {"location": out}}, m.setItemProgress(it))
-		return out, name, err
-	}
-	return "", "", unsupported
+	return m.convertSong(it, file)
 }
 
 // didl describes an item to the device, for its display.

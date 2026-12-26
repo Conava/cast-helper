@@ -167,7 +167,7 @@ With AirPlay, sound on the TV is currently not supported, so it stays on your co
 ### DLNA and Sonos
 
 These devices are found without Avahi and need no extra packages.
-Songs in a format the device can't play are converted, which needs `gst-plugins-good`.
+Songs in a format the device can't play are converted before they play, which needs `gst-plugins-good`.
 Files and links play through your computer, so it has to stay on while you listen.
 
 A firewall has to let in the answers to the search and the requests for the files. With `ufw`, for a home network with addresses like 192.168.1.20:
@@ -202,7 +202,7 @@ Your files are served to the cast device and nothing else.
 
 | Path | Description |
 |---|---|
-| `~/.cache/dms/cast` | Converted files while they are playing, thumbnails, the log |
+| `~/.cache/dms/cast` | Converted files while they are playing, songs from links while they are converted, thumbnails, the log |
 | `~/.local/share/dms/cast` | AirPlay pairings, a downloaded cast-helper or doubletake |
 | `$XDG_RUNTIME_DIR/hypr/<signature>/` | Hyprland's own sockets, read and written (window list and close events) during a window cast, nothing is created there |
 | `$XDG_RUNTIME_DIR` | `cast-helper.sock`, `cast-helper.lock` and `cast-helper.start.lock` (in `~/.cache/dms/cast` if `$XDG_RUNTIME_DIR` is unset), and `dms-cast/` during an AirPlay cast |

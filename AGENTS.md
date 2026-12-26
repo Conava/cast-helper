@@ -25,6 +25,7 @@ Everything is one `main` package without subpackages.
 | `renderer.go` | Queues on a DLNA or Sonos device, with its own loop |
 | `orders.go` | Commands waiting for a slow DLNA or Sonos device, merged |
 | `sonos.go` | Sonos groups and their volume |
+| `songs.go` | Songs converted for DLNA and Sonos devices |
 | `relay.go` | Links passed on to DLNA and Sonos devices, keeping links out of the log |
 | `convert.go`, `remux.go`, `thumbs.go` | GPU conversion, MKV remuxing, thumbnails |
 | `youtube.go` | YouTube links through the YouTube app of the TV |
