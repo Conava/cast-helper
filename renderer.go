@@ -307,7 +307,7 @@ func (m *mediaSession) prepareRelay(it *queueItem) error {
 	case ok:
 		media.url = m.server().relay(fmt.Sprintf("%p%s", it, extByType(ct)), it.source, ct)
 	case strings.HasPrefix(ct, "audio/"), ct == "application/ogg":
-		file, err := m.download(it, it.source)
+		file, err := m.download(it.source)
 		if err != nil {
 			it.code = "loadFailed"
 			return err

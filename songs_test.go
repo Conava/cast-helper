@@ -65,3 +65,42 @@ func TestALinkInAnotherFormatIsConverted(t *testing.T) {
 		t.Errorf("left %v", left)
 	}
 }
+
+func TestAFailedDownloadLeavesNoFile(t *testing.T) {
+	isolate(t)
+	was := maxDownload
+	maxDownload = 1 << 20
+	t.Cleanup(func() { maxDownload = was })
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Path {
+		case "/stated":
+			w.Header().Set("Content-Length", "2097152")
+		case "/broken":
+			w.Header().Set("Content-Length", "1000")
+			w.Write([]byte("part"))
+			return
+		case "/refused":
+			http.Error(w, "no", http.StatusForbidden)
+			return
+		case "/ok":
+			w.Write([]byte("song"))
+			return
+		}
+		w.(http.Flusher).Flush()
+		w.Write(make([]byte, 2<<20))
+	}))
+	defer srv.Close()
+	m := newMediaSession(newHelper(), device{}, asSources(srv.URL), 0, queueOptions{})
+	files := func() []string {
+		left, _ := filepath.Glob(filepath.Join(os.Getenv("XDG_CACHE_HOME"), "dms", "cast", "*"))
+		return left
+	}
+	for _, path := range []string{"/stated", "/endless", "/broken", "/refused"} {
+		if _, err := m.download(srv.URL + path); err == nil || len(files()) > 0 {
+			t.Errorf("%s: %v, left %v", path, err, files())
+		}
+	}
+	if file, err := m.download(srv.URL + "/ok"); err != nil || len(files()) != 1 || files()[0] != file {
+		t.Errorf("%s %v, files %v", file, err, files())
+	}
+}

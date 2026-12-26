@@ -8,7 +8,6 @@ import (
 	"net/http"
 	"net/url"
 	"os"
-	"path/filepath"
 	"strings"
 	"syscall"
 	"time"
@@ -32,12 +31,14 @@ var (
 )
 
 const (
-	longSong    = 3600            // seconds from which a small format counts more
-	maxWAV      = 1<<32 - 1       // its header can't state more
-	spaceKept   = 500 << 20       // free space a conversion leaves
-	maxDownload = 500 << 20       // of a link
-	downloading = 3 * time.Minute // ends an endless stream too
+	longSong  = 3600      // seconds from which a small format counts more
+	maxWAV    = 1<<32 - 1 // its header can't state more
+	spaceKept = 500 << 20 // free space a conversion leaves
 )
+
+const downloading = 3 * time.Minute // ends an endless stream too
+
+var maxDownload float64 = 500 << 20 // of a link
 
 // pickFormat finds what to convert a song of that length to, within the free space.
 func (r *renderer) pickFormat(seconds, free float64) (f songFormat, name string, err error) {
@@ -111,11 +112,14 @@ func (m *mediaSession) convertSong(it *queueItem, file string) (out, name string
 	err = runGst(m.ctx, "filesrc name=src ! decodebin ! audioconvert ! audioresample ! "+
 		"audio/x-raw,format=S16LE,channels=[1,2],rate={44100,48000} ! "+f.encoder+" ! filesink name=sink",
 		map[string]map[string]string{"src": {"location": file}, "sink": {"location": out}}, m.setItemProgress(it))
+	if err != nil {
+		os.Remove(out)
+	}
 	return out, name, err
 }
 
 // download fetches a song that has to be converted.
-func (m *mediaSession) download(it *queueItem, link string) (string, error) {
+func (m *mediaSession) download(link string) (file string, err error) {
 	ctx, cancel := context.WithTimeout(m.ctx, downloading)
 	defer cancel()
 	resp, err := openLink(ctx, link, nil)
@@ -126,23 +130,32 @@ func (m *mediaSession) download(it *queueItem, link string) (string, error) {
 	if resp.StatusCode != http.StatusOK {
 		return "", fmt.Errorf("the server of the link answered HTTP %d", resp.StatusCode)
 	}
+	dir, err := cacheDir()
+	if err != nil {
+		return "", err
+	}
+	tooLarge := errors.New("the song is too large to convert")
+	limit := int64(min(maxDownload, freeSpace(dir)-spaceKept))
+	if limit <= 0 || resp.ContentLength > limit {
+		return "", tooLarge
+	}
 	out, err := newCacheFile("download")
 	if err != nil {
 		return "", err
 	}
-	limit := int64(min(maxDownload, freeSpace(filepath.Dir(out))-spaceKept))
-	if limit <= 0 || resp.ContentLength > limit {
-		return "", errors.New("the song is too large to convert")
-	}
-	f, err := os.OpenFile(out, os.O_CREATE|os.O_WRONLY|os.O_TRUNC, 0o600)
+	defer func() {
+		if err != nil {
+			os.Remove(out)
+		}
+	}()
+	f, err := os.OpenFile(out, os.O_WRONLY|os.O_TRUNC, 0o600)
 	if err != nil {
 		return "", err
 	}
-	it.files = append(it.files, out)
 	n, err := io.Copy(f, io.LimitReader(resp.Body, limit+1))
 	err = errors.Join(withoutLink(err), f.Close())
 	if err == nil && n > limit {
-		err = errors.New("the song is too large to convert")
+		err = tooLarge
 	}
 	return out, err
 }
