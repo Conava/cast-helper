@@ -225,7 +225,22 @@ type server struct {
 	prefix  string
 	mu      sync.Mutex
 	routes  map[string]http.HandlerFunc
-	header  http.Header // sent with everything
+	header  http.Header     // sent with everything
+	broken  map[string]bool // names whose last answer broke off or failed
+}
+
+func (s *server) note(name string, broken bool) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.broken[name] = broken
+}
+
+// brokeOff says whether the last answer for an address ended too early, through
+// no fault of the device.
+func (s *server) brokeOff(link string) bool {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return s.broken[path.Base(link)]
 }
 
 func newServer(addr, tvIP string, header http.Header) (*server, error) {
@@ -235,7 +250,7 @@ func newServer(addr, tvIP string, header http.Header) (*server, error) {
 	}
 	b := make([]byte, 16)
 	rand.Read(b)
-	s := &server{ln: ln, prefix: "/" + hex.EncodeToString(b) + "/", routes: map[string]http.HandlerFunc{}, header: header}
+	s := &server{ln: ln, prefix: "/" + hex.EncodeToString(b) + "/", routes: map[string]http.HandlerFunc{}, broken: map[string]bool{}, header: header}
 	// No limit on an answer: a device that pauses stops reading.
 	s.http = &http.Server{Handler: s, ReadHeaderTimeout: serverHeaderTime, IdleTimeout: 2 * time.Minute, ErrorLog: log.New(io.Discard, "", 0)}
 	go s.http.Serve(deviceOnly{ln, tvIP})

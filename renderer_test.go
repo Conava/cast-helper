@@ -229,6 +229,9 @@ func TestHowARendererEndsACast(t *testing.T) {
 		"the only song is played out": {func(f *fakeRenderer) { f.duration, f.pos, f.state = 11, 11, "STOPPED" }, "", true},
 	} {
 		t.Run(name, func(t *testing.T) {
+			was := lostAfter
+			lostAfter = 200 * time.Millisecond
+			t.Cleanup(func() { lostAfter = was })
 			f := newFakeRenderer(t, "Study", false)
 			f.duration, f.pos = 100, 0
 			if c.code == "" {
@@ -590,5 +593,112 @@ func TestTheDeviceOfACastStaysInTheList(t *testing.T) {
 	h.endSession(s, "", nil)
 	if listed() {
 		t.Error("still listed after the cast, though no search finds it")
+	}
+}
+
+func TestAShortNetworkGapDoesntEndTheCast(t *testing.T) {
+	was := lostAfter
+	lostAfter = time.Second
+	t.Cleanup(func() { lostAfter = was })
+	f := newFakeRenderer(t, "Study", false)
+	cast := castTo(t, f, queueOptions{}, 0, song(t, "a.mp3"), song(t, "b.mp3"))
+	cast.playing(t, 0)
+	cast.wait(t, "next song", func(map[string]any) bool { f.mu.Lock(); defer f.mu.Unlock(); return f.next != "" })
+	f.set(func() { f.hangup = true })
+	time.Sleep(20 * rendererPoll)
+	f.set(func() { f.hangup = false })
+	f.finish(t)
+	cast.playing(t, 1)
+
+	// Longer than that, it is over, and the device is told when it still hears.
+	f.set(func() { f.onlyStop = true })
+	if code := cast.waitEnd(t); code != "deviceLost" || count(f.did(), "Stop") != 1 {
+		t.Errorf("ended with %q, device did %v", code, f.did())
+	}
+}
+
+// A song that has to be loaded during a gap is tried again after it.
+func TestASongIsLoadedAfterANetworkGap(t *testing.T) {
+	f := newFakeRenderer(t, "Study", false)
+	cast := castTo(t, f, queueOptions{}, 0, song(t, "a.mp3"), song(t, "b.mp3"))
+	cast.playing(t, 0)
+	f.set(func() { f.hangup = true })
+	cast.control(command{Cmd: "next"})
+	time.Sleep(20 * rendererPoll)
+	f.set(func() { f.hangup = false })
+	cast.playing(t, 1)
+}
+
+// The server of a stream can break it off in the middle of a song.
+func TestASongThatBreaksOffIsPassedOver(t *testing.T) {
+	broken := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "audio/mpeg")
+		w.Header().Set("Content-Length", "1000")
+		if r.Header.Get("Range") == "bytes=0-0" {
+			w.Header().Set("Content-Length", "1")
+			w.Write([]byte("x"))
+			return
+		}
+		w.Write(make([]byte, 100))
+	}))
+	defer broken.Close()
+	for name, stop := range map[string]func(f *fakeRenderer){
+		"the stream broke off":        func(f *fakeRenderer) { f.state = "STOPPED" },
+		"the device reports an error": func(f *fakeRenderer) { f.state, f.status = "STOPPED", "ERROR_OCCURRED" },
+	} {
+		t.Run(name, func(t *testing.T) {
+			f := newFakeRenderer(t, "Study", false)
+			f.refuses["SetNextAVTransportURI"] = "401"
+			first := song(t, "a.mp3")
+			if strings.Contains(name, "stream") {
+				first = queueSource{Source: broken.URL + "/a.mp3"}
+			}
+			cast := castTo(t, f, queueOptions{}, 0, first, song(t, "b.mp3"))
+			cast.playing(t, 0)
+			cast.wait(t, "fetch", func(map[string]any) bool {
+				f.mu.Lock()
+				defer f.mu.Unlock()
+				return len(f.fetched) == 1 || cast.server().brokeOff(f.uri)
+			})
+			f.set(func() { stop(f) })
+			cast.wait(t, "second song", func(map[string]any) bool { return count(f.did(), "SetAVTransportURI") == 2 })
+			cast.playing(t, 1)
+			if got := cast.events.errors(); !slices.Equal(got, []string{"loadFailed"}) {
+				t.Errorf("errors %v", got)
+			}
+		})
+	}
+}
+
+func TestACastRightAfterAStopWaitsForIt(t *testing.T) {
+	isolate(t)
+	f := newFakeRenderer(t, "Study", false)
+	h := newHelper()
+	events := &testEvents{}
+	c := newClient(events, nil)
+	h.clients[c] = true
+	h.devices["dlna:Study"] = f.device()
+	play := command{Cmd: "play", Device: "dlna:Study", Path: song(t, "a.mp3").Source}
+	h.handle(play, c)
+	events.has(t, `"playerState":"PLAYING"`)
+	f.set(func() { f.delay = 200 * time.Millisecond })
+	h.handle(command{Cmd: "stop"}, c)
+	h.handle(play, c)
+	eventually(t, "the second cast", func() bool { return count(f.did(), "SetAVTransportURI") == 2 })
+	if errs := events.errors(); len(errs) > 0 {
+		t.Errorf("errors %v", errs)
+	}
+	calls := f.did()
+	if s, p := slices.Index(calls, "Stop"), slices.Index(calls[2:], "SetAVTransportURI")+2; s > p {
+		t.Errorf("the first cast was stopped after the second began: %v", calls)
+	}
+	// One stopped before it began doesn't begin.
+	h.handle(command{Cmd: "stop"}, c)
+	h.handle(play, c)
+	h.handle(command{Cmd: "stop"}, c)
+	eventually(t, "nothing casts", func() bool { h.mu.Lock(); defer h.mu.Unlock(); return h.sess == nil })
+	time.Sleep(time.Second)
+	if n := count(f.did(), "SetAVTransportURI"); n != 2 {
+		t.Errorf("loaded %d times, want 2", n)
 	}
 }

@@ -30,10 +30,14 @@ const (
 	endSlack = 3.0
 	// Devices report the old position, volume or address for a moment after a
 	// change, and take a while to load.
-	settleTime = 3 * time.Second
-	loadTime   = 15 * time.Second
-	maxMisses  = 3
+	settleTime  = 3 * time.Second
+	loadTime    = 15 * time.Second
+	startMisses = 3 // unanswered requests before the first song plays
 )
+
+// lostAfter is how long a device may be silent while it plays, such as while
+// Wi-Fi changes access points.
+var lostAfter = 30 * time.Second
 
 var rendererPoll = time.Second // while playing; slower otherwise
 
@@ -450,9 +454,12 @@ type rendererLoop struct {
 	settled   time.Time // from then on its position counts again
 	startAt   float64
 
-	touched  bool // it was given something of ours, so it is stopped at the end
-	misses   int
-	failures int // items in a row that didn't play
+	touched  bool             // it was given something of ours, so it is stopped at the end
+	played   bool             // some song of this cast has
+	misses   int              // unanswered requests in a row
+	silent   time.Time        // when the first of them was
+	again    <-chan time.Time // loads the item a silent device didn't take
+	failures int              // items in a row that didn't play
 	polls    int
 
 	over bool // the session ends, with code and err
@@ -473,8 +480,10 @@ func (l *rendererLoop) answered(err error) bool {
 		return true
 	}
 	if l.m.ctx.Err() == nil {
-		if l.misses++; l.misses >= maxMisses {
-			l.touched = false
+		if l.misses++; l.misses == 1 {
+			l.silent = time.Now()
+		}
+		if !l.played && l.misses >= startMisses || l.played && time.Since(l.silent) >= lostAfter {
 			l.end("deviceLost", err)
 		}
 	}
@@ -558,6 +567,8 @@ func (l *rendererLoop) run(stopped func(string, error) (string, error)) (string,
 			if i := m.indexOf(it); it == l.pending && i >= 0 {
 				l.show(i)
 			}
+		case <-l.again:
+			l.show(m.index)
 		case <-l.advance:
 			l.advance = nil
 			l.ended()
@@ -578,7 +589,7 @@ func (l *rendererLoop) changed() {
 // show plays the item at i, once it is prepared.
 func (l *rendererLoop) show(i int) {
 	m := l.m
-	l.advance = nil
+	l.advance, l.again = nil, nil
 	m.mu.Lock()
 	if i != m.index {
 		m.itemLeft = m.opts.Times
@@ -586,6 +597,9 @@ func (l *rendererLoop) show(i int) {
 	m.index = i
 	it := m.items[i]
 	status := it.status
+	if status == "ready" {
+		m.st = playerStatus{PlayerState: "BUFFERING", at: time.Now()}
+	}
 	m.mu.Unlock()
 	m.prune()
 	switch status {
@@ -645,19 +659,22 @@ func (l *rendererLoop) load(it *queueItem) {
 		}
 		err = l.do("SetAVTransportURI", args...)
 	}
-	if err != nil && !refused(err) {
-		l.touched = false
-		l.end("deviceLost", err)
-		return
-	}
 	if err == nil {
 		err = l.play()
+	}
+	if err != nil && !refused(err) && m.ctx.Err() == nil {
+		if !l.played {
+			l.end("deviceLost", err)
+			return
+		}
+		l.playing, l.again = nil, time.After(2*rendererPoll)
+		return
 	}
 	switch {
 	case m.ctx.Err() != nil:
 	case refused(err):
 		l.failed("loadFailed", fmt.Errorf("%s: %w", it.title, err))
-	default: // without an answer, the next polls tell
+	default:
 		if !m.srv.fetched.Load() && l.unreachable == nil {
 			l.unreachable = time.After(10 * time.Second)
 		}
@@ -834,8 +851,11 @@ func (l *rendererLoop) follow(info, where map[string]string) {
 		return
 	}
 	if state == "" {
+		broken := info["CurrentTransportStatus"] == "ERROR_OCCURRED" || m.srv.brokeOff(it.media.url)
 		switch {
 		case l.pending != nil:
+		case l.started && !atEnd && broken:
+			l.failed("loadFailed", fmt.Errorf("%s: it broke off", it.title))
 		case !l.started && (info["CurrentTransportStatus"] == "ERROR_OCCURRED" || time.Since(l.loadedAt) > loadTime):
 			l.failed("loadFailed", fmt.Errorf("%s: the device doesn't play it", it.title))
 		case !l.started:
@@ -874,7 +894,7 @@ func (l *rendererLoop) follow(info, where map[string]string) {
 	m.mu.Unlock()
 
 	if state == "PLAYING" {
-		l.started, l.failures = true, 0
+		l.started, l.played, l.failures = true, true, 0
 		if l.startAt > 1 {
 			l.seek(l.startAt)
 			changed = true

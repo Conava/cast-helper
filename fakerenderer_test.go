@@ -1,6 +1,7 @@
 package main
 
 import (
+	"cmp"
 	"fmt"
 	"html"
 	"io"
@@ -34,6 +35,8 @@ type fakeRenderer struct {
 	sink     string // what GetProtocolInfo lists
 	delay    time.Duration
 	hangup   bool              // stops answering
+	onlyStop bool              // answers nothing but Stop
+	status   string            // CurrentTransportStatus, OK when empty
 	noDescs  int               // how often it fails to describe itself first
 	refuses  map[string]string // action -> error code
 	hideURI  bool              // doesn't report what it plays
@@ -110,7 +113,7 @@ var soapArg = regexp.MustCompile(`(?s)<(\w+)>([^<]*)</\w+>`)
 
 func (f *fakeRenderer) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	f.mu.Lock()
-	delay, hangup := f.delay, f.hangup
+	delay, hangup := f.delay, f.hangup || f.onlyStop && !strings.HasSuffix(r.Header.Get("Soapaction"), `#Stop"`)
 	f.mu.Unlock()
 	time.Sleep(delay)
 	if hangup {
@@ -176,7 +179,7 @@ func (f *fakeRenderer) act(action string, args map[string]string) (out map[strin
 	case "GetProtocolInfo":
 		return map[string]string{"Source": "", "Sink": f.sink}, ""
 	case "GetTransportInfo":
-		return map[string]string{"CurrentTransportState": f.state, "CurrentTransportStatus": "OK", "CurrentSpeed": "1"}, ""
+		return map[string]string{"CurrentTransportState": f.state, "CurrentTransportStatus": cmp.Or(f.status, "OK"), "CurrentSpeed": "1"}, ""
 	case "GetPositionInfo":
 		uri := f.uri
 		if f.hideURI {

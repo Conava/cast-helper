@@ -46,6 +46,20 @@ func openLink(ctx context.Context, link string, ask http.Header) (*http.Response
 	return resp, withoutLink(err)
 }
 
+// upstream notes a stream that ends before its end.
+type upstream struct {
+	io.Reader
+	err error
+}
+
+func (u *upstream) Read(p []byte) (int, error) {
+	n, err := u.Reader.Read(p)
+	if err != nil && err != io.EOF {
+		u.err = err
+	}
+	return n, err
+}
+
 // relay serves a link under name, with the server's own content type when
 // contentType is empty.
 func (s *server) relay(name, link, contentType string) string {
@@ -56,6 +70,7 @@ func (s *server) relay(name, link, contentType string) string {
 		if err != nil {
 			if r.Context().Err() == nil {
 				debugf("relay %s: %v", name, err)
+				s.note(name, true)
 			}
 			http.Error(w, "unreachable", http.StatusBadGateway)
 			return
@@ -73,11 +88,20 @@ func (s *server) relay(name, link, contentType string) string {
 		switch resp.StatusCode {
 		case http.StatusOK, http.StatusPartialContent, http.StatusRequestedRangeNotSatisfiable:
 			w.WriteHeader(resp.StatusCode)
-			if r.Method != http.MethodHead {
-				io.Copy(w, resp.Body)
+			if r.Method == http.MethodHead {
+				return
+			}
+			s.note(name, false)
+			body := &upstream{Reader: resp.Body}
+			io.Copy(w, body)
+			if body.err != nil && r.Context().Err() == nil {
+				debugf("relay %s: %v", name, withoutLink(body.err))
+				s.note(name, true)
+				panic(http.ErrAbortHandler) // so that the device doesn't take it for the end
 			}
 		default:
 			debugf("relay %s: HTTP %d", name, resp.StatusCode)
+			s.note(name, true)
 			for _, k := range []string{"Content-Length", "Content-Range", "Accept-Ranges", "Last-Modified", "Etag"} {
 				hd.Del(k)
 			}

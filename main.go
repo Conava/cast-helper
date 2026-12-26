@@ -548,6 +548,19 @@ func (h *helper) lookup(id string) (device, bool) {
 	return device{}, false
 }
 
+// toldToStop says whether a session is only still cleaning up.
+func toldToStop(s activeSession) bool {
+	switch s := s.(type) {
+	case *mediaSession:
+		return s.ctx.Err() != nil
+	case *session:
+		return s.ctx.Err() != nil
+	case *airplaySession:
+		return s.ctx.Err() != nil
+	}
+	return false
+}
+
 // start casts to a device for a client; a moved cast keeps its owner and has
 // no client.
 func (h *helper) start(id string, from *client, create func(device) activeSession) {
@@ -556,7 +569,8 @@ func (h *helper) start(id string, from *client, create func(device) activeSessio
 	if from != nil {
 		by = from.owner
 	}
-	if h.sess != nil {
+	last := h.sess
+	if last != nil && !toldToStop(last) {
 		busy := fmt.Errorf("already casting to %s", h.sess.deviceID())
 		h.mu.Unlock()
 		from.send(errorEvent("busy", busy))
@@ -570,6 +584,9 @@ func (h *helper) start(id string, from *client, create func(device) activeSessio
 
 	go func() {
 		d, ok := h.lookup(id)
+		if last != nil {
+			last.Wait(5 * time.Second)
+		}
 		h.mu.Lock()
 		cancelled := h.sess != placeholder
 		h.mu.Unlock()
