@@ -544,8 +544,8 @@ func (w *sourceWatch) buffer(buf unsafe.Pointer) bool {
 
 // observe decides whether a buffer with these caps (a ref the watch takes
 // over) and first memory passes. mem is an identity token, never dereferenced:
-// after a pool rebuild a reused address can make one new frame look like a
-// repeat, which only costs that frame. release is a caps ref for the caller to
+// pipewiresrc keeps its last frame for the keepalive, so no new frame can have
+// the same address until a reconnect. release is a caps ref for the caller to
 // drop, or 0.
 func (w *sourceWatch) observe(caps, mem uintptr, now time.Time) (pass bool, release uintptr) {
 	w.mu.Lock()
@@ -638,6 +638,11 @@ func (w *sourceWatch) reconnectSource(stopped *atomic.Bool) bool {
 	}
 	log.Printf("no new video frame since a format change, reconnecting to the screen cast")
 	gstElementSetState(w.src, gstStateNull)
+	// This freed the frame that the keepalive repeats. The next frame often gets
+	// its address, and a window that stands still sends only that one.
+	w.mu.Lock()
+	w.mem = 0
+	w.mu.Unlock()
 	gstElementSyncState(w.src)
 	return true
 }

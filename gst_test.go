@@ -10,6 +10,7 @@ import (
 	"slices"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -334,6 +335,31 @@ func TestSourceWatchObserve(t *testing.T) {
 	w.observe(capsB, 0x10, t0.Add(2*time.Second))
 	if !w.waitSince.Equal(t0.Add(time.Second)) {
 		t.Errorf("waitSince = %v, want the time of the caps change", w.waitSince)
+	}
+}
+
+// TestReconnectForgetsLastFrame needs GStreamer. After a reconnect the first
+// frame can have the address of the one before, and has to pass all the same.
+func TestReconnectForgetsLastFrame(t *testing.T) {
+	if err := loadGst(); err != nil {
+		t.Skip(err)
+	}
+	w := &sourceWatch{src: gstElementFactoryMake("fakesrc", 0)}
+	if w.src == 0 {
+		t.Skip("no fakesrc")
+	}
+	defer gstObjectUnref(w.src)
+	now := time.Now()
+	w.observe(1, 0x10, now)
+	if pass, _ := w.observe(2, 0x10, now); pass {
+		t.Fatal("a repeat passed after a format change")
+	}
+	var stopped atomic.Bool
+	if !w.reconnectSource(&stopped) {
+		t.Fatal("no reconnect")
+	}
+	if pass, _ := w.observe(2, 0x10, now); !pass {
+		t.Error("the first frame after a reconnect was dropped as a repeat")
 	}
 }
 
