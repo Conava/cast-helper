@@ -160,19 +160,31 @@ func TestPickVAElements(t *testing.T) {
 	}
 }
 
-// TestLetterboxStaysBlack needs GStreamer and a VA postproc. A window share
-// changes size mid-stream; the picture must keep its aspect inside the fixed
-// encode size, with black borders (zeroed NV12 is green).
+// TestLetterboxStaysBlack needs GStreamer, a VA encoder and a software H.264
+// decoder. A window share changes size mid-stream; the picture must keep its
+// aspect inside the fixed encode size, with black borders (zeroed NV12 is
+// green). It looks at what the encoder got, as a cast does: with libva before
+// 2.21, Mesa gives the CPU only zeroes when it reads a vapostproc surface.
 func TestLetterboxStaysBlack(t *testing.T) {
 	const w, h = 1280, 720
-	pp, _, ok := vaElements("h264")
+	pp, enc, ok := vaElements("h264")
 	if !ok {
-		t.Skip("no VA postproc")
+		t.Skip("no VA encoder")
+	}
+	dec := ""
+	switch {
+	case hasElement("avdec_h264"):
+		dec = "avdec_h264 max-threads=1" // frame threads would hold frames back
+	case hasElement("openh264dec"):
+		dec = "openh264dec"
+	default:
+		t.Skip("no software H.264 decoder")
 	}
 	p, err := startGstPipeline("videotestsrc is-live=true pattern=white ! video/x-raw,format=BGRx,framerate=30/1 ! " +
 		"capsfilter name=cf caps=video/x-raw,width=1280,height=720 ! video/x-raw(ANY),pixel-aspect-ratio=1/1 ! " +
 		letterbox(pp, w, h) + " ! video/x-raw(memory:VAMemory),format=NV12,width=1280,height=720 ! " +
-		pp + " ! video/x-raw,format=NV12,width=1280,height=720 ! identity name=enc ! appsink name=out sync=false max-buffers=2")
+		enc + " name=enc aud=true b-frames=0 key-int-max=60 rate-control=cbr bitrate=4000 target-usage=" + fmt.Sprint(targetUsage) +
+		" ! video/x-h264,profile=main ! h264parse ! " + dec + " ! videoconvert ! video/x-raw,format=NV12 ! appsink name=out sync=false max-buffers=2")
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -200,14 +212,24 @@ func TestLetterboxStaysBlack(t *testing.T) {
 		return [3]byte{f[y*w+x], f[uv], f[uv+1]}
 	}
 	white, black := [3]byte{235, 128, 128}, [3]byte{16, 128, 128}
-	if got := pixel(100, 360); got != white {
+	// The encoder is lossy, so a value can be a few steps off.
+	is := func(got, want [3]byte) bool {
+		for i := range got {
+			if d := int(got[i]) - int(want[i]); d < -4 || d > 4 {
+				return false
+			}
+		}
+		return true
+	}
+	if got := pixel(100, 360); !is(got, white) {
 		t.Fatalf("full frame at the side = %v, want white %v", got, white)
 	}
 	for _, size := range []string{"360,height=720", "1280,height=360", "640,height=720"} {
 		gstUtilSetObjectArg(cf, "caps", "video/x-raw,width="+size)
 		side, top := pixel(100, 360), pixel(640, 20)
 		tall := size != "1280,height=360"
-		if tall && (side != black || top != white) || !tall && (side != white || top != black) {
+		t.Logf("width=%s: side %v, top %v", size, side, top)
+		if tall && !(is(side, black) && is(top, white)) || !tall && !(is(side, white) && is(top, black)) {
 			t.Errorf("width=%s: side %v, top %v; want black borders %v around white %v", size, side, top, black, white)
 		}
 	}
