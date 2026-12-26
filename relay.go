@@ -65,9 +65,11 @@ var reachOf = func(ip netip.Addr) reach {
 
 // trail follows one link through its redirects. None may lead further inside
 // than the server that sent it, or a server on the internet could have the
-// relay open pages of this computer and the home network.
+// relay open pages of this computer and the home network. Nor may the link's
+// own name, once its first server is known.
 type trail struct {
-	at         reach // of the last server
+	first, at  reach // of the link's own server and the last one
+	known      bool  // at is the first server of an earlier request
 	redirected bool
 	proxied    bool // the connection goes to a proxy, which looks up the server
 }
@@ -78,11 +80,11 @@ type trailKey struct{}
 func dialLink(ctx context.Context, network, addr string) (net.Conn, error) {
 	t := ctx.Value(trailKey{}).(*trail)
 	d := net.Dialer{Timeout: 30 * time.Second}
-	if from := t.at; t.redirected && !t.proxied {
+	if from := t.at; (t.known || t.redirected) && !t.proxied {
 		d.Control = func(_, address string, _ syscall.RawConn) error {
 			to, err := netip.ParseAddrPort(address)
 			if err == nil && reachOf(to.Addr()) > from {
-				err = errors.New("the link's server redirects to an address on this computer or in the home network")
+				err = errors.New("the link now leads to an address on this computer or in the home network")
 			}
 			return err
 		}
@@ -94,6 +96,9 @@ func dialLink(ctx context.Context, network, addr string) (net.Conn, error) {
 	t.at = internet
 	if !t.proxied {
 		t.at = reachOf(c.RemoteAddr().(*net.TCPAddr).AddrPort().Addr())
+	}
+	if !t.redirected {
+		t.first = t.at
 	}
 	return c, nil
 }
@@ -128,8 +133,8 @@ func withoutLink(err error) error {
 	return err
 }
 
-func openLink(ctx context.Context, link string, ask http.Header) (*http.Response, error) {
-	req, err := http.NewRequestWithContext(context.WithValue(ctx, trailKey{}, &trail{}), http.MethodGet, link, nil)
+func openLink(ctx context.Context, link string, ask http.Header, t *trail) (*http.Response, error) {
+	req, err := http.NewRequestWithContext(context.WithValue(ctx, trailKey{}, t), http.MethodGet, link, nil)
 	if err != nil {
 		return nil, withoutLink(err)
 	}
@@ -158,11 +163,12 @@ func (u *upstream) Read(p []byte) (int, error) {
 
 // relay serves a link under name, with the server's own content type when
 // contentType is empty.
-func (s *server) relay(name, link, contentType string) string {
+func (s *server) relay(name, link, contentType string, start trail) string {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	s.routes[s.prefix+name] = func(w http.ResponseWriter, r *http.Request) {
-		resp, err := openLink(r.Context(), link, r.Header)
+		t := start
+		resp, err := openLink(r.Context(), link, r.Header, &t)
 		if err != nil {
 			if r.Context().Err() == nil {
 				debugf("relay %s: %v", name, err)
@@ -208,29 +214,31 @@ func (s *server) relay(name, link, contentType string) string {
 }
 
 // linkType asks the server of a link for its media type, since a stream
-// address rarely ends in one.
-func linkType(ctx context.Context, link string) (string, error) {
+// address rarely ends in one. Later requests for the link start with next.
+func linkType(ctx context.Context, link string, start trail) (ct string, next trail, err error) {
 	ctx, cancel := context.WithTimeout(ctx, 15*time.Second)
 	defer cancel()
-	resp, err := openLink(ctx, link, http.Header{"Range": {"bytes=0-0"}})
+	t := start
+	resp, err := openLink(ctx, link, http.Header{"Range": {"bytes=0-0"}}, &t)
 	if err != nil {
-		return "", err
+		return "", start, err
 	}
 	resp.Body.Close()
+	next = trail{at: t.first, known: true}
 	if resp.StatusCode != http.StatusOK && resp.StatusCode != http.StatusPartialContent {
-		return "", fmt.Errorf("the server of the link answered HTTP %d", resp.StatusCode)
+		return "", next, fmt.Errorf("the server of the link answered HTTP %d", resp.StatusCode)
 	}
-	ct, _, _ := strings.Cut(resp.Header.Get("Content-Type"), ";")
+	ct, _, _ = strings.Cut(resp.Header.Get("Content-Type"), ";")
 	ct = strings.ToLower(strings.TrimSpace(ct))
 	if isMediaType(ct) {
-		return ct, nil
+		return ct, next, nil
 	}
 	if u, err := url.Parse(link); err == nil {
 		if byExt := typeByExt(u.Path); byExt != "" {
-			return byExt, nil
+			return byExt, next, nil
 		}
 	}
-	return "", fmt.Errorf("the server of the link sends %q", cleanText(ct))
+	return "", next, fmt.Errorf("the server of the link sends %q", cleanText(ct))
 }
 
 var mediaType = regexp.MustCompile(`^(audio|video|image|application)/[a-z0-9][a-z0-9.+-]*$`)

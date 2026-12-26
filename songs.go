@@ -119,10 +119,10 @@ func (m *mediaSession) convertSong(it *queueItem, file string) (out, name string
 }
 
 // download fetches a song that has to be converted.
-func (m *mediaSession) download(link string) (file string, err error) {
+func (m *mediaSession) download(link string, start trail) (file string, err error) {
 	ctx, cancel := context.WithTimeout(m.ctx, downloading)
 	defer cancel()
-	resp, err := openLink(ctx, link, nil)
+	resp, err := openLink(ctx, link, nil, &start)
 	if err != nil {
 		return "", err
 	}

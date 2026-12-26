@@ -292,7 +292,8 @@ func (m *mediaSession) keepVolume() {
 
 // prepareRelay makes a link ready: the device gets it from the file server.
 func (m *mediaSession) prepareRelay(it *queueItem) error {
-	ct, err := linkType(m.ctx, it.source)
+	ct, start, err := linkType(m.ctx, it.source, it.trail)
+	it.trail = start
 	if err != nil {
 		it.code = "loadFailed"
 		return err
@@ -305,9 +306,9 @@ func (m *mediaSession) prepareRelay(it *queueItem) error {
 	media := mediaInfo{contentType: ct, title: it.title}
 	switch {
 	case ok:
-		media.url = m.server().relay(fmt.Sprintf("%p%s", it, extByType(ct)), it.source, ct)
+		media.url = m.server().relay(fmt.Sprintf("%p%s", it, extByType(ct)), it.source, ct, it.trail)
 	case strings.HasPrefix(ct, "audio/"), ct == "application/ogg":
-		file, err := m.download(it.source)
+		file, err := m.download(it.source, it.trail)
 		if err != nil {
 			it.code = "loadFailed"
 			return err

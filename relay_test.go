@@ -8,6 +8,7 @@ import (
 	"net/http/httptest"
 	"net/netip"
 	"strings"
+	"sync/atomic"
 	"testing"
 	"time"
 )
@@ -27,13 +28,13 @@ func TestARedirectDoesntPassTheLinkOn(t *testing.T) {
 		http.Redirect(w, r, target.URL, http.StatusFound)
 	}))
 	defer server.Close()
-	if ct, err := linkType(t.Context(), server.URL+"/stream?t=secret"); err != nil || ct != "audio/mpeg" {
+	if ct, _, err := linkType(t.Context(), server.URL+"/stream?t=secret", trail{}); err != nil || ct != "audio/mpeg" {
 		t.Fatalf("%q %v", ct, err)
 	}
 	if referer != "" {
 		t.Errorf("the next server got %q", referer)
 	}
-	if _, err := linkType(t.Context(), server.URL+"/loop"); err == nil {
+	if _, _, err := linkType(t.Context(), server.URL+"/loop", trail{}); err == nil {
 		t.Error("followed a loop to an answer")
 	}
 }
@@ -145,14 +146,67 @@ func TestALinkIsntRedirectedFurtherIn(t *testing.T) {
 	} {
 		t.Run(name, func(t *testing.T) {
 			// A connection from before must not serve as a way around.
-			if _, err := linkType(t.Context(), here); err != nil {
+			if _, _, err := linkType(t.Context(), here, trail{}); err != nil {
 				t.Fatal(err)
 			}
-			_, err := linkType(t.Context(), c.hops[0]+"/?to="+strings.Join(c.hops[1:], "&to="))
+			_, _, err := linkType(t.Context(), c.hops[0]+"/?to="+strings.Join(c.hops[1:], "&to="), trail{})
 			if (err == nil) != c.ok {
 				t.Errorf("got %v", err)
 			}
 		})
+	}
+}
+
+// The name of a link can stand for another address at every request.
+func TestALinksNameDoesntMoveFurtherIn(t *testing.T) {
+	isolate(t)
+	was, outside := reachOf, atomic.Bool{}
+	t.Cleanup(func() { reachOf = was })
+	reachOf = func(ip netip.Addr) reach {
+		if outside.Load() {
+			return internet
+		}
+		return was(ip)
+	}
+	local := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "audio/mp4")
+		io.WriteString(w, "page")
+	}))
+	defer local.Close()
+	link := strings.Replace(local.URL, "127.0.0.1", "localhost", 1) + "/song"
+	m := newMediaSession(newHelper(), device{ID: "tv", Host: "10.0.0.5", Protocols: []string{"chromecast"}}, asSources(link), 0, queueOptions{})
+	srv, err := newServer("127.0.0.1:0", "", nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer srv.close()
+	m.srv = srv
+	it := m.items[0]
+	fetch := func() string {
+		resp, err := http.Get(it.media.url)
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer resp.Body.Close()
+		b, _ := io.ReadAll(resp.Body)
+		return string(b)
+	}
+	outside.Store(true)
+	if err := m.prepare(it); err != nil {
+		t.Fatal(err)
+	}
+	if got := fetch(); got != "page" {
+		t.Errorf("the server that stayed outside sent %q", got)
+	}
+	outside.Store(false)
+	if got := fetch(); got == "page" {
+		t.Error("the device got a page of this computer")
+	}
+	if _, err := m.download(link, it.trail); err == nil {
+		t.Error("downloaded a page of this computer")
+	}
+	if err := m.prepare(it); err == nil {
+		t.Error("prepared again from this computer")
 	}
 }
 

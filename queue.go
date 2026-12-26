@@ -100,6 +100,7 @@ type queueItem struct {
 	progress float64
 	media    mediaInfo
 	files    []string // temporary files to delete
+	trail    trail    // where later requests for a link start; only preparing uses it
 	err      error
 	code     string
 }
@@ -895,7 +896,7 @@ func (m *mediaSession) prepareAhead() {
 func (m *mediaSession) artURL(it *queueItem) string {
 	switch {
 	case isLink(it.art) && m.relays(it.art):
-		return m.server().relay(fmt.Sprintf("%p-art", it), it.art, "")
+		return m.server().relay(fmt.Sprintf("%p-art", it), it.art, "", trail{})
 	case isLink(it.art):
 		return it.art
 	case filepath.IsAbs(it.art) && m.server() != nil:
