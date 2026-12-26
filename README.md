@@ -41,7 +41,7 @@ Without GPU encoding, you need the CPU encoder package from the optional depende
 Mirroring from niri on an Intel GPU also needs `gst-plugins-good` (`gstreamer1.0-plugins-good` on Debian and Ubuntu), which is listed as optional below.
 Mirroring is fully supported with PipeWire 1.6 or newer. With older versions, resizing a shared window can end the cast (seen with PipeWire 1.0).
 
-NVENC needs NVIDIA's proprietary driver and GStreamer 1.24 or newer, plus these packages:
+NVENC needs NVIDIA's own driver (also with its open kernel modules, not nouveau) and GStreamer 1.24 or newer, plus these packages:
 
 - Arch Linux: `nvidia-utils`
 - Debian: `libnvidia-encode1` and `libcuda1`, from `non-free`
