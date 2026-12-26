@@ -115,14 +115,18 @@ var relayClient = func() *http.Client {
 		return proxy, err
 	}
 	return &http.Client{Transport: t, CheckRedirect: func(req *http.Request, via []*http.Request) error {
-		req.Header.Del("Referer") // has the link
-		if len(via) >= 10 {
-			return errors.New("too many redirects")
-		}
 		req.Context().Value(trailKey{}).(*trail).redirected = true
-		return nil
+		return checkRedirect(req, via)
 	}}
 }()
+
+func checkRedirect(req *http.Request, via []*http.Request) error {
+	req.Header.Del("Referer") // has the link
+	if len(via) >= 10 {
+		return errors.New("too many redirects")
+	}
+	return nil
+}
 
 // withoutLink drops the address that net/http puts into its errors.
 func withoutLink(err error) error {

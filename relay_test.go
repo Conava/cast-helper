@@ -39,6 +39,21 @@ func TestARedirectDoesntPassTheLinkOn(t *testing.T) {
 	}
 }
 
+// A link a Chromecast opens itself is asked for its type only.
+func TestARedirectDoesntPassAChromecastsLinkOn(t *testing.T) {
+	var referer string
+	target := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		referer = r.Header.Get("Referer")
+		w.Header().Set("Content-Type", "audio/mpeg")
+	}))
+	defer target.Close()
+	server := httptest.NewServer(http.RedirectHandler(target.URL, http.StatusFound))
+	defer server.Close()
+	if ct := remoteType(t.Context(), server.URL+"/stream?t=secret"); ct != "audio/mpeg" || referer != "" {
+		t.Errorf("type %q, the next server got %q", ct, referer)
+	}
+}
+
 func TestDetailedLogsOfAChromecastHaveNoLinks(t *testing.T) {
 	isolate(t)
 	logs := &syncBuffer{}

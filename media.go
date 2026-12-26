@@ -42,7 +42,7 @@ func remoteType(ctx context.Context, link string) string {
 	ctx, cancel := context.WithTimeout(ctx, 5*time.Second)
 	defer cancel()
 	if req, err := http.NewRequestWithContext(ctx, http.MethodHead, link, nil); err == nil {
-		if resp, err := http.DefaultClient.Do(req); err == nil {
+		if resp, err := (&http.Client{CheckRedirect: checkRedirect}).Do(req); err == nil {
 			resp.Body.Close()
 			if t, _, _ := strings.Cut(resp.Header.Get("Content-Type"), ";"); t != "" && t != "application/octet-stream" {
 				return t
