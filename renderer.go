@@ -104,16 +104,16 @@ func (h *helper) mergeFoundLocked() {
 
 // newServer starts the file server for the device.
 func (m *mediaSession) newServer(ip string) (*server, error) {
+	var header http.Header
 	if m.dev.upnp != nil {
-		header := http.Header{"transferMode.dlna.org": {"Streaming"}, "contentFeatures.dlna.org": {dlnaFeatures}}
-		if m.opts.Port == 0 {
-			if srv, err := newServer(net.JoinHostPort(ip, strconv.Itoa(filePort)), m.dev.Host, header); err == nil {
-				return srv, nil
-			}
-		}
-		return newServer(net.JoinHostPort(ip, strconv.Itoa(m.opts.Port)), m.dev.Host, header)
+		header = http.Header{"transferMode.dlna.org": {"Streaming"}, "contentFeatures.dlna.org": {dlnaFeatures}}
 	}
-	return newServer(net.JoinHostPort(ip, strconv.Itoa(m.opts.Port)), m.dev.Host, nil)
+	if m.opts.Port == 0 {
+		if srv, err := newServer(net.JoinHostPort(ip, strconv.Itoa(filePort)), m.dev.Host, header); err == nil {
+			return srv, nil
+		}
+	}
+	return newServer(net.JoinHostPort(ip, strconv.Itoa(m.opts.Port)), m.dev.Host, header)
 }
 
 // renderer controls one device.
@@ -201,9 +201,9 @@ var sameType = [][]string{
 }
 
 // accepts finds the name the device has for a media type, if it plays it. A
-// device that lists nothing gets everything.
+// device that lists nothing gets everything, and so does a Chromecast.
 func (r *renderer) accepts(ct string) (string, bool) {
-	if len(r.sink) == 0 {
+	if r == nil || len(r.sink) == 0 {
 		return ct, true
 	}
 	names := []string{ct}

@@ -5,6 +5,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"net"
 	"net/http"
 	"net/url"
 	"regexp"
@@ -14,7 +15,17 @@ import (
 
 // Many renderers can't open https, and a signed link in a device would be
 // readable by everybody on the network. So links reach a renderer through the
-// file server, which fetches them.
+// file server, which fetches them. A Chromecast opens links itself, except for
+// those on this computer that no other device can reach.
+
+func (m *mediaSession) relays(link string) bool {
+	return isLink(link) && (m.dev.upnp != nil || onThisComputer(hostOf(link)) && !onThisComputer(m.dev.Host))
+}
+
+func onThisComputer(host string) bool {
+	ip := net.ParseIP(host)
+	return host == "localhost" || ip != nil && ip.IsLoopback()
+}
 
 var relayClient = func() *http.Client {
 	t := http.DefaultTransport.(*http.Transport).Clone()

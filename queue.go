@@ -773,9 +773,9 @@ func markYouTube(items []*queueItem, playing *queueItem) {
 func (m *mediaSession) serveFiles(srcs []queueSource) (code string, err error) {
 	needed := slices.ContainsFunc(srcs, func(s queueSource) bool {
 		it := newQueueItem(s)
-		return it.kind != "link" && it.kind != "youtube" || filepath.IsAbs(it.art)
+		return it.kind != "link" && it.kind != "youtube" || filepath.IsAbs(it.art) || m.relays(s.Source) || m.relays(s.Art)
 	})
-	if !needed && m.dev.upnp == nil || m.srv != nil {
+	if !needed || m.srv != nil {
 		return "", nil
 	}
 	ip, err := sourceIP(m.dev.Host)
@@ -894,7 +894,7 @@ func (m *mediaSession) prepareAhead() {
 // as it is, a local file over the file server.
 func (m *mediaSession) artURL(it *queueItem) string {
 	switch {
-	case isLink(it.art) && m.dev.upnp != nil:
+	case isLink(it.art) && m.relays(it.art):
 		return m.server().relay(fmt.Sprintf("%p-art", it), it.art, "")
 	case isLink(it.art):
 		return it.art
@@ -1068,7 +1068,7 @@ func (m *mediaSession) setItemProgress(it *queueItem) func(float64) {
 // prepare makes one item ready to load: its URL on the file server, after
 // any conversion the device needs.
 func (m *mediaSession) prepare(it *queueItem) error {
-	if it.kind == "link" && m.dev.upnp != nil {
+	if it.kind == "link" && m.relays(it.source) {
 		return m.prepareRelay(it)
 	}
 	if it.kind == "link" {
