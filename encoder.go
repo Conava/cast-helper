@@ -7,19 +7,22 @@ import (
 	"log"
 	"os"
 	"path/filepath"
+	"runtime"
 	"sync"
 	"time"
 )
 
-// Without a VA-API encoder the screen is encoded by NVENC. There are two ways
-// to get the picture from the compositor to it: OpenGL, where it stays on the
-// GPU, and a copy through system memory. Whether a compositor's buffers can be
-// imported in OpenGL only shows with the first frame, so startWays waits for
-// one and otherwise tries the next way.
+// Without a VA-API encoder the screen is encoded by NVENC or, as the last
+// choice, by the CPU. There are two ways to get the picture from the compositor
+// to the encoder: OpenGL, where the GPU scales it, and a copy through system
+// memory. Whether a compositor's buffers can be imported in OpenGL only shows
+// with the first frame, so startWays waits for one and otherwise tries the next
+// way.
 
 const (
 	kindVAAPI = "vaapi"
 	kindNVENC = "nvenc"
+	kindCPU   = "cpu"
 )
 
 // videoEncoder is a GStreamer encoder for one codec. VA-API encoders carry only
@@ -33,21 +36,29 @@ type videoEncoder struct {
 	glMemory     bool   // takes the picture as an OpenGL texture
 }
 
-// pickEncoder returns the encoder for codec, VA-API before NVENC. Tests replace it.
-var pickEncoder = func(codec string) (videoEncoder, bool) {
+// pickEncoders lists the encoders for codec in the order to try them. Tests
+// replace it.
+var pickEncoders = func(codec string) []videoEncoder {
 	nodes, _ := filepath.Glob("/dev/dri/renderD*")
 	_, minor, _ := gstRelease()
-	return chooseEncoder(codec, nodes, hasElement, minor)
+	return chooseEncoders(codec, nodes, hasElement, minor)
 }
 
-func chooseEncoder(codec string, nodes []string, has func(string) bool, gstMinor uint32) (videoEncoder, bool) {
-	if fakeGPU != "" {
-		return videoEncoder{}, false
+// chooseEncoders lists a VA-API encoder alone: falling back would hide a problem
+// with its driver.
+func chooseEncoders(codec string, nodes []string, has func(string) bool, gstMinor uint32) (all []videoEncoder) {
+	if fakeGPU == "" {
+		if _, enc, ok := pickVAElements(codec, nodes, has); ok {
+			return []videoEncoder{{kind: kindVAAPI, codec: codec, element: enc, format: "NV12", bitrateScale: 1}}
+		}
+		if e, ok := chooseNVENC(codec, has, gstMinor); ok {
+			all = append(all, e)
+		}
 	}
-	if _, enc, ok := pickVAElements(codec, nodes, has); ok {
-		return videoEncoder{kind: kindVAAPI, codec: codec, element: enc, format: "NV12", bitrateScale: 1}, true
+	if codec == "h264" {
+		all = append(all, chooseCPU(has)...)
 	}
-	return chooseNVENC(codec, has, gstMinor)
+	return all
 }
 
 // nvencMinor is the first GStreamer 1.x whose NVENC encoders have the presets.
@@ -81,6 +92,33 @@ var nvEncoder = func() bool {
 	_, hevc := chooseNVENC("hevc", hasElement, minor)
 	return h264 || hevc
 }
+
+// The CPU encodes at most this size: 4K takes about four times the CPU time.
+const cpuMaxWidth, cpuMaxHeight = 1920, 1080
+
+// chooseCPU lists the H.264 encoders that run on the CPU. x264 gives the better
+// picture for the same CPU time.
+func chooseCPU(has func(string) bool) (all []videoEncoder) {
+	threads := encoderThreads(runtime.NumCPU())
+	for _, e := range []videoEncoder{
+		{element: "x264enc", format: "NV12", bitrateScale: 1,
+			live: fmt.Sprintf("speed-preset=superfast tune=zerolatency threads=%d vbv-buf-capacity=200 ", threads) + "key-int-max=%d bitrate=%d"},
+		{element: "openh264enc", format: "I420", bitrateScale: 1000,
+			live: fmt.Sprintf("rate-control=bitrate complexity=low multi-thread=%d slice-mode=auto ", threads) + "gop-size=%d bitrate=%d"},
+	} {
+		if has(e.element) {
+			e.kind, e.codec = kindCPU, "h264"
+			all = append(all, e)
+		}
+	}
+	return all
+}
+
+// encoderThreads leaves half of the CPUs to whatever is being mirrored.
+func encoderThreads(cpus int) int { return min(max(cpus/2, 1), 4) }
+
+// cpuEncoder reports whether GStreamer offers an encoder that runs on the CPU.
+var cpuEncoder = func() bool { return len(chooseCPU(hasElement)) > 0 }
 
 // describe is the encoder as part of a mirroring pipeline, with a key frame
 // every two seconds.
@@ -251,6 +289,51 @@ func (e videoEncoder) fromCapture(way captureWay, f screenFormat) string {
 		"queue max-size-buffers=1 max-size-bytes=0 max-size-time=0 leaky=downstream ! %s ! %s,profile=main ! "+
 		"%s config-interval=-1 ! %s,stream-format=byte-stream,alignment=au ! appsink name=out sync=false max-buffers=4",
 		scale, raw, f.fps, e.describe(f.fps, f.kbps), caps, parse, caps)
+}
+
+// rateLimit drops most of the frames a compositor sends beyond the rate of the
+// cast. A 144 Hz screen mirrored at 30 fps would otherwise be scaled 144 times
+// a second.
+//
+// A videorate in front of the scaling can't do this: it keeps a frame whose
+// buffer pipewiresrc has already given back to the compositor, and with
+// drop-only=true it lets everything through for a while after an idle time.
+type rateLimit struct {
+	period time.Duration
+	next   time.Time
+}
+
+// newRateLimit passes half again as many frames as the cast needs, because
+// videorate picks from them by its own beat. With fewer it repeats some.
+func newRateLimit(fps int) *rateLimit {
+	return &rateLimit{period: 2 * time.Second / time.Duration(3*fps)}
+}
+
+// pass reports whether a frame that arrives now is due. next follows a fixed
+// beat and falls behind by one period at most, which allows for jitter.
+func (l *rateLimit) pass(now time.Time) bool {
+	if now.Before(l.next) {
+		return false
+	}
+	l.next = l.next.Add(l.period)
+	if earliest := now.Add(-l.period); l.next.Before(earliest) {
+		l.next = earliest
+	}
+	return true
+}
+
+// limitRate drops frames of the source that a cast at fps doesn't need.
+func (w *sourceWatch) limitRate(fps int) {
+	w.mu.Lock()
+	defer w.mu.Unlock()
+	w.limit = newRateLimit(fps)
+}
+
+// due reports whether the rate limit, if there is one, passes a frame now.
+func (w *sourceWatch) due() bool {
+	w.mu.Lock()
+	defer w.mu.Unlock()
+	return w.limit == nil || w.limit.pass(time.Now())
 }
 
 // firstPictureLimit is how long a way may take to its first encoded picture.

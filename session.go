@@ -66,10 +66,21 @@ func (s *session) fitToScreen(srcW, srcH int, sourceType uint32) {
 	if srcW <= 0 || srcH <= 0 || isWindowOrRegion(sourceType) {
 		return
 	}
-	s.encW, s.encH = fitSize(s.opts.Width, s.opts.Height, srcW, srcH)
+	s.resize(fitSize(s.encW, s.encH, srcW, srcH))
 	s.fitted = true
+}
+
+// limitForCPU shrinks the box to what the CPU encodes.
+func (s *session) limitForCPU() {
+	if s.encW > cpuMaxWidth || s.encH > cpuMaxHeight {
+		s.resize(fitSize(cpuMaxWidth, cpuMaxHeight, s.encW, s.encH))
+	}
+}
+
+func (s *session) resize(w, h int) {
+	s.encW, s.encH = w, h
 	if s.opts.Kbps == 0 {
-		s.kbps = autoKbps(s.encW, s.encH, s.opts.FPS)
+		s.kbps = autoKbps(w, h, s.opts.FPS)
 	}
 }
 
@@ -99,8 +110,8 @@ type session struct {
 	opts castOptions
 
 	// What is actually encoded: opts.Width x Height shrunk to the screen's
-	// aspect ratio, and opts.Kbps or, when the client left it at 0, a rate that
-	// follows the size.
+	// aspect ratio, on the CPU to 1080p at most, and opts.Kbps or, when the
+	// client left it at 0, a rate that follows the size.
 	encW, encH, kbps int
 	fitted           bool // encW x encH match the screen's aspect ratio
 
@@ -298,8 +309,7 @@ func (s *session) run() (code string, err error) {
 	}
 	undo.add(vpipe.Stop)
 	video.keyframe = vpipe.KeyFrame
-	scale := s.encoders[video.codec].bitrateScale
-	video.bitrate = newBitrate(s.kbps, max(1000, s.kbps/4), func(kbps int) { vpipe.SetBitrate(kbps * scale) })
+	video.bitrate = s.bitrateFor(video.codec, vpipe)
 	videoEnded := make(chan error, 1)
 	go func() {
 		first := true
@@ -375,43 +385,63 @@ func (s *session) run() (code string, err error) {
 // videoCodecs lists the codecs to offer, in Chrome's order of preference,
 // limited to those this machine can encode. Where VA-API encodes one of them,
 // it is the only one used. Other encoders have to pass a test first, because the
-// codec is fixed once the TV has picked one.
+// codec is fixed once the TV has picked one. The CPU encodes only when no GPU
+// does.
 func (s *session) videoCodecs() ([]string, error) {
 	want := []string{"hevc", "h264"}
 	if s.opts.Codec != "auto" {
 		want = []string{s.opts.Codec}
 	}
-	var have, failed []string
-	picked, vaapi := map[string]videoEncoder{}, false
-	for _, c := range want {
-		if e, ok := pickEncoder(c); ok {
-			picked[c] = e
-			vaapi = vaapi || e.kind == kindVAAPI
-		}
+	picked, gpu, vaapi := pickForAll(want)
+	if !gpu {
+		rescan() // finds a driver installed since GStreamer started
+		picked, _, vaapi = pickForAll(want)
 	}
+	var have, failed []string
 	s.encoders = map[string]videoEncoder{}
-	for _, c := range want {
-		e, ok := picked[c]
-		if !ok || vaapi && e.kind != kindVAAPI {
-			continue
-		}
-		if e.kind != kindVAAPI {
-			if err := encoderWorks(e); err != nil {
-				failed = append(failed, err.Error())
-				continue
+	for _, onCPU := range []bool{false, true} {
+		for _, c := range want {
+			for _, e := range picked[c] {
+				if (e.kind == kindCPU) != onCPU || vaapi && e.kind != kindVAAPI {
+					continue
+				}
+				if e.kind != kindVAAPI {
+					if err := encoderWorks(e); err != nil {
+						failed = append(failed, err.Error())
+						continue
+					}
+				}
+				s.encoders[c] = e
+				have = append(have, c)
+				break
 			}
 		}
-		s.encoders[c] = e
-		have = append(have, c)
-	}
-	if len(have) > 0 {
-		return have, nil
+		if len(have) > 0 {
+			if onCPU {
+				s.limitForCPU()
+			}
+			return have, nil
+		}
 	}
 	reason := "no working encoder for " + strings.Join(want, " or ")
 	if len(failed) > 0 {
 		reason += ": " + strings.Join(failed, "; ")
 	}
 	return nil, errors.New(reason)
+}
+
+// pickForAll lists the encoders for each codec, and whether any of them runs on
+// a GPU and on VA-API.
+func pickForAll(codecs []string) (picked map[string][]videoEncoder, gpu, vaapi bool) {
+	picked = map[string][]videoEncoder{}
+	for _, c := range codecs {
+		picked[c] = pickEncoders(c)
+		for _, e := range picked[c] {
+			gpu = gpu || e.kind != kindCPU
+			vaapi = vaapi || e.kind == kindVAAPI
+		}
+	}
+	return picked, gpu, vaapi
 }
 
 // vaElements names the VA-API postproc and encoder for codec, both on the
@@ -682,8 +712,12 @@ func (s *session) startScreen(ctx context.Context, portal *portalSession, codec 
 		return startScreenCast(s.videoPipeline(portal, codec), bounded)
 	}
 	start := func(way captureWay) (*gstPipeline, error) {
-		return startScreenCast(screenPipeline(e, way, portal.fd.Fd(), portal.node,
+		p, err := startScreenCast(screenPipeline(e, way, portal.fd.Fd(), portal.node,
 			screenFormat{s.encW, s.encH, s.opts.FPS, s.kbps}), bounded)
+		if err == nil {
+			p.watch.limitRate(s.opts.FPS)
+		}
+		return p, err
 	}
 	reconnect := func(ctx context.Context) error {
 		ctx, cancel := context.WithTimeout(ctx, 5*time.Second)
@@ -695,6 +729,12 @@ func (s *session) startScreen(ctx context.Context, portal *portalSession, codec 
 		forgetTests()
 	}
 	return p, err
+}
+
+// bitrateFor adapts the bitrate of p, which encodes codec, to the receiver.
+func (s *session) bitrateFor(codec string, p *gstPipeline) *bitrateControl {
+	scale := s.encoders[codec].bitrateScale
+	return newBitrate(s.kbps, max(1000, s.kbps/4), func(kbps int) { p.SetBitrate(kbps * scale) })
 }
 
 func (s *session) videoPipeline(portal *portalSession, codec string) string {

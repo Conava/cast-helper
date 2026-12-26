@@ -7,11 +7,14 @@ import (
 	"fmt"
 	"log"
 	"os"
+	"os/exec"
+	"path/filepath"
 	"reflect"
 	"regexp"
 	"runtime"
 	"slices"
 	"strings"
+	"sync/atomic"
 	"testing"
 	"time"
 	"unsafe"
@@ -19,7 +22,7 @@ import (
 	"github.com/ebitengine/purego"
 )
 
-func TestChooseEncoder(t *testing.T) {
+func TestChooseEncoders(t *testing.T) {
 	const h264, hevc = "h264", "hevc"
 	va := []string{"vapostproc", "vah264enc", "vah265enc"}
 	for _, c := range []struct {
@@ -27,7 +30,7 @@ func TestChooseEncoder(t *testing.T) {
 		minor    uint32
 		elements []string
 		fake     string
-		want     map[string]string // codec -> kind and element
+		want     map[string]string // codec -> kind and element of each encoder
 	}{
 		{"VA-API comes before NVENC", 28, append(va, "nvh264enc", "nvh265enc"), "",
 			map[string]string{h264: "vaapi vah264enc", hevc: "vaapi vah265enc"}},
@@ -41,15 +44,27 @@ func TestChooseEncoder(t *testing.T) {
 		{"1.22 lacks the presets", 22, []string{"nvh264enc", "nvcudah264enc"}, "", map[string]string{}},
 		{"a GPU with only H.264", 28, []string{"nvh264enc"}, "", map[string]string{h264: "nvenc nvh264enc"}},
 		{"nothing installed", 28, nil, "", map[string]string{}},
+		{"the CPU only does H.264, with x264 before OpenH264", 28, []string{"openh264enc", "x264enc", "x265enc"}, "",
+			map[string]string{h264: "cpu x264enc, cpu openh264enc"}},
+		{"OpenH264 alone", 22, []string{"openh264enc"}, "", map[string]string{h264: "cpu openh264enc"}},
+		{"the CPU comes after NVENC", 28, []string{"nvh264enc", "nvh265enc", "x264enc"}, "",
+			map[string]string{h264: "nvenc nvh264enc, cpu x264enc", hevc: "nvenc nvh265enc"}},
+		{"the CPU never fills in for VA-API", 28, append(va, "x264enc"), "",
+			map[string]string{h264: "vaapi vah264enc", hevc: "vaapi vah265enc"}},
 		{"a fake GPU has no encoder", 28, append(va, "nvh264enc", "nvh265enc"), "nvidia", map[string]string{}},
+		{"the CPU encodes next to a fake GPU", 28, append(va, "nvh264enc", "x264enc"), "nvidia", map[string]string{h264: "cpu x264enc"}},
 	} {
 		t.Run(c.name, func(t *testing.T) {
 			set(t, &fakeGPU, c.fake)
 			got := map[string]string{}
 			for _, codec := range []string{h264, hevc} {
 				has := func(n string) bool { return slices.Contains(c.elements, n) }
-				if e, ok := chooseEncoder(codec, nil, has, c.minor); ok {
-					got[codec] = e.kind + " " + e.element
+				var names []string
+				for _, e := range chooseEncoders(codec, nil, has, c.minor) {
+					names = append(names, e.kind+" "+e.element)
+				}
+				if names != nil {
+					got[codec] = strings.Join(names, ", ")
 				}
 			}
 			if !reflect.DeepEqual(got, c.want) {
@@ -95,10 +110,11 @@ func TestScreenPipelineNVENC(t *testing.T) {
 		{24, "hevc", wayCopy, 30, src + copied + rate + copyRaw + queue + "nvcudah265enc" + old24 + hevc + sink},
 	} {
 		t.Run(fmt.Sprintf("GStreamer 1.%d %s over %s", c.minor, c.codec, c.way), func(t *testing.T) {
-			e, ok := chooseEncoder(c.codec, nil, func(n string) bool { return strings.HasPrefix(n, "nv") }, c.minor)
-			if !ok {
-				t.Fatal("no encoder")
+			found := chooseEncoders(c.codec, nil, func(n string) bool { return strings.HasPrefix(n, "nv") }, c.minor)
+			if len(found) != 1 {
+				t.Fatalf("found %v", found)
 			}
+			e := found[0]
 			keepalive, gop := "34", "60"
 			if c.fps == 60 {
 				keepalive, gop = "17", "120"
@@ -109,6 +125,109 @@ func TestScreenPipelineNVENC(t *testing.T) {
 				t.Errorf("pipeline =\n%s\nwant\n%s", got, want)
 			}
 		})
+	}
+}
+
+func TestScreenPipelineCPU(t *testing.T) {
+	const (
+		src  = "pipewiresrc name=src fd=5 path=7 do-timestamp=true keepalive-time=17 provide-clock=false ! "
+		size = "width=1920,height=1080,pixel-aspect-ratio=1/1"
+		gl   = "video/x-raw(ANY),pixel-aspect-ratio=1/1 ! glupload ! glcolorconvert ! {shader} ! video/x-raw(memory:GLMemory)," + size +
+			" ! glcolorconvert ! video/x-raw(memory:GLMemory),format={format},colorimetry=bt709," + size + " ! gldownload ! "
+		copied = "video/x-raw,pixel-aspect-ratio=1/1 ! videoconvertscale add-borders=true n-threads=2 ! "
+		raw    = "video/x-raw,format={format},colorimetry=bt709," + size
+		rate   = raw + " ! videorate skip-to-first=true ! " + raw +
+			",framerate=60/1 ! queue max-size-buffers=1 max-size-bytes=0 max-size-time=0 leaky=downstream ! "
+		out = " ! video/x-h264,profile=main ! h264parse config-interval=-1 ! video/x-h264,stream-format=byte-stream,alignment=au" +
+			" ! appsink name=out sync=false max-buffers=4"
+	)
+	for _, c := range []struct{ element, format, properties string }{
+		{"x264enc", "NV12", "speed-preset=superfast tune=zerolatency threads={threads} vbv-buf-capacity=200 key-int-max=120 bitrate=18000"},
+		{"openh264enc", "I420", "rate-control=bitrate complexity=low multi-thread={threads} slice-mode=auto gop-size=120 bitrate=18000000"},
+	} {
+		for way, scale := range map[captureWay]string{wayGL: gl, wayCopy: copied} {
+			e := chooseEncoders("h264", nil, func(n string) bool { return n == c.element }, 28)[0]
+			want := strings.NewReplacer("{format}", c.format, "{shader}", fitShader, "{threads}", fmt.Sprint(encoderThreads(runtime.NumCPU()))).
+				Replace(src + scale + rate + c.element + " name=enc " + c.properties + out)
+			if got := screenPipeline(e, way, 5, 7, screenFormat{1920, 1080, 60, 18000}); got != want {
+				t.Errorf("%s over %v:\n%s\nwant\n%s", c.element, way, got, want)
+			}
+		}
+	}
+	for cpus, want := range map[int]int{1: 1, 2: 1, 4: 2, 8: 4, 32: 4} {
+		if got := encoderThreads(cpus); got != want {
+			t.Errorf("%d threads on %d CPUs, want %d", got, cpus, want)
+		}
+	}
+}
+
+func TestRateLimit(t *testing.T) {
+	for _, c := range []struct {
+		hz, fps int
+		want    int // frames that pass in 10 s
+	}{
+		{144, 30, 450}, {144, 60, 900}, {75, 60, 750}, {60, 60, 600}, {60, 30, 450}, {50, 60, 500}, {24, 30, 240},
+	} {
+		l := newRateLimit(c.fps)
+		now := idle(t, l, 10*time.Minute)
+		if passed := len(busy(l, now, c.hz, 10)); passed < c.want-1 || passed > c.want+2 {
+			t.Errorf("%d of %d frames passed at %d fps, want %d", passed, 10*c.hz, c.fps, c.want)
+		}
+	}
+}
+
+// idle repeats a frame every 40 ms, as an idle screen does. None may be
+// dropped, and none may be made up for later.
+func idle(t *testing.T, l *rateLimit, d time.Duration) (now time.Time) {
+	now = time.Unix(0, 0)
+	for end := now.Add(d); now.Before(end); {
+		now = now.Add(40 * time.Millisecond)
+		if !l.pass(now) {
+			t.Fatal("dropped a repeat of an idle screen")
+		}
+	}
+	return now
+}
+
+// busy sends seconds of a moving screen, a little irregular, and returns the
+// times that pass.
+func busy(l *rateLimit, start time.Time, hz, seconds int) (passed []time.Time) {
+	for i := range seconds * hz {
+		jitter := []time.Duration{0, 700, -400, 300, -700}[i%5] * time.Microsecond
+		if at := start.Add(time.Duration(i+1)*time.Second/time.Duration(hz) + jitter); l.pass(at) {
+			passed = append(passed, at)
+		}
+	}
+	return passed
+}
+
+// The videorate behind the limit takes the frame nearest to each of its own
+// beats. A frame it takes twice is a picture that stands still.
+func TestRateLimitRepeatsNoPicture(t *testing.T) {
+	for _, fps := range []int{30, 60} {
+		for _, hz := range []int{50, 60, 75, 90, 100, 120, 144, 165, 180, 240, 360} {
+			if hz <= fps {
+				continue // too few frames without a limit too
+			}
+			for phase := range 8 {
+				l := newRateLimit(fps)
+				frames := busy(l, idle(t, l, time.Second), hz, 20)
+				frame, last, repeats := 0, -1, 0
+				for slot := range 19 * fps {
+					at := frames[5].Add(time.Duration(8*slot+phase) * time.Second / time.Duration(8*fps))
+					for frames[frame+1].Sub(at).Abs() < frames[frame].Sub(at).Abs() {
+						frame++
+					}
+					if frame == last {
+						repeats++
+					}
+					last = frame
+				}
+				if repeats > 0 {
+					t.Errorf("%d Hz at %d fps, phase %d/8: %d pictures repeated in 19 s", hz, fps, phase, repeats)
+				}
+			}
+		}
 	}
 }
 
@@ -464,22 +583,150 @@ func TestEncoderTestRuns(t *testing.T) {
 	}
 }
 
-func TestNVENCAloneIsEnoughToMirror(t *testing.T) {
+// A cast on the CPU from a 144 Hz screen: most frames are dropped before they
+// are scaled. The stream splits into units, gives a key frame when asked,
+// follows the bitrate and ends up with the colors of the TV.
+func TestCPUMirrors(t *testing.T) {
+	needElements(t, "h264parse", "videoconvertscale")
+	t.Setenv("CAST_CAPTURE", "copy")
+	for _, element := range []string{"x264enc", "openh264enc"} {
+		t.Run(element, func(t *testing.T) {
+			needElements(t, element)
+			cpuMirrors(t, element)
+		})
+	}
+}
+
+func cpuMirrors(t *testing.T, element string) {
+	set(t, &pickEncoders, func(codec string) []videoEncoder {
+		return chooseEncoders(codec, nil, func(n string) bool { return n == element }, 28)
+	})
+	set(t, &encoderTests, map[string]error{})
+	set(t, &rescan, func() {})
+	logged := captureLog(t)
+	set(t, &startScreenCast, func(desc string, bounded bool) (*gstPipeline, error) {
+		desc = regexp.MustCompile(`^pipewiresrc .*? ! `).ReplaceAllString(desc,
+			"videotestsrc is-live=true pattern=zone-plate kx=30 ky=20 kt=3 kx2=40 ky2=60 ! video/x-raw,format=BGRx,width=800,height=600,framerate=144/1 ! identity name=src ! ")
+		// A dropped frame would leave its share of the bitrate to the next one.
+		desc = strings.Replace(desc, "leaky=downstream", "leaky=no", 1)
+		return startScreenPipeline(strings.Replace(desc, "videoconvertscale", "videoconvertscale name=scaler", 1), bounded)
+	})
+
+	s := newSession(nil, device{}, castOptions{Width: 640, Height: 360, FPS: 30, Kbps: 6000})
+	if _, err := s.videoCodecs(); err != nil {
+		t.Fatal(err)
+	}
+	p, err := s.startScreen(t.Context(), &portalSession{fd: os.Stdin, sourceType: sourceWindow}, "h264")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer p.Stop()
+	if want := "encoder: " + element + " (cpu), "; !strings.Contains(logged.String(), want) {
+		t.Errorf("the log lacks %q:\n%s", want, logged)
+	}
+	count := func(element string) *atomic.Int32 {
+		n := new(atomic.Int32)
+		el := gstBinGetByName(p.pipe, element)
+		defer gstObjectUnref(el)
+		pad := gstElementGetStaticPad(el, "sink")
+		defer gstObjectUnref(pad)
+		gstPadAddProbe(pad, 1<<4, purego.NewCallback(func(_, _, _ uintptr) uintptr { n.Add(1); return 1 }), 0, 0)
+		return n
+	}
+	began := time.Now()
+	sent, scaled := count("src"), count("scaler")
+
+	type unit struct {
+		data []byte
+		key  bool
+	}
+	units := make(chan unit, 1000)
+	ended := make(chan struct{})
+	go func() {
+		readAccessUnits(p, nalCodec{}, func(b []byte, key bool) { units <- unit{b, key} })
+		close(ended)
+	}()
+	var stream []byte
+	// In units and not in time, because the source falls behind the clock on a
+	// busy machine.
+	collect := func(count int) (keys, kbps int) {
+		bytes := 0
+		for range count {
+			select {
+			case u := <-units:
+				bytes += len(u.data)
+				if u.key {
+					keys++
+					u.data = fixColour(u.data) // as in run
+				}
+				stream = append(stream, u.data...)
+			case <-time.After(20 * time.Second):
+				t.Fatal("no unit")
+			}
+		}
+		return keys, bytes * 8 * 30 / count / 1000
+	}
+	near := func(kbps, want int) bool { return kbps > want*6/10 && kbps < want*14/10 }
+
+	if keys, _ := collect(33); keys != 1 {
+		t.Errorf("%d key frames at the start", keys)
+	}
+	p.KeyFrame()
+	if keys, _ := collect(15); keys != 1 {
+		t.Errorf("%d key frames after asking for one", keys)
+	}
+	if _, kbps := collect(30); !near(kbps, 6000) {
+		t.Errorf("%d kbit/s, want 6000", kbps)
+	}
+	control := s.bitrateFor("h264", p)
+	for i := range 6 {
+		control.update(time.Unix(int64(i), 0), time.Second)
+	}
+	collect(36) // OpenH264 first spends less, to make up for the time before
+	if _, kbps := collect(30); !near(kbps, 1500) {
+		t.Errorf("%d kbit/s, want 1500", kbps)
+	}
+
+	p.Stop()
+	<-ended
+	all, few, most := sent.Load(), scaled.Load(), int32(time.Since(began).Seconds()*45)+5
+	if few > most || p.watch.limit == nil {
+		t.Errorf("%d of %d frames scaled, want at most %d", few, all, most)
+	}
+	if all < most*3/2 {
+		t.Logf("too busy to see the limit at work: %d frames sent, %d scaled, at most %d", all, few, most)
+	}
+	if ffprobe, err := exec.LookPath("ffprobe"); err == nil {
+		path := filepath.Join(t.TempDir(), "out.h264")
+		os.WriteFile(path, stream, 0o600)
+		got, err := exec.Command(ffprobe, "-v", "error", "-show_entries",
+			"stream=profile,width,height,color_range,color_space,color_primaries,color_transfer", "-of", "compact", path).CombinedOutput()
+		want := "stream|profile=Main|width=640|height=360|color_range=tv|color_space=bt709|color_transfer=bt709|color_primaries=bt709\n"
+		if err != nil || string(got) != want {
+			t.Errorf("ffprobe: %v\n%s\nwant %s", err, got, want)
+		}
+	}
+}
+
+func TestAnyEncoderIsEnoughToMirror(t *testing.T) {
 	for _, c := range []struct {
-		va, nv bool
-		fake   string
-		want   bool
+		va, nv, cpu bool
+		fake        string
+		want        bool
 	}{
-		{true, false, "", true},
-		{false, true, "", true},
-		{false, false, "", false},
-		{true, true, "nvidia", false},
+		{true, false, false, "", true},
+		{false, true, false, "", true},
+		{false, false, true, "", true},
+		{false, false, false, "", false},
+		{true, true, false, "nvidia", false},
+		{true, true, true, "nvidia", true},
 	} {
 		set(t, &vaEncoder, func() bool { return c.va })
 		set(t, &nvEncoder, func() bool { return c.nv })
+		set(t, &cpuEncoder, func() bool { return c.cpu })
 		set(t, &fakeGPU, c.fake)
 		if got := !slices.Contains(missingFor("mirroring"), "gst-plugin-va"); got != c.want {
-			t.Errorf("VA-API %v, NVENC %v, fake GPU %q: present %v, want %v", c.va, c.nv, c.fake, got, c.want)
+			t.Errorf("VA-API %v, NVENC %v, CPU %v, fake GPU %q: present %v, want %v", c.va, c.nv, c.cpu, c.fake, got, c.want)
 		}
 	}
 }

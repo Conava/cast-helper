@@ -417,6 +417,8 @@ type sourceWatch struct {
 
 	lost     chan struct{}
 	lostOnce sync.Once
+
+	limit *rateLimit // nil passes every frame
 }
 
 const (
@@ -452,7 +454,7 @@ func (w *sourceWatch) buffer(buf uintptr) bool {
 	if release != 0 {
 		gstMiniObjectUnref(release)
 	}
-	return pass
+	return pass && w.due()
 }
 
 // observe decides whether a buffer with these caps (a ref the watch takes

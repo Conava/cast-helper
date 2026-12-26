@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"reflect"
 	"regexp"
 	"slices"
 	"strconv"
@@ -221,10 +222,11 @@ func TestStreamSize(t *testing.T) {
 // fakeEncoders replaces this machine's GStreamer elements and the test encode.
 // failing names the encoder that fails it. tested receives each one tested.
 func fakeEncoders(t *testing.T, failing string, elements ...string) (tested *[]string) {
-	set(t, &pickEncoder, func(codec string) (videoEncoder, bool) {
-		return chooseEncoder(codec, nil, func(n string) bool { return slices.Contains(elements, n) }, 28)
+	set(t, &pickEncoders, func(codec string) []videoEncoder {
+		return chooseEncoders(codec, nil, func(n string) bool { return slices.Contains(elements, n) }, 28)
 	})
 	set(t, &encoderTests, map[string]error{})
+	set(t, &rescan, func() {})
 	tested = new([]string)
 	set(t, &testEncode, func(desc string, _ time.Duration) error {
 		name := regexp.MustCompile(`(\w+) name=enc`).FindStringSubmatch(desc)[1]
@@ -240,6 +242,7 @@ func fakeEncoders(t *testing.T, failing string, elements ...string) (tested *[]s
 
 func TestOfferHasOnlyWorkingEncoders(t *testing.T) {
 	va, nv := []string{"vapostproc", "vah264enc", "vah265enc"}, []string{"nvh264enc", "nvh265enc"}
+	cpu := []string{"openh264enc", "x264enc"}
 	for _, c := range []struct {
 		name, codec, failing string
 		elements             []string
@@ -253,6 +256,14 @@ func TestOfferHasOnlyWorkingEncoders(t *testing.T) {
 		{"no encoder", "auto", "", nil, nil, nil, "no working encoder for hevc or h264"},
 		{"VA-API needs no test", "auto", "", slices.Concat(va, nv), []string{"hevc", "h264"}, nil, ""},
 		{"NVENC adds nothing to VA-API", "auto", "", []string{"vapostproc", "vah264enc", "nvh265enc"}, []string{"h264"}, nil, ""},
+		{"the CPU has no HEVC", "auto", "", cpu, []string{"h264"}, []string{"x264enc"}, ""},
+		{"HEVC asked for, but only the CPU is there", "hevc", "", cpu, nil, nil, "no working encoder for hevc"},
+		{"x264 fails its test", "auto", "x264enc", cpu, []string{"h264"}, []string{"x264enc", "openh264enc"}, ""},
+		{"the CPU stays out while NVENC works", "auto", "nvh264enc", slices.Concat(nv, cpu), []string{"hevc"}, []string{"nvh265enc", "nvh264enc"}, ""},
+		{"NVENC fails its test", "h264", "nvh264enc", slices.Concat(nv, cpu), []string{"h264"}, []string{"nvh264enc", "x264enc"}, ""},
+		{"nothing passes its test", "auto", "openh264enc", []string{"openh264enc"}, nil, []string{"openh264enc"},
+			"no working encoder for hevc or h264: openh264enc failed its test: no device"},
+		{"the CPU adds nothing to VA-API", "auto", "", []string{"vapostproc", "vah265enc", "x264enc"}, []string{"hevc"}, nil, ""},
 		{"unless HEVC is asked for", "hevc", "", []string{"vapostproc", "vah264enc", "nvh265enc"}, []string{"hevc"}, []string{"nvh265enc"}, ""},
 	} {
 		t.Run(c.name, func(t *testing.T) {
@@ -263,6 +274,80 @@ func TestOfferHasOnlyWorkingEncoders(t *testing.T) {
 			}
 			if !slices.Equal(got, c.want) || !slices.Equal(*tested, c.tested) {
 				t.Errorf("offers %v after testing %v, want %v after %v", got, *tested, c.want, c.tested)
+			}
+		})
+	}
+}
+
+// Before the CPU is used, GStreamer looks for a driver installed since it started.
+func TestDriverInstalledSinceTheStart(t *testing.T) {
+	for _, c := range []struct {
+		name          string
+		before, after []string
+		want          string
+		rescans       int
+	}{
+		{"nothing new", []string{"x264enc"}, nil, "x264enc", 1},
+		{"NVIDIA's driver", []string{"x264enc"}, []string{"nvh264enc", "x264enc"}, "nvh264enc", 1},
+		{"a GPU encoder is there", []string{"nvh264enc", "x264enc"}, nil, "nvh264enc", 0},
+	} {
+		fakeEncoders(t, "")
+		elements, rescans := c.before, 0
+		set(t, &pickEncoders, func(codec string) []videoEncoder {
+			return chooseEncoders(codec, nil, func(n string) bool { return slices.Contains(elements, n) }, 28)
+		})
+		set(t, &rescan, func() {
+			rescans++
+			if c.after != nil {
+				elements = c.after
+			}
+		})
+		s := newSession(nil, device{}, castOptions{})
+		if _, err := s.videoCodecs(); err != nil {
+			t.Fatal(err)
+		}
+		if got := s.encoders["h264"].element; got != c.want || rescans != c.rescans {
+			t.Errorf("%s: %s after %d rescans, want %s after %d", c.name, got, rescans, c.want, c.rescans)
+		}
+	}
+}
+
+func TestCPUMirrorsAt1080pAtMost(t *testing.T) {
+	const cpu, gpu = "x264enc", "nvh264enc"
+	uhd := castOptions{Width: 3840, Height: 2160, FPS: 60}
+	explicit := uhd
+	explicit.Kbps = 40000
+	for _, c := range []struct {
+		name, encoder    string
+		opts             castOptions
+		source           uint32
+		srcW, srcH       int
+		w, h, kbps       int
+		codecParameterIs string
+	}{
+		{"4K screen", cpu, uhd, sourceMonitor, 3840, 2160, 1920, 1080, 18000, "avc1.4D402A"},
+		{"16:10 screen", cpu, uhd, sourceMonitor, 2560, 1600, 1728, 1080, 16200, "avc1.4D402A"},
+		{"window", cpu, uhd, sourceWindow, 800, 600, 1920, 1080, 18000, "avc1.4D402A"},
+		{"explicit bitrate", cpu, explicit, sourceMonitor, 3840, 2160, 1920, 1080, 40000, "avc1.4D402A"},
+		{"720p", cpu, castOptions{Width: 1280, Height: 720}, sourceMonitor, 3840, 2160, 1280, 720, 5333, "avc1.4D4028"},
+		{"4K on the GPU", gpu, uhd, sourceMonitor, 3840, 2160, 3840, 2160, 72000, "avc1.4D4034"},
+	} {
+		t.Run(c.name, func(t *testing.T) {
+			fakeEncoders(t, "", c.encoder)
+			s := newSession(nil, device{}, c.opts)
+			before := s.opts
+			if _, err := s.videoCodecs(); err != nil {
+				t.Fatal(err)
+			}
+			s.fitToScreen(c.srcW, c.srcH, c.source)
+			offer := s.videoOffer("h264", 1, 101, 1, keys{})
+			got := []any{offer["resolutions"], offer["maxBitRate"], offer["codecParameter"]}
+			want := []any{[]any{map[string]int{"width": c.w, "height": c.h}}, c.kbps * 1000, c.codecParameterIs}
+			if !reflect.DeepEqual(got, want) {
+				t.Errorf("offers %v, want %v", got, want)
+			}
+			if s.opts != before {
+				t.Errorf("the request for the next device became %+v, was %+v", s.opts, before)
 			}
 		})
 	}
@@ -348,7 +433,7 @@ func secondWay(t *testing.T, sourceType uint32, width int) {
 		t.Fatal(err)
 	}
 	s.fitToScreen(1536, 960, sourceType)
-	e, _ := pickEncoder("h264")
+	e := pickEncoders("h264")[0]
 	format := screenFormat{width, 1080, 60, 8000}
 	bounded := sourceType == sourceWindow
 	want := []started{{screenPipeline(e, ways[0], first.Fd(), 7, format), bounded}}
