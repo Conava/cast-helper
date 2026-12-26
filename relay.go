@@ -7,9 +7,11 @@ import (
 	"io"
 	"net"
 	"net/http"
+	"net/netip"
 	"net/url"
 	"regexp"
 	"strings"
+	"syscall"
 	"time"
 )
 
@@ -27,15 +29,92 @@ func onThisComputer(host string) bool {
 	return host == "localhost" || ip != nil && ip.IsLoopback()
 }
 
+// reach is how far inside the network an address is.
+type reach int
+
+const (
+	internet reach = iota
+	home
+	thisComputer
+)
+
+var carrierNAT = netip.MustParsePrefix("100.64.0.0/10") // Tailscale uses it
+
+var reachOf = func(ip netip.Addr) reach {
+	ip = ip.Unmap().WithZone("")
+	r := internet
+	if ip.IsPrivate() || ip.IsLinkLocalUnicast() || carrierNAT.Contains(ip) {
+		r = home
+	}
+	addrs, _ := net.InterfaceAddrs()
+	for _, a := range addrs {
+		p, err := netip.ParsePrefix(a.String())
+		switch {
+		case err != nil:
+		case p.Addr() == ip:
+			return thisComputer
+		case p.Contains(ip): // a home network with public IPv6 addresses
+			r = home
+		}
+	}
+	if ip.IsLoopback() || ip.IsUnspecified() {
+		return thisComputer
+	}
+	return r
+}
+
+// trail follows one link through its redirects. None may lead further inside
+// than the server that sent it, or a server on the internet could have the
+// relay open pages of this computer and the home network.
+type trail struct {
+	at         reach // of the last server
+	redirected bool
+	proxied    bool // the connection goes to a proxy, which looks up the server
+}
+
+type trailKey struct{}
+
+// dialLink checks the address that is connected to, since a name can stand for any.
+func dialLink(ctx context.Context, network, addr string) (net.Conn, error) {
+	t := ctx.Value(trailKey{}).(*trail)
+	d := net.Dialer{Timeout: 30 * time.Second}
+	if from := t.at; t.redirected && !t.proxied {
+		d.Control = func(_, address string, _ syscall.RawConn) error {
+			to, err := netip.ParseAddrPort(address)
+			if err == nil && reachOf(to.Addr()) > from {
+				err = errors.New("the link's server redirects to an address on this computer or in the home network")
+			}
+			return err
+		}
+	}
+	c, err := d.DialContext(ctx, network, addr)
+	if err != nil {
+		return nil, err
+	}
+	t.at = internet
+	if !t.proxied {
+		t.at = reachOf(c.RemoteAddr().(*net.TCPAddr).AddrPort().Addr())
+	}
+	return c, nil
+}
+
 var relayClient = func() *http.Client {
 	t := http.DefaultTransport.(*http.Transport).Clone()
 	t.ResponseHeaderTimeout = 15 * time.Second
 	t.DisableCompression = true // the device needs the size of what it gets
+	t.DisableKeepAlives = true  // a kept connection would skip dialLink
+	t.DialContext = dialLink
+	t.Proxy = func(req *http.Request) (*url.URL, error) {
+		proxy, err := http.ProxyFromEnvironment(req)
+		req.Context().Value(trailKey{}).(*trail).proxied = proxy != nil
+		return proxy, err
+	}
 	return &http.Client{Transport: t, CheckRedirect: func(req *http.Request, via []*http.Request) error {
 		req.Header.Del("Referer") // has the link
 		if len(via) >= 10 {
 			return errors.New("too many redirects")
 		}
+		req.Context().Value(trailKey{}).(*trail).redirected = true
 		return nil
 	}}
 }()
@@ -50,7 +129,7 @@ func withoutLink(err error) error {
 }
 
 func openLink(ctx context.Context, link string, ask http.Header) (*http.Response, error) {
-	req, err := http.NewRequestWithContext(ctx, http.MethodGet, link, nil)
+	req, err := http.NewRequestWithContext(context.WithValue(ctx, trailKey{}, &trail{}), http.MethodGet, link, nil)
 	if err != nil {
 		return nil, withoutLink(err)
 	}

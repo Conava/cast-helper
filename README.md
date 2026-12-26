@@ -194,6 +194,7 @@ On NixOS it only lists the missing packages, because the module above already in
 cast-helper talks to the cast devices on your network. 
 While an app shows its device list or starts a cast, it searches for DLNA and Sonos devices with multicast messages to 239.255.255.250, port 1900, and reads the descriptions of the devices that answer.
 Links you play on them are fetched by cast-helper and passed on, so the device never sees the address.
+It doesn't follow a redirect of such a link from the internet into your home network, or from another computer to yours.
 Beyond that it contacts any server that hosts a file you want to cast when a link is provided, and youtube.com to control the YouTube app on the cast device when a YouTube link is provided.
 It never sends your files to the internet.
 It also talks to the portal of your desktop over D-Bus to pick what to share, and, when you cast a window on Hyprland, to Hyprland on your computer to notice when that window closes.

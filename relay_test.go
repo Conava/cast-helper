@@ -3,8 +3,10 @@ package main
 import (
 	"io"
 	"log"
+	"net"
 	"net/http"
 	"net/http/httptest"
+	"net/netip"
 	"strings"
 	"testing"
 )
@@ -80,5 +82,95 @@ func TestALinkOnThisComputerReachesAChromecast(t *testing.T) {
 	}
 	if got := m.items[1].media.url; got != "http://10.0.0.7/b.mp4" {
 		t.Errorf("a link the TV can open became %s", got)
+	}
+}
+
+func serveOn(t *testing.T, ip string, h http.HandlerFunc) string {
+	t.Helper()
+	ln, err := net.Listen("tcp", ip+":0")
+	if err != nil {
+		t.Skip("needs all of 127.0.0.0/8: ", err)
+	}
+	srv := &httptest.Server{Listener: ln, Config: &http.Server{Handler: h}}
+	srv.Start()
+	t.Cleanup(srv.Close)
+	return srv.URL
+}
+
+// A server can't make this computer open its own pages, or those of the home
+// network from outside, and pass them on to the device.
+func TestALinkIsntRedirectedFurtherIn(t *testing.T) {
+	was := reachOf
+	t.Cleanup(func() { reachOf = was })
+	reachOf = func(ip netip.Addr) reach {
+		switch ip.String() {
+		case "127.0.0.2", "127.0.0.3":
+			return internet
+		case "127.0.0.4", "127.0.0.5":
+			return home
+		}
+		return was(ip)
+	}
+	hop := func(w http.ResponseWriter, r *http.Request) {
+		if next := r.URL.Query()["to"]; len(next) > 0 {
+			u := next[0] + "/?x"
+			for _, n := range next[1:] {
+				u += "&to=" + n
+			}
+			http.Redirect(w, r, u, http.StatusFound)
+			return
+		}
+		w.Header().Set("Content-Type", "audio/mpeg")
+		io.WriteString(w, "sound")
+	}
+	here, internetA, internetB := serveOn(t, "127.0.0.1", hop), serveOn(t, "127.0.0.2", hop), serveOn(t, "127.0.0.3", hop)
+	homeA, homeB := serveOn(t, "127.0.0.4", hop), serveOn(t, "127.0.0.5", hop)
+	named := strings.Replace(here, "127.0.0.1", "localhost", 1)
+	for name, c := range map[string]struct {
+		hops []string
+		ok   bool
+	}{
+		"within this computer":                {[]string{here, here}, true},
+		"to its name":                         {[]string{here, named}, true},
+		"within a home server":                {[]string{homeA, homeA}, true},
+		"to another home server":              {[]string{homeA, homeB}, true},
+		"between servers on the internet":     {[]string{internetA, internetB}, true},
+		"from home to the internet":           {[]string{homeA, internetA}, true},
+		"from home to this computer":          {[]string{homeA, here}, false},
+		"from the internet to this computer":  {[]string{internetA, here}, false},
+		"to a name of this computer":          {[]string{internetA, named}, false},
+		"from the internet to the home":       {[]string{internetA, homeA}, false},
+		"to this computer after the internet": {[]string{here, internetA, here}, false},
+	} {
+		t.Run(name, func(t *testing.T) {
+			// A connection from before must not serve as a way around.
+			if _, err := linkType(t.Context(), here); err != nil {
+				t.Fatal(err)
+			}
+			_, err := linkType(t.Context(), c.hops[0]+"/?to="+strings.Join(c.hops[1:], "&to="))
+			if (err == nil) != c.ok {
+				t.Errorf("got %v", err)
+			}
+		})
+	}
+}
+
+func TestReachOfAnAddress(t *testing.T) {
+	for ip, want := range map[string]reach{
+		"127.0.0.1": thisComputer, "127.8.9.1": thisComputer, "::1": thisComputer, "0.0.0.0": thisComputer, "::": thisComputer,
+		"::ffff:127.0.0.1": thisComputer,
+		"10.255.254.253":   home, "192.168.254.253": home, "169.254.169.254": home, "fe80::1234": home, "fd12::1": home, "100.100.1.1": home,
+		"::ffff:10.255.254.253": home,
+		"1.1.1.1":               internet, "2606:4700::1111": internet, "100.128.0.1": internet,
+	} {
+		if got := reachOf(netip.MustParseAddr(ip)); got != want {
+			t.Errorf("%s: %d, want %d", ip, got, want)
+		}
+	}
+	addrs, _ := net.InterfaceAddrs()
+	for _, a := range addrs {
+		if ip, _ := netip.ParsePrefix(a.String()); ip.IsValid() && reachOf(ip.Addr()) != thisComputer {
+			t.Errorf("an address of this computer is %d", reachOf(ip.Addr()))
+		}
 	}
 }
