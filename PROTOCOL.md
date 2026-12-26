@@ -53,6 +53,7 @@ Helpers that don't report a version speak protocol 1.
 | 5 | `nixos` as a `distro` in `check` |
 | 6 | `installed`, `reason` and `driver` for a package in `check`, `deps` in `missingDependency` errors and queue entries, `check` sees packages and drivers installed while the helper runs |
 | 7 | `pipewire` in `error` |
+| 9 | Devices with the `protocol` `dlna` or `sonos`, and their `speakers` |
 
 ## Other subcommands
 
@@ -111,7 +112,8 @@ Next and previous always move on.
 ## Events
 
 ```jsonc
-{"event": "state", "devices": [{"id", "name", "model", "protocol": "chromecast|airplay", "protocols": […]}],
+{"event": "state", "devices": [{"id", "name", "model", "protocol": "chromecast|airplay|dlna|sonos" /* 9: the last two */, "protocols": […],
+   "speakers"?: 2 /* 9: in a Sonos group */}],
  "noCast": ["Smart TV"],  // 4: Android TVs on the network with Cast turned off or missing
  "session": null | {"kind": "mirror|media", "device", "name",
    "phase": "starting|authorizing|pairing|converting|casting", "since", "volume", "canVolume",
@@ -122,7 +124,7 @@ Next and previous always move on.
    "subtitles", "subtitlesOn", "index", "interval", "paused", "loop", "repeat", "times" /* 3 */,
    "queue": [{"source" /* 3: path or link */, "title", "artist", "album", "art"? /* links only */, "kind": "image|video|audio|link|youtube",
               "status": "waiting|preparing|ready|failed", "progress", "error"?, "feature"?, "missing"?, "deps"? /* 6 */}]}}
-{"event": "check", "protocol": 7, "version": "0.2.0", "distro": "arch|debian|fedora|opensuse|nixos|other" /* 5: nixos */,
+{"event": "check", "protocol": 9, "version": "0.2.0", "distro": "arch|debian|fedora|opensuse|nixos|other" /* 5: nixos */,
  "missing": [required ids], "deps": [{"id", "package", "required", "present", "features": […], "manual"?, "hint"?,
    "installed"?: true, "reason"?: "intelDriver|nvidiaOnly|noEncoder", "driver"? /* 6: see below */}]}
 {"event": "restoreToken", "token": "…"}                      // keep it for the next mirroring start
@@ -160,6 +162,10 @@ Neither can look while the helper is using GStreamer, such as during a cast, and
 - Sound: `audio` in `start` is `tv` when left out. `tv` plays it on the cast device only, `both` there and on this computer, `local` on this computer only. Over AirPlay the sound always stays on this computer, and `tv` or `both` get the `airplaySound` warning.
 - Queue: a single `play` is a queue with one item. The current item and the next video or next two photos are prepared ahead (served, remuxed, converted, shrunk). Photos advance on the interval, everything else when it ends. A YouTube link plays on its own, in the YouTube app of the device.
 - Devices: a TV with Chromecast and AirPlay is one device and keeps its Chromecast id. Mirroring uses Chromecast unless `protocol` asks for AirPlay. Files, links and shows always use Chromecast.
+- DLNA and Sonos (protocol 9): these devices take `play` and `queue`, and every command for a running queue except `subtitles`. `start` fails with `launchRefused`, and so does moving a mirroring cast to one, which keeps running. A group of Sonos speakers is one device with the names of its rooms, and its volume is that of the group. A DLNA renderer inside a TV with Chromecast is not listed.
+- Links on DLNA and Sonos: the device never gets the link itself. The helper fetches it and serves it to the device, so the computer has to stay awake for the whole cast. A link whose server can't be reached fails with `loadFailed`, a segmented stream (HLS, DASH) and a YouTube link with `unsupportedLink`.
+- Formats on DLNA and Sonos: a song the device doesn't list as playable is converted to FLAC, MP3 or WAV. Videos are treated like for a Chromecast, and what the device still can't play fails with `unsupportedFile`.
+- Ports: without a `port`, a cast to DLNA or Sonos serves on 47830 when it is free. The search for these devices listens for answers on UDP port 47831 when it is free.
 - Position: the receiver only reports it when it changes. While playing, count on from `positionAt`.
 - MPRIS: a cast shows up as `org.mpris.MediaPlayer2.cast`. File playback supports play, pause, next, previous and seek. For mirroring, pause and stop end the cast.
 - Debugging: `CAST_DEBUG=1` logs every Cast message and HTTP request. The shared helper logs to `~/.cache/dms/cast/serve.log`.

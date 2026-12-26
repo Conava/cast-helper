@@ -1,0 +1,503 @@
+package main
+
+import (
+	"context"
+	"fmt"
+	"io"
+	"log"
+	"net/http"
+	"net/http/httptest"
+	"os"
+	"path/filepath"
+	"slices"
+	"strings"
+	"testing"
+	"time"
+)
+
+// rendererCast is a queue playing on a fake.
+type rendererCast struct {
+	*mediaSession
+	f      *fakeRenderer
+	events *testEvents
+	ended  chan struct{}
+	code   string
+	err    error
+}
+
+func castTo(t *testing.T, f *fakeRenderer, opts queueOptions, index int, items ...queueSource) *rendererCast {
+	t.Helper()
+	isolate(t)
+	h := newHelper()
+	c := &rendererCast{f: f, events: &testEvents{}, ended: make(chan struct{})}
+	h.clients[newClient(c.events, nil)] = true
+	c.mediaSession = newMediaSession(h, f.device(), items, index, opts)
+	h.sess = c.mediaSession
+	go func() {
+		defer close(c.ended)
+		c.code, c.err = c.run()
+	}()
+	t.Cleanup(func() {
+		c.Stop()
+		c.Wait(5 * time.Second)
+	})
+	return c
+}
+
+func (c *rendererCast) wait(t *testing.T, what string, ok func(st map[string]any) bool) {
+	t.Helper()
+	for end := time.Now().Add(5 * time.Second); !ok(c.status()); time.Sleep(5 * time.Millisecond) {
+		if time.Now().After(end) {
+			t.Fatalf("no %s: the device did %v, state %v, errors %v", what, c.f.did(), c.status(), c.events.errors())
+		}
+	}
+}
+
+func (c *rendererCast) playing(t *testing.T, index int) {
+	t.Helper()
+	c.wait(t, fmt.Sprintf("item %d playing", index), func(st map[string]any) bool {
+		return st["index"] == index && st["playerState"] == "PLAYING" && st["phase"] == "casting"
+	})
+}
+
+func (c *rendererCast) waitEnd(t *testing.T) (code string) {
+	t.Helper()
+	select {
+	case <-c.ended:
+		return c.code
+	case <-time.After(10 * time.Second):
+		t.Fatalf("the session didn't end: %v, device did %v", c.status(), c.f.did())
+		return ""
+	}
+}
+
+func count(calls []string, action string) (n int) {
+	for _, c := range calls {
+		if name, _, _ := strings.Cut(c, " "); name == action {
+			n++
+		}
+	}
+	return n
+}
+
+func song(t *testing.T, name string) queueSource {
+	t.Helper()
+	file := filepath.Join(t.TempDir(), name)
+	if err := os.WriteFile(file, []byte("sound of "+name), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	return queueSource{Source: file, Title: "Song " + name, Artist: "A & B"}
+}
+
+func TestQueueOnARenderer(t *testing.T) {
+	for name, c := range map[string]struct {
+		sonos   bool
+		refuses string
+		noURI   bool
+		gapless bool
+	}{
+		"which takes the next song ahead": {gapless: true},
+		"a Sonos speaker":                 {sonos: true, gapless: true},
+		"which can't take a next song":    {refuses: "SetNextAVTransportURI"},
+		"which doesn't say what it plays": {noURI: true},
+	} {
+		t.Run(name, func(t *testing.T) {
+			f := newFakeRenderer(t, "Study", c.sonos)
+			f.refuses[c.refuses], f.hideURI = "401", c.noURI
+			cast := castTo(t, f, queueOptions{}, 0, song(t, "a.mp3"), song(t, "b.flac"))
+			cast.playing(t, 0)
+			f.set(func() {
+				if !strings.Contains(f.meta, "<dc:title>Song a.mp3</dc:title>") || !strings.Contains(f.meta, "<upnp:artist>A &amp; B</upnp:artist>") ||
+					!strings.Contains(f.meta, "http-get:*:audio/mpeg:DLNA.ORG_OP=01") {
+					t.Errorf("described as %s", f.meta)
+				}
+			})
+			if c.gapless {
+				cast.wait(t, "next song", func(map[string]any) bool { return count(f.did(), "SetNextAVTransportURI") > 0 })
+			}
+			f.finish(t)
+			cast.playing(t, 1)
+			want := map[bool]int{true: 1, false: 2}[c.gapless]
+			if got := count(f.did(), "SetAVTransportURI"); got != want {
+				t.Errorf("loaded %d songs by hand, want %d: %v", got, want, f.did())
+			}
+			// The device has its own name for FLAC.
+			cast.wait(t, "fetch", func(map[string]any) bool { f.mu.Lock(); defer f.mu.Unlock(); return len(f.fetched) == 2 })
+			f.set(func() {
+				if got := f.fetched[1]; got.contentType != "audio/x-flac" || got.body != "sound of b.flac" || got.features != dlnaFeatures {
+					t.Errorf("fetched %+v", got)
+				}
+			})
+			f.finish(t)
+			cast.wait(t, "end of the queue", func(st map[string]any) bool { return st["playerState"] == "IDLE" })
+			cast.Stop()
+			if code := cast.waitEnd(t); code != "" {
+				t.Errorf("ended with %q", code)
+			}
+			if calls := f.did(); calls[len(calls)-1] != "Stop" {
+				t.Errorf("not stopped at the end: %v", calls)
+			}
+			if errs := cast.events.errors(); len(errs) > 0 {
+				t.Errorf("errors %v", errs)
+			}
+		})
+	}
+}
+
+// Some devices go on to the next song but keep naming the first.
+func TestADeviceThatNamesAnOldAddressIsFollowed(t *testing.T) {
+	f := newFakeRenderer(t, "Study", false)
+	cast := castTo(t, f, queueOptions{}, 0, song(t, "a.mp3"), song(t, "b.mp3"), song(t, "c.mp3"))
+	cast.playing(t, 0)
+	cast.wait(t, "next song", func(map[string]any) bool { f.mu.Lock(); defer f.mu.Unlock(); return f.next != "" })
+	f.set(func() { f.staleURI = f.uri })
+	f.finish(t)
+	cast.playing(t, 1)
+	f.finish(t)
+	cast.playing(t, 2)
+	if errs := cast.events.errors(); len(errs) > 0 {
+		t.Errorf("errors %v", errs)
+	}
+}
+
+func TestControllingARenderer(t *testing.T) {
+	f := newFakeRenderer(t, "Study", false)
+	cast := castTo(t, f, queueOptions{StartAt: 30}, 0, song(t, "a.mp3"), song(t, "b.mp3"))
+	at := func(want float64) func(map[string]any) bool {
+		return func(st map[string]any) bool { p := st["position"].(float64); return p >= want-1 && p <= want+1 }
+	}
+	cast.wait(t, "start at 0:30", at(30))
+	cast.wait(t, "volume", func(st map[string]any) bool { return st["canVolume"] == true && st["volume"] == 0.4 }) // 20 of 50
+
+	cast.control(command{Cmd: "pause"})
+	cast.wait(t, "pause", func(st map[string]any) bool { return st["paused"] == true && st["playerState"] == "PAUSED" })
+	cast.control(command{Cmd: "resume"})
+	cast.wait(t, "resume", func(st map[string]any) bool { return st["paused"] == false && st["playerState"] == "PLAYING" })
+	cast.control(command{Cmd: "seek", Position: 500})
+	cast.wait(t, "seek to the end at most", at(100))
+	cast.control(command{Cmd: "seek", Position: 61.7})
+	cast.wait(t, "seek", at(61))
+	cast.SetVolume(0.5)
+	cast.wait(t, "volume", func(st map[string]any) bool { return st["volume"] == 0.5 })
+
+	cast.control(command{Cmd: "next"})
+	cast.playing(t, 1)
+	cast.control(command{Cmd: "previous"})
+	cast.wait(t, "first song again", func(map[string]any) bool { return count(f.did(), "SetAVTransportURI") == 3 })
+	cast.playing(t, 0)
+	calls := f.did()
+	for _, want := range []string{"Seek 0:00:30", "Pause", "Seek 0:01:40", "Seek 0:01:01", "SetVolume 25"} {
+		if !slices.Contains(calls, want) {
+			t.Errorf("no %q in %v", want, calls)
+		}
+	}
+	// Somebody pauses it with its own remote.
+	f.set(func() { f.state = "PAUSED_PLAYBACK" })
+	cast.wait(t, "pause on the device", func(st map[string]any) bool { return st["paused"] == true })
+}
+
+func TestSonosGroupVolumeKeepsTheBalance(t *testing.T) {
+	f := newFakeRenderer(t, "Kitchen", true)
+	cast := castTo(t, f, queueOptions{}, 0, song(t, "a.mp3"))
+	cast.playing(t, 0)
+	for _, level := range []float64{0.3, 0, 2} {
+		cast.SetVolume(level)
+		cast.wait(t, "volume", func(st map[string]any) bool { return st["volume"] == min(level, 1) })
+	}
+	var volume []string
+	for _, c := range f.did() {
+		if strings.Contains(c, "Volume") {
+			volume = append(volume, c)
+		}
+	}
+	if want := []string{"SnapshotGroupVolume", "SetGroupVolume 30", "SetGroupVolume 0", "SetGroupVolume 100"}; !slices.Equal(volume, want) {
+		t.Errorf("volume calls %v, want %v", volume, want)
+	}
+}
+
+func TestHowARendererEndsACast(t *testing.T) {
+	for name, c := range map[string]struct {
+		change func(f *fakeRenderer)
+		code   string
+		stops  bool // is told to stop
+	}{
+		"another app takes it over":   {func(f *fakeRenderer) { f.uri = "http://192.168.1.50/theirs.mp3" }, "receiverStopped", false},
+		"it joins a Sonos group":      {func(f *fakeRenderer) { f.uri = "x-rincon:RINCON_1" }, "receiverStopped", false},
+		"stopped with its remote":     {func(f *fakeRenderer) { f.state = "STOPPED" }, "receiverStopped", false},
+		"switched off mid-song":       {func(f *fakeRenderer) { f.hangup = true }, "deviceLost", false},
+		"the only song is played out": {func(f *fakeRenderer) { f.duration, f.pos, f.state = 11, 11, "STOPPED" }, "", true},
+	} {
+		t.Run(name, func(t *testing.T) {
+			f := newFakeRenderer(t, "Study", false)
+			f.duration, f.pos = 100, 0
+			if c.code == "" {
+				f.duration = 2
+			}
+			cast := castTo(t, f, queueOptions{}, 0, song(t, "a.mp3"))
+			cast.playing(t, 0)
+			cast.wait(t, "check of what plays", func(map[string]any) bool { return count(f.did(), "Play") == 1 })
+			time.Sleep(5 * rendererPoll)
+			f.set(func() { c.change(f) })
+			if code := cast.waitEnd(t); code != c.code {
+				t.Errorf("ended with %q (%v), want %q", code, cast.err, c.code)
+			}
+			if stopped := count(f.did(), "Stop") > 0; stopped != c.stops {
+				t.Errorf("told to stop: %v, want %v", stopped, c.stops)
+			}
+		})
+	}
+}
+
+func TestASlowRendererStaysInControl(t *testing.T) {
+	f := newFakeRenderer(t, "Study", false)
+	cast := castTo(t, f, queueOptions{}, 0, song(t, "a.mp3"), song(t, "b.mp3"))
+	cast.playing(t, 0)
+	f.set(func() { f.delay = 300 * time.Millisecond })
+	for i := range 40 { // a drag of the position
+		cast.control(command{Cmd: "seek", Position: float64(i)})
+	}
+	cast.wait(t, "last seek", func(map[string]any) bool { return slices.Contains(f.did(), "Seek 0:00:39") })
+	if n := count(f.did(), "Seek"); n > 20 {
+		t.Errorf("the device had to work through %d of 40 seeks", n)
+	}
+	f.set(func() { f.delay = 4 * time.Second })
+	time.Sleep(3 * rendererPoll)
+	sent := time.Now()
+	cast.Stop()
+	cast.waitEnd(t)
+	if d := time.Since(sent); d > 3500*time.Millisecond {
+		t.Errorf("stopping took %v", d)
+	}
+}
+
+func TestItemsARendererCantPlay(t *testing.T) {
+	f := newFakeRenderer(t, "Study", false)
+	f.sink = "http-get:*:audio/mpeg:*"
+	cast := castTo(t, f, queueOptions{}, 0, queueSource{Source: mediaFile(t, "photo.jpg")}, queueSource{Source: youtube}, song(t, "a.mp3"))
+	cast.playing(t, 2)
+	if got, want := cast.events.errors(), []string{"unsupportedFile", "unsupportedLink"}; !slices.Equal(got, want) {
+		t.Errorf("errors %v, want %v", got, want)
+	}
+
+	f.set(func() { f.refuses["SetAVTransportURI"] = "716" })
+	refused := castTo(t, f, queueOptions{Loop: true}, 0, song(t, "a.mp3"), song(t, "b.mp3"))
+	if code := refused.waitEnd(t); code != "loadFailed" {
+		t.Errorf("a device that refuses everything: %q", code)
+	}
+}
+
+func TestEditingTheQueueOnARenderer(t *testing.T) {
+	f := newFakeRenderer(t, "Study", false)
+	a, b, c := song(t, "a.mp3"), song(t, "b.mp3"), song(t, "c.mp3")
+	cast := castTo(t, f, queueOptions{}, 0, a, b)
+	next := func(what string, it func() *queueItem) {
+		t.Helper()
+		cast.wait(t, what, func(map[string]any) bool {
+			cast.mu.Lock()
+			want := ""
+			if i := it(); i != nil {
+				want = i.media.url
+			}
+			cast.mu.Unlock()
+			f.mu.Lock()
+			defer f.mu.Unlock()
+			return f.next == want && (want != "" || f.uri != "")
+		})
+	}
+	item := func(i int) func() *queueItem { return func() *queueItem { return cast.items[i] } }
+	cast.playing(t, 0)
+	next("b next", item(1))
+	cast.control(command{Cmd: "edit", sources: []queueSource{a, c}})
+	cast.wait(t, "the new queue", func(map[string]any) bool {
+		cast.mu.Lock()
+		defer cast.mu.Unlock()
+		return cast.items[1].source == c.Source
+	})
+	next("c next", item(1))
+	cast.control(command{Cmd: "edit", sources: []queueSource{a}})
+	next("nothing next", func() *queueItem { return nil })
+	if n := count(f.did(), "SetAVTransportURI"); n != 1 {
+		t.Errorf("edits interrupted the song: %v", f.did())
+	}
+	cast.control(command{Cmd: "repeat", Repeat: "item"})
+	time.Sleep(3 * rendererPoll)
+	f.finish(t)
+	cast.wait(t, "the song again", func(map[string]any) bool { return count(f.did(), "SetAVTransportURI") == 2 })
+}
+
+func TestRepeatingOnARenderer(t *testing.T) {
+	f := newFakeRenderer(t, "Study", false)
+	cast := castTo(t, f, queueOptions{Repeat: "show", Times: 1}, 0, song(t, "a.mp3"), song(t, "b.mp3"))
+	for _, i := range []int{0, 1, 0, 1} {
+		cast.playing(t, i)
+		time.Sleep(3 * rendererPoll)
+		f.finish(t)
+	}
+	cast.wait(t, "end after the second round", func(st map[string]any) bool { return st["playerState"] == "IDLE" })
+}
+
+// A renderer can't open https, and everybody on the network can read what it
+// was given.
+func TestLinksReachARendererThroughTheHelper(t *testing.T) {
+	logs := &syncBuffer{}
+	orig, was := log.Writer(), debug.Load()
+	log.SetOutput(logs)
+	debug.Store(true)
+	t.Cleanup(func() { log.SetOutput(orig); debug.Store(was) })
+	const secret = "s3cret-token"
+	var broken bool
+	srv := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Query().Get("t") != secret || broken {
+			http.Error(w, "no", http.StatusForbidden)
+			return
+		}
+		w.Header().Set("Content-Type", "audio/mpeg")
+		http.ServeContent(w, r, "", time.Time{}, strings.NewReader("streamed sound"))
+	}))
+	t.Cleanup(srv.Close)
+	old := relayClient
+	relayClient = srv.Client()
+	t.Cleanup(func() { relayClient = old })
+
+	f := newFakeRenderer(t, "Study", false)
+	link := srv.URL + "/rest/stream?id=1&t=" + secret
+	cast := castTo(t, f, queueOptions{}, 0, queueSource{Source: link, Title: "Streamed", Art: srv.URL + "/cover?t=" + secret},
+		queueSource{Source: "http://127.0.0.1:1/off?t=" + secret, Title: "Off"})
+	cast.playing(t, 0)
+	cast.wait(t, "fetch", func(map[string]any) bool { f.mu.Lock(); defer f.mu.Unlock(); return len(f.fetched) == 1 })
+	f.set(func() {
+		if got := f.fetched[0]; got.status != 200 || got.body != "streamed sound" || got.contentType != "audio/mpeg" {
+			t.Errorf("fetched %+v", got)
+		}
+		if strings.Contains(f.uri+f.meta, secret) || strings.Contains(f.uri+f.meta, "https:") || !strings.Contains(f.meta, "<upnp:albumArtURI>http://127.0.0.1:") {
+			t.Errorf("told %s %s", f.uri, f.meta)
+		}
+	})
+	f.fetch(f.uri, "bytes=9-")
+	f.set(func() {
+		if got := f.fetched[1]; got.status != http.StatusPartialContent || got.body != "sound" {
+			t.Errorf("a part: %+v", got)
+		}
+		broken = true
+	})
+	f.fetch(f.uri, "")
+	f.set(func() {
+		if got := f.fetched[2]; got.status != http.StatusBadGateway {
+			t.Errorf("a refused link: %+v", got)
+		}
+	})
+	cast.wait(t, "failed item", func(st map[string]any) bool { return st["queue"].([]map[string]any)[1]["status"] == "failed" })
+
+	cast.h.serveClient(newClient(io.Discard, nil), strings.NewReader(`{"cmd":"play","device":"x","url":"`+link+`"}`+"\n"+`{"cmd":"play","url":"`+link+"\n"))
+	if strings.Contains(logs.String(), secret) {
+		t.Errorf("the log has the link: %s", logs)
+	}
+}
+
+func TestASongInAnotherFormatIsConverted(t *testing.T) {
+	isolate(t)
+	file := filepath.Join(t.TempDir(), "song.webm")
+	if err := runGst(t.Context(), "audiotestsrc num-buffers=50 ! audioconvert ! audioresample ! opusenc ! webmmux ! filesink name=sink",
+		map[string]map[string]string{"sink": {"location": file}}, nil); err != nil || !hasElement("flacenc") {
+		t.Skip("needs GStreamer with webmmux, opusenc and flacenc: ", err)
+	}
+	f := newFakeRenderer(t, "Study", false)
+	cast := castTo(t, f, queueOptions{}, 0, queueSource{Source: file, Title: "Opus", Artist: "Someone"})
+	cast.playing(t, 0)
+	cast.wait(t, "fetch", func(map[string]any) bool { f.mu.Lock(); defer f.mu.Unlock(); return len(f.fetched) == 1 })
+	f.set(func() {
+		if got := f.fetched[0]; got.contentType != "audio/x-flac" || !strings.HasPrefix(got.body, "fLaC") {
+			t.Errorf("fetched %s, %.20q", got.contentType, got.body)
+		}
+		if !strings.Contains(f.meta, "<upnp:artist>Someone</upnp:artist>") || !strings.Contains(f.meta, "musicTrack") {
+			t.Errorf("described as %s", f.meta)
+		}
+	})
+	cast.Stop()
+	cast.waitEnd(t)
+	if left, _ := filepath.Glob(filepath.Join(os.Getenv("XDG_CACHE_HOME"), "dms", "cast", "*.flac")); len(left) > 0 {
+		t.Errorf("left %v", left)
+	}
+}
+
+// Everything from the search to the end of a cast, through the protocol.
+func TestCastingToAFoundRenderer(t *testing.T) {
+	isolate(t)
+	t.Setenv("DBUS_SYSTEM_BUS_ADDRESS", "unix:path=/nonexistent") // no Avahi: DLNA works without it
+	f := newFakeRenderer(t, "Study", false)
+	answerSearches(t, f)
+	h := newHelper()
+	events := &testEvents{}
+	in, out := io.Pipe()
+	served := make(chan struct{})
+	go func() { h.serveClient(newClient(events, nil), in); close(served) }()
+	t.Cleanup(func() {
+		out.Close()
+		<-served
+		h.shutdown()
+		eventually(t, "the search ends", func() bool { h.mu.Lock(); defer h.mu.Unlock(); return h.stopDiscover == nil })
+		time.Sleep(2 * ssdpEvery)
+	})
+	events.has(t, `"event":"state"`)
+	io.WriteString(out, `{"cmd":"discover","on":true}`+"\n")
+	events.has(t, `"devices":[{"id":"dlna:Study","name":"Study","model":"Receiver 1","protocol":"dlna","protocols":["dlna"]}]`)
+	io.WriteString(out, `{"cmd":"discover","on":false}`+"\n")
+
+	io.WriteString(out, `{"cmd":"start","device":"dlna:Study"}`+"\n")
+	events.has(t, `"code":"launchRefused"`)
+	eventually(t, "the slot is free", func() bool { h.mu.Lock(); defer h.mu.Unlock(); return h.sess == nil })
+	io.WriteString(out, fmt.Sprintf(`{"cmd":"play","device":"dlna:Study","path":%q}`+"\n", song(t, "a.mp3").Source))
+	events.has(t, `"playerState":"PLAYING"`)
+	io.WriteString(out, `{"cmd":"stop"}`+"\n")
+	eventually(t, "the device is stopped", func() bool { return count(f.did(), "Stop") == 1 })
+}
+
+func (e *testEvents) has(t *testing.T, want string) {
+	t.Helper()
+	eventually(t, want, func() bool {
+		e.mu.Lock()
+		defer e.mu.Unlock()
+		return strings.Contains(e.b.String(), want)
+	})
+}
+
+func TestARendererInAChromecastIsNotListedTwice(t *testing.T) {
+	h := newHelper()
+	tv := device{ID: "chromecast:tv", Protocol: "chromecast", Protocols: []string{"chromecast"}, Host: "10.0.0.5"}
+	same := device{ID: "dlna:tv", Protocol: "dlna", Protocols: []string{"dlna"}, Host: "10.0.0.5"}
+	other := device{ID: "dlna:other", Protocol: "dlna", Protocols: []string{"dlna"}, Host: "10.0.0.6"}
+	h.setFound(t.Context(), "upnp", []device{same, other}, nil)
+	h.setFound(t.Context(), "mdns", []device{tv}, []string{"Old TV"})
+	ctx, cancel := context.WithCancel(t.Context())
+	cancel()
+	h.setFound(ctx, "mdns", nil, nil) // a late answer of a search that ended
+	if len(h.devices) != 2 || h.devices[tv.ID].ID == "" || h.devices[other.ID].ID == "" || len(h.noCast) != 1 {
+		t.Errorf("devices %v, without Cast %v", h.devices, h.noCast)
+	}
+}
+
+func TestMovingAMirrorToARendererKeepsIt(t *testing.T) {
+	h := newHelper()
+	events := &testEvents{}
+	h.clients[newClient(events, nil)] = true
+	f := newFakeRenderer(t, "Study", false)
+	h.devices["dlna:Study"] = f.device()
+	s := newSession(h, device{ID: "tv"}, castOptions{})
+	h.sess = s
+	h.move("dlna:Study")
+	if h.sess != s || s.ctx.Err() != nil || !slices.Equal(events.errors(), []string{"launchRefused"}) {
+		t.Errorf("errors %v, stopped: %v", events.errors(), s.ctx.Err())
+	}
+}
+
+func TestPlayableTypes(t *testing.T) {
+	got := playableTypes("http-get:*:audio/mpeg:*, http-get:*:AUDIO/X-FLAC;rate=1:*,rtsp:*:audio/ogg:*,http-get:*:audio/mpeg:DLNA,junk,http-get:*:\"><x>:*,http-get:*:video/*:*")
+	if want := []string{"audio/mpeg", "audio/x-flac", "video/*"}; !slices.Equal(got, want) {
+		t.Errorf("got %v, want %v", got, want)
+	}
+	for in, want := range map[string]float64{"0:03:20": 200, "1:00:00.500": 3600.5, "NOT_IMPLEMENTED": -1, "": -1, "0:99:00": -1, "0:00:NaN": -1, "-1:00:00": -1} {
+		if s, ok := parseClock(in); ok != (want >= 0) || ok && s != want {
+			t.Errorf("%q: %v %v", in, s, ok)
+		}
+	}
+}

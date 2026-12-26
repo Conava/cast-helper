@@ -1,0 +1,254 @@
+package main
+
+import (
+	"context"
+	"encoding/json"
+	"fmt"
+	"io"
+	"net/http"
+	"net/http/httptest"
+	"net/netip"
+	"reflect"
+	"strings"
+	"sync"
+	"testing"
+	"time"
+)
+
+const descriptionURL = "http://192.168.1.9:1400/xml/desc.xml"
+
+func describeDevice(name, udn, services string) string {
+	return `<root xmlns="urn:schemas-upnp-org:device-1-0"><device><deviceType>urn:schemas-upnp-org:device:MediaRenderer:1</deviceType>` +
+		`<friendlyName>` + name + `</friendlyName><modelName>AVR</modelName><UDN>` + udn + `</UDN><serviceList>` + services + `</serviceList></device></root>`
+}
+
+func TestDescriptions(t *testing.T) {
+	good := service("AVTransport", "/av")
+	for name, c := range map[string]struct {
+		xml     string
+		name    string // empty: refused
+		control map[string]string
+	}{
+		"a renderer": {describeDevice("Study receiver", "uuid:1", good+service("RenderingControl", "ctl/rc")), "Study receiver",
+			map[string]string{"AVTransport": "http://192.168.1.9:1400/av", "RenderingControl": "http://192.168.1.9:1400/xml/ctl/rc"}},
+		"a base address": {strings.Replace(describeDevice("A", "uuid:1", good), "<device>", "<URLBase>http://192.168.1.9:80/x/</URLBase><device>", 1), "A",
+			map[string]string{"AVTransport": "http://192.168.1.9:80/av"}},
+		"a foreign base address": {strings.Replace(describeDevice("A", "uuid:1", good), "<device>", "<URLBase>http://192.168.1.1/</URLBase><device>", 1), "A",
+			map[string]string{"AVTransport": "http://192.168.1.9:1400/av"}},
+		"a foreign control address of one service": {describeDevice("A", "uuid:1", good+service("RenderingControl", "http://192.168.1.1/reboot")), "A",
+			map[string]string{"AVTransport": "http://192.168.1.9:1400/av"}},
+		"a foreign control address of the player": {describeDevice("A", "uuid:1", service("AVTransport", "http://127.0.0.1:631/")), "", nil},
+		"another scheme":                 {describeDevice("A", "uuid:1", service("AVTransport", "file:///etc/passwd")), "", nil},
+		"a login in the control address": {describeDevice("A", "uuid:1", service("AVTransport", "http://a:b@192.168.1.9/av")), "", nil},
+		"a made up service type":         {describeDevice("A", "uuid:1", strings.Replace(good, ":1<", `:1"&gt;&lt;x&gt;<`, 1)), "", nil},
+		"no services":                    {describeDevice("A", "uuid:1", ""), "", nil},
+		"no id":                          {describeDevice("A", "", good), "", nil},
+		"an id with a line break":        {describeDevice("A", "uuid:1&#10;2", good), "", nil},
+		"entities":                       {`<!DOCTYPE root [<!ENTITY x SYSTEM "file:///etc/passwd">]>` + describeDevice("&x;", "uuid:1", good), "", nil},
+		"control characters and bidi marks in the name": {describeDevice("Liv&#10;ing\u202e  room&#9;", "uuid:1", good), "Liv ing room",
+			map[string]string{"AVTransport": "http://192.168.1.9:1400/av"}},
+		"no name":     {describeDevice(" ", "uuid:1", good), "AVR", map[string]string{"AVTransport": "http://192.168.1.9:1400/av"}},
+		"a long name": {describeDevice(strings.Repeat("é", 5000), "uuid:1", good), strings.Repeat("é", 99) + "…", map[string]string{"AVTransport": "http://192.168.1.9:1400/av"}},
+		"half a file": {describeDevice("A", "uuid:1", good)[:200], "", nil},
+		"no XML":      {"\x00\x01", "", nil},
+	} {
+		t.Run(name, func(t *testing.T) {
+			d, err := parseDescription(descriptionURL, []byte(c.xml))
+			if c.name == "" {
+				if err == nil {
+					t.Fatalf("accepted as %+v", d)
+				}
+				return
+			}
+			if err != nil {
+				t.Fatal(err)
+			}
+			control := map[string]string{}
+			for k, s := range d.services {
+				control[k] = s.control
+			}
+			if d.name != c.name || !reflect.DeepEqual(control, c.control) {
+				t.Errorf("got %q %v, want %q %v", d.name, control, c.name, c.control)
+			}
+		})
+	}
+}
+
+func FuzzDescription(f *testing.F) {
+	f.Add(describeDevice("A", "uuid:1", service("AVTransport", "/av")))
+	f.Add(`<root><device><deviceList><device><UDN>x</UDN></device></deviceList></device></root>`)
+	f.Fuzz(func(t *testing.T, s string) {
+		d, err := parseDescription(descriptionURL, []byte(s))
+		if err != nil {
+			return
+		}
+		for _, s := range d.services {
+			if !strings.HasPrefix(s.control, "http://192.168.1.9:") && !strings.HasPrefix(s.control, "http://192.168.1.9/") && s.control != "http://192.168.1.9" {
+				t.Errorf("control address %q", s.control)
+			}
+		}
+		if d.name == "" || strings.ContainsAny(d.name+d.model+d.id, "\n\r\x00\x1b") {
+			t.Errorf("name %q, model %q, id %q", d.name, d.model, d.id)
+		}
+	})
+}
+
+func TestSearchAnswers(t *testing.T) {
+	lan := netip.MustParseAddr("192.168.1.9")
+	for name, c := range map[string]struct {
+		from     netip.Addr
+		status   string
+		location string
+		want     bool
+	}{
+		"its own address":   {lan, "200 OK", descriptionURL, true},
+		"another host":      {lan, "200 OK", "http://192.168.1.1/desc.xml", false},
+		"this computer":     {lan, "200 OK", "http://127.0.0.1:631/", false},
+		"a name":            {lan, "200 OK", "http://tv.local/desc.xml", false},
+		"https":             {lan, "200 OK", "https://192.168.1.9/desc.xml", false},
+		"nothing":           {lan, "200 OK", "", false},
+		"an error":          {lan, "500 No", descriptionURL, false},
+		"from the internet": {netip.MustParseAddr("93.184.216.34"), "200 OK", "http://93.184.216.34/desc.xml", false},
+	} {
+		_, ok := parseSearchAnswer([]byte("HTTP/1.1 "+c.status+"\r\nLocation: "+c.location+"\r\n\r\n"), c.from)
+		if ok != c.want {
+			t.Errorf("%s: accepted %v, want %v", name, ok, c.want)
+		}
+	}
+	if _, ok := parseSearchAnswer([]byte("NOTIFY * HTTP/1.1\r\n\r\n"), lan); ok {
+		t.Error("accepted something that isn't an answer")
+	}
+}
+
+func TestDeviceAnswersAreLimited(t *testing.T) {
+	elsewhere := httptest.NewServer(http.HandlerFunc(func(http.ResponseWriter, *http.Request) { t.Error("followed a redirect") }))
+	defer elsewhere.Close()
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Path {
+		case "/huge":
+			io.Copy(w, io.LimitReader(zeros{}, 10<<20))
+		case "/away":
+			http.Redirect(w, r, elsewhere.URL, http.StatusFound)
+		}
+	}))
+	defer srv.Close()
+	for _, path := range []string{"/huge", "/away"} {
+		if b, err := upnpGet(t.Context(), srv.URL+path); err == nil {
+			t.Errorf("%s: read %d bytes", path, len(b))
+		}
+	}
+}
+
+type zeros struct{}
+
+func (zeros) Read(p []byte) (int, error) { clear(p); return len(p), nil }
+
+const (
+	kitchen = `<ZoneGroup Coordinator="Kitchen" ID="1"><ZoneGroupMember UUID="Kitchen" ZoneName="Kitchen"/></ZoneGroup>`
+	joined  = `<ZoneGroup Coordinator="Living-room" ID="2"><ZoneGroupMember UUID="Hallway" ZoneName="Hallway"/>` +
+		`<ZoneGroupMember UUID="Living-room" ZoneName="Living room"/><ZoneGroupMember UUID="Pair" ZoneName="Living room" Invisible="1"/></ZoneGroup>`
+)
+
+func TestSonosGroups(t *testing.T) {
+	groups := `<ZoneGroupState><ZoneGroups>` + kitchen + joined + `</ZoneGroups></ZoneGroupState>`
+	both := &sonosGroup{coordinator: "Living-room", name: "Living room + Hallway", speakers: 2}
+	for name, c := range map[string]struct {
+		xml, id string
+		want    *sonosGroup
+	}{
+		"alone":                    {groups, "Kitchen", &sonosGroup{coordinator: "Kitchen", name: "Kitchen", speakers: 1}},
+		"the coordinator":          {groups, "Living-room", both},
+		"a follower":               {groups, "Hallway", both},
+		"half of a stereo pair":    {groups, "Pair", both},
+		"in no group":              {groups, "Bath", nil},
+		"the format of older ones": {`<ZoneGroups>` + kitchen + `</ZoneGroups>`, "Kitchen", &sonosGroup{coordinator: "Kitchen", name: "Kitchen", speakers: 1}},
+		"entities":                 {`<!DOCTYPE x []>` + groups, "Kitchen", nil},
+		"nothing":                  {"", "Kitchen", nil},
+	} {
+		if got := parseGroup([]byte(c.xml), c.id); !reflect.DeepEqual(got, c.want) {
+			t.Errorf("%s: got %+v, want %+v", name, got, c.want)
+		}
+	}
+}
+
+// deviceLists collects what a search reports.
+type deviceLists struct {
+	mu   sync.Mutex
+	last string
+}
+
+func (l *deviceLists) add(devs []device) {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	var names []string
+	for _, d := range devs {
+		b, _ := json.Marshal(map[string]any{"id": d.ID, "name": d.Name, "speakers": d.Speakers})
+		names = append(names, string(b))
+	}
+	l.last = strings.Join(names, " ")
+}
+
+func (l *deviceLists) get() string {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	return l.last
+}
+
+// A start waits 6 seconds for its device, less than a round of the search.
+func TestADescriptionThatFailsOnceIsReadAgainInTheSameRound(t *testing.T) {
+	f := newFakeRenderer(t, "Study", false)
+	f.noDescs = 1
+	answerSearches(t, f)
+	ssdpEvery = 2 * time.Second
+	ctx, cancel := context.WithCancel(t.Context())
+	lists, done := &deviceLists{}, make(chan struct{})
+	go func() { searchRenderers(ctx, lists.add); close(done) }()
+	defer func() { cancel(); <-done }()
+	time.Sleep(time.Second)
+	if lists.get() == "" {
+		t.Error("not found")
+	}
+}
+
+func TestSearchFindsRenderersAndSonosGroups(t *testing.T) {
+	receiver := newFakeRenderer(t, "Study receiver", false)
+	living, hall := newFakeRenderer(t, "Living room", true), newFakeRenderer(t, "Hallway", true)
+	living.topology = `<ZoneGroupState><ZoneGroups>` + kitchen + joined + `</ZoneGroups></ZoneGroupState>`
+	hall.topology = living.topology
+	answerSearches(t, receiver, living, hall)
+	ctx, cancel := context.WithCancel(t.Context())
+	lists, done := &deviceLists{}, make(chan struct{})
+	go func() { searchRenderers(ctx, lists.add); close(done) }()
+	defer func() { cancel(); <-done }()
+
+	const study = `{"id":"dlna:Study-receiver","name":"Study receiver","speakers":0}`
+	both := `{"id":"sonos:Living-room","name":"Living room + Hallway","speakers":2}`
+	list := func(want ...string) func() bool {
+		return func() bool {
+			got := lists.get()
+			for _, w := range want {
+				if !strings.Contains(got, w) {
+					return false
+				}
+			}
+			return len(got) == len(strings.Join(want, " "))
+		}
+	}
+	eventually(t, "a receiver and a group of two", list(study, both))
+
+	// The group is taken apart in the Sonos app.
+	alone := func(id, name string) string {
+		return fmt.Sprintf(`<ZoneGroups><ZoneGroup Coordinator="%s"><ZoneGroupMember UUID="%s" ZoneName="%s"/></ZoneGroup></ZoneGroups>`, id, id, name)
+	}
+	living.set(func() { living.topology = alone("Living-room", "Living room") })
+	hall.set(func() { hall.topology = alone("Hallway", "Hallway") })
+	eventually(t, "two speakers", list(study, `{"id":"sonos:Living-room","name":"Living room","speakers":1}`, `{"id":"sonos:Hallway","name":"Hallway","speakers":1}`))
+
+	receiver.set(func() { receiver.hangup = true })
+	hall.set(func() { hall.hangup = true })
+	eventually(t, "what is switched off goes away", list(`{"id":"sonos:Living-room","name":"Living room","speakers":1}`))
+	time.Sleep(2 * ssdpEvery)
+	if !list(`{"id":"sonos:Living-room","name":"Living room","speakers":1}`)() {
+		t.Errorf("list changed again: %s", lists.get())
+	}
+}

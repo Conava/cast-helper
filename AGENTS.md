@@ -1,6 +1,6 @@
 # cast-helper
 
-A Go service that casts from Linux to Chromecast and AirPlay devices.
+A Go service that casts from Linux to Chromecast, AirPlay, DLNA and Sonos devices.
 Clients (the Cast plugin in Dux Shell, Dux Player) start `cast-helper attach` and exchange JSON lines with one shared helper per user.
 [PROTOCOL.md](PROTOCOL.md) is the contract with those clients.
 The README is for users, so keep developer details out of it.
@@ -21,6 +21,10 @@ Everything is one `main` package without subpackages.
 | `hyprland.go` | Hyprland event socket: finds the shared window and reports when it closes |
 | `airplay.go` | AirPlay mirroring through the control socket of doubletake |
 | `queue.go`, `media.go`, `music.go` | Files, links and queues on the media player of the receiver |
+| `upnp.go` | DLNA and Sonos: SSDP search, device descriptions, SOAP calls |
+| `renderer.go` | Queues on a DLNA or Sonos device, with its own loop |
+| `sonos.go` | Sonos groups and their volume |
+| `relay.go` | Links passed on to DLNA and Sonos devices, keeping links out of the log |
 | `convert.go`, `remux.go`, `thumbs.go` | GPU conversion, MKV remuxing, thumbnails |
 | `youtube.go` | YouTube links through the YouTube app of the TV |
 | `mpris.go` | The cast as an MPRIS player |
@@ -36,7 +40,7 @@ Everything is one `main` package without subpackages.
 - Dependencies: nothing is required to start. Each feature checks its packages when it is used and fails with `missingDependency`. A new system package goes into `dependencies` in `deps.go`, with its name for arch, debian, fedora and opensuse checked against their package indexes, and into the install commands in the README.
 - Network and files: the README section of that name lists every host contacted and every path written. A change to either updates it.
 - Errors: each carries a stable `code`, which clients translate, and an English `detail` for logs. A new code goes into the list in PROTOCOL.md.
-- Comments: say why, in a line or two. `sender.go`, `youtube.go` and `airplay.go` open with a comment explaining their mechanism. Keep those accurate when the code changes.
+- Comments: say why, in a line or two. `sender.go`, `youtube.go`, `airplay.go`, `upnp.go` and `renderer.go` open with a comment explaining their mechanism. Keep those accurate when the code changes.
 
 ## Verifying
 

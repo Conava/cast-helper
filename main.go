@@ -40,6 +40,9 @@ type device struct {
 	Host        string   `json:"-"`
 	Port        int      `json:"-"` // Cast control port
 	AirplayPort int      `json:"-"`
+	Speakers    int      `json:"speakers,omitempty"` // 9: in a Sonos group
+
+	upnp *upnpDevice // DLNA renderers and Sonos speakers
 }
 
 func (d device) has(protocol string) bool { return slices.Contains(d.Protocols, protocol) }
@@ -162,6 +165,7 @@ type helper struct {
 
 	mu           sync.Mutex
 	devices      map[string]device
+	found        map[string][]device // the parts of devices, by how they were found
 	noCast       []string
 	stopDiscover context.CancelFunc
 	listShown    bool // some client shows the device list
@@ -249,14 +253,14 @@ func (h *helper) serveClient(c *client, r io.Reader) {
 	for sc.Scan() {
 		var cmd command
 		if err := json.Unmarshal(sc.Bytes(), &cmd); err != nil {
-			log.Printf("bad command %.*q: %.*v", maxLogged, sc.Bytes(), maxLogged, err)
+			log.Printf("bad command %q: %.*v", withoutLinks(sc.Bytes()), maxLogged, err)
 			continue
 		}
 		// Bug reports include this log: pair carries a PIN, start the portal's restore token.
 		if cmd.Cmd == "pair" || cmd.Cmd == "start" {
 			debugf("command from %s: %s", cmp.Or(c.owner.ID, "client"), cmd.Cmd)
 		} else {
-			debugf("command from %s: %.*s", cmp.Or(c.owner.ID, "client"), maxLogged, sc.Bytes())
+			debugf("command from %s: %s", cmp.Or(c.owner.ID, "client"), withoutLinks(sc.Bytes()))
 		}
 		h.handle(cmd, c)
 	}
@@ -276,7 +280,7 @@ const version = "0.3.2"
 
 // protocolVersion goes up when commands or events are added. Changes are
 // additive, so a client needs a helper with at least its own number.
-const protocolVersion = 7
+const protocolVersion = 9
 
 func (h *helper) handle(c command, from *client) {
 	switch c.Cmd {
@@ -293,6 +297,9 @@ func (h *helper) handle(c command, from *client) {
 		// Chromecast unless the device only speaks AirPlay, or the user chose
 		// AirPlay for mirroring it.
 		h.start(c.Device, from, func(d device) activeSession {
+			if d.upnp != nil {
+				return newRefusedMirror(d)
+			}
 			if d.has("airplay") && (c.Protocol == "airplay" || !d.has("chromecast")) {
 				return newAirplaySession(h, d, c.castOptions)
 			}
@@ -485,17 +492,9 @@ func (h *helper) updateDiscoveryLocked() {
 	if wanted && h.stopDiscover == nil {
 		ctx, cancel := context.WithCancel(context.Background())
 		h.stopDiscover = cancel
+		go searchRenderers(ctx, func(devs []device) { h.setFound(ctx, "upnp", devs, nil) })
 		go func() {
-			err := discover(ctx, func(devs []device, noCast []string) {
-				h.mu.Lock()
-				h.noCast = noCast
-				h.devices = map[string]device{}
-				for _, d := range devs {
-					h.devices[d.ID] = d
-				}
-				h.mu.Unlock()
-				h.emitState()
-			})
+			err := discover(ctx, func(devs []device, noCast []string) { h.setFound(ctx, "mdns", devs, noCast) })
 			if err != nil && ctx.Err() == nil {
 				if missing := need("discovery"); missing != nil {
 					h.emitError("missingDependency", missing)
@@ -508,7 +507,7 @@ func (h *helper) updateDiscoveryLocked() {
 	if !wanted && h.stopDiscover != nil {
 		h.stopDiscover()
 		h.stopDiscover = nil
-		h.noCast = nil
+		h.noCast, h.found = nil, nil
 		// Keep the device being cast to; forget the rest.
 		for id := range h.devices {
 			if h.sess == nil || h.sess.deviceID() != id {
@@ -613,12 +612,20 @@ func (h *helper) move(id string) {
 	h.mu.Lock()
 	s := h.sess
 	token := h.restoreToken
+	to := h.devices[id]
 	h.mu.Unlock()
 	if s == nil || s.deviceID() == id {
 		return
 	}
+	if _, media := s.(*mediaSession); to.upnp != nil && !media {
+		h.emitError("launchRefused", errNoMirror) // keep the running one
+		return
+	}
 	mirror := func(opts castOptions) func(device) activeSession {
 		return func(d device) activeSession {
+			if d.upnp != nil {
+				return newRefusedMirror(d)
+			}
 			if d.has("airplay") && !d.has("chromecast") {
 				return newAirplaySession(h, d, opts)
 			}

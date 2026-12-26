@@ -63,6 +63,7 @@ type mediaSession struct {
 	video     *queueItem // what the YouTube app plays, nil in the media app
 	stopMpris func()
 	player    *Player
+	renderer  *renderer // while playing on a DLNA renderer or Sonos speaker
 }
 
 type queueOptions struct {
@@ -243,6 +244,13 @@ func (m *mediaSession) Wait(d time.Duration) {
 
 func (m *mediaSession) SetVolume(level float64) {
 	m.mu.Lock()
+	if r := m.renderer; r != nil {
+		if m.canVolume {
+			r.want(level)
+		}
+		m.mu.Unlock()
+		return
+	}
 	c, can := m.cast, m.canVolume
 	m.requestID++
 	id := m.requestID
@@ -305,14 +313,17 @@ func (m *mediaSession) run() (code string, err error) {
 		return c, e
 	}
 
-	if !m.dev.has("chromecast") {
-		return "airplayNoMedia", errors.New("files and links play over Chromecast only")
-	}
 	undo.add(func() {
 		if m.srv != nil {
 			m.srv.close()
 		}
 	})
+	if m.dev.upnp != nil {
+		return m.runRenderer(&undo, stopped)
+	}
+	if !m.dev.has("chromecast") {
+		return "airplayNoMedia", errors.New("files and links play over Chromecast only")
+	}
 	youtube := onlyYouTube(m.sources())
 	m.mu.Lock()
 	markYouTube(m.items, nil)
@@ -759,14 +770,14 @@ func (m *mediaSession) serveFiles(srcs []queueSource) (code string, err error) {
 		it := newQueueItem(s)
 		return it.kind != "link" && it.kind != "youtube" || filepath.IsAbs(it.art)
 	})
-	if !needed || m.srv != nil {
+	if !needed && m.dev.upnp == nil || m.srv != nil {
 		return "", nil
 	}
 	ip, err := sourceIP(m.dev.Host)
 	if err != nil {
 		return "deviceLost", err
 	}
-	srv, err := newServer(net.JoinHostPort(ip, strconv.Itoa(m.opts.Port)), m.dev.Host)
+	srv, err := m.newServer(ip)
 	if err != nil {
 		return "portInUse", err
 	}
@@ -862,7 +873,7 @@ func (m *mediaSession) prepareAhead() {
 			}
 			m.mu.Unlock()
 			if err != nil {
-				log.Printf("preparing %s: %v", it.source, err)
+				log.Printf("preparing %s: %v", it.title, err) // a link can be a secret
 			}
 			m.h.emitState()
 			select {
@@ -878,6 +889,8 @@ func (m *mediaSession) prepareAhead() {
 // as it is, a local file over the file server.
 func (m *mediaSession) artURL(it *queueItem) string {
 	switch {
+	case isLink(it.art) && m.dev.upnp != nil:
+		return m.server().relay(fmt.Sprintf("%p-art", it), it.art, "")
 	case isLink(it.art):
 		return it.art
 	case filepath.IsAbs(it.art) && m.server() != nil:
@@ -1050,6 +1063,9 @@ func (m *mediaSession) setItemProgress(it *queueItem) func(float64) {
 // prepare makes one item ready to load: its URL on the file server, after
 // any conversion the device needs.
 func (m *mediaSession) prepare(it *queueItem) error {
+	if it.kind == "link" && m.dev.upnp != nil {
+		return m.prepareRelay(it)
+	}
 	if it.kind == "link" {
 		media := mediaInfo{url: it.source, contentType: remoteType(m.ctx, it.source), title: it.title,
 			artist: it.artist, album: it.album, coverURL: m.artURL(it)}
@@ -1067,6 +1083,9 @@ func (m *mediaSession) prepare(it *queueItem) error {
 		file, ct, err = m.prepareImage(it)
 	} else {
 		file, ct, err = m.prepareVideo(it)
+	}
+	if err == nil && m.dev.upnp != nil {
+		file, ct, err = m.fitRenderer(it, file, ct)
 	}
 	if err != nil {
 		return err
@@ -1099,6 +1118,9 @@ func (m *mediaSession) prepare(it *queueItem) error {
 			}
 		}
 	}
+	if m.dev.upnp != nil {
+		m.describeSong(it, &media)
+	}
 	m.mu.Lock()
 	it.media, it.title, it.artist, it.album = media, title, artist, album
 	m.mu.Unlock()
@@ -1127,7 +1149,7 @@ func (m *mediaSession) prepareVideo(it *queueItem) (string, string, error) {
 			return out, "video/mp4", err
 		}
 	}
-	if isMatroska(file) {
+	if isMatroska(file) && !m.renderer.takes("video/x-matroska") {
 		if err := need("mkv"); err != nil {
 			return "", "", err
 		}

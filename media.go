@@ -8,6 +8,7 @@ import (
 	"encoding/json"
 	"fmt"
 	"log"
+	"maps"
 	"net"
 	"net/http"
 	"net/url"
@@ -220,16 +221,17 @@ type server struct {
 	tvIP    string
 	mu      sync.Mutex
 	routes  map[string]http.HandlerFunc
+	header  http.Header // sent with everything
 }
 
-func newServer(addr, tvIP string) (*server, error) {
+func newServer(addr, tvIP string, header http.Header) (*server, error) {
 	ln, err := net.Listen("tcp", addr)
 	if err != nil {
 		return nil, err
 	}
 	b := make([]byte, 16)
 	rand.Read(b)
-	s := &server{ln: ln, prefix: "/" + hex.EncodeToString(b) + "/", tvIP: tvIP, routes: map[string]http.HandlerFunc{}}
+	s := &server{ln: ln, prefix: "/" + hex.EncodeToString(b) + "/", tvIP: tvIP, routes: map[string]http.HandlerFunc{}, header: header}
 	go http.Serve(ln, s)
 	return s, nil
 }
@@ -286,6 +288,7 @@ func (s *server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	// The receiver is a web page on another origin: text tracks, and media
 	// played through its Shaka-based player, are fetched with CORS.
 	hd := w.Header()
+	maps.Copy(hd, s.header)
 	hd.Set("Access-Control-Allow-Origin", "*")
 	hd.Set("Access-Control-Allow-Headers", "Range, Content-Type")
 	hd.Set("Access-Control-Expose-Headers", "Content-Length, Content-Range, Accept-Ranges")

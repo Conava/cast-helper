@@ -1,6 +1,6 @@
 # cast-helper
 
-Cast your Linux desktop, files, music and links to Chromecast, Google TV and AirPlay devices.
+Cast your Linux desktop, files, music and links to Chromecast, Google TV and AirPlay devices, and files, music and links to DLNA devices and Sonos speakers.
 
 cast-helper is developed to serve the backend of [Cast plugin](https://github.com/Conava/dux-plugins/tree/master/Cast)
 in Dux Shell and the casting in [Dux Player](https://github.com/Conava/dux-player), but it has an open protocol and is compatible with any other app.
@@ -22,6 +22,8 @@ You install it once, and every app that uses it shares the same cast, so you can
 | Chromecast, Google TV, TVs with Chromecast built-in | Yes | Yes |
 | Apple TV and TVs with AirPlay | Yes, through doubletake | Not yet |
 | HomePod and other AirPlay speakers | No | Not yet |
+| Sonos speakers and groups | No | Yes, new and not yet tested on real speakers |
+| DLNA devices: many TVs, AV receivers and network speakers | No | Yes, new and not yet tested on real devices |
 
 A TV that speaks both Chromecast and AirPlay allows to select the connection protocol with Chromecast as the default. AirPlay has fewer features, but may offer better quality and lower latency. 
 
@@ -120,7 +122,7 @@ services.cast-helper = {
 };
 ```
 
-This installs cast-helper with everything it needs, starts Avahi, and opens TCP port 47830 in the firewall.
+This installs cast-helper with everything it needs, starts Avahi, and opens TCP port 47830 and UDP port 47831 in the firewall.
 With `airPlayEnable` it also opens ports 47840-47849 (TCP and UDP) for AirPlay.
 Intel GPUs also need Intel's VA-API driver, which the module doesn't add: set `hardware.graphics.extraPackages = [ pkgs.intel-media-driver ];`.
 
@@ -162,6 +164,21 @@ doubletake runs `gst-launch-1.0` and `pactl` too. They're in `gstreamer1.0-tools
 The first AirPlay cast asks for a PIN that is shown on the TV. 
 With AirPlay, sound on the TV is currently not supported, so it stays on your computer.
 
+### DLNA and Sonos
+
+These devices are found without Avahi and need no extra packages.
+Songs in a format the device can't play are converted, which needs `gst-plugins-good`.
+Files and links play through your computer, so it has to stay on while you listen.
+
+A firewall has to let in the answers to the search and the requests for the files. With `ufw`, for a home network with addresses like 192.168.1.20:
+
+```bash
+sudo ufw allow from 192.168.1.0/24 to any port 47831 proto udp
+sudo ufw allow from 192.168.1.0/24 to any port 47830 proto tcp
+```
+
+The support is new, and so far it has only been tested against simulated devices. Please [report](https://github.com/Conava/cast-helper/issues/new/choose) what works and what doesn't on yours.
+
 ### Checking the setup
 
 ```bash
@@ -175,6 +192,8 @@ On NixOS it only lists the missing packages, because the module above already in
 ## Network and files
 
 cast-helper talks to the cast devices on your network. 
+While an app shows its device list or starts a cast, it searches for DLNA and Sonos devices with multicast messages to 239.255.255.250, port 1900, and reads the descriptions of the devices that answer.
+Links you play on them are fetched by cast-helper and passed on, so the device never sees the address.
 Beyond that it contacts any server that hosts a file you want to cast when a link is provided, and youtube.com to control the YouTube app on the cast device when a YouTube link is provided.
 It never sends your files to the internet.
 It also talks to the portal of your desktop over D-Bus to pick what to share, and, when you cast a window on Hyprland, to Hyprland on your computer to notice when that window closes.
