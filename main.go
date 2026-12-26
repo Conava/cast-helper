@@ -253,14 +253,14 @@ func (h *helper) serveClient(c *client, r io.Reader) {
 	for sc.Scan() {
 		var cmd command
 		if err := json.Unmarshal(sc.Bytes(), &cmd); err != nil {
-			log.Printf("bad command %q: %.*v", withoutLinks(sc.Bytes()), maxLogged, err)
+			log.Printf("bad command %q: %.*v", loggedCommand(sc.Bytes()), maxLogged, err)
 			continue
 		}
 		// Bug reports include this log: pair carries a PIN, start the portal's restore token.
 		if cmd.Cmd == "pair" || cmd.Cmd == "start" {
 			debugf("command from %s: %s", cmp.Or(c.owner.ID, "client"), cmd.Cmd)
 		} else {
-			debugf("command from %s: %s", cmp.Or(c.owner.ID, "client"), withoutLinks(sc.Bytes()))
+			debugf("command from %s: %s", cmp.Or(c.owner.ID, "client"), loggedCommand(sc.Bytes()))
 		}
 		h.handle(cmd, c)
 	}

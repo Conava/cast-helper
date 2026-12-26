@@ -5,10 +5,12 @@ import (
 	"encoding/json"
 	"fmt"
 	"io"
+	"net"
 	"net/http"
 	"net/http/httptest"
 	"net/netip"
 	"reflect"
+	"slices"
 	"strings"
 	"sync"
 	"testing"
@@ -250,5 +252,89 @@ func TestSearchFindsRenderersAndSonosGroups(t *testing.T) {
 	time.Sleep(2 * ssdpEvery)
 	if !list(`{"id":"sonos:Living-room","name":"Living room","speakers":1}`)() {
 		t.Errorf("list changed again: %s", lists.get())
+	}
+}
+
+// One host that answers for many devices must not keep the others out.
+func TestAHostCantFillTheSearch(t *testing.T) {
+	found := foundDevices{}
+	for i := range 200 {
+		found.answered(fmt.Sprintf("http://192.168.1.66/%d", i), 1)
+	}
+	if found.answered("http://192.168.1.9/desc.xml", 1) == nil {
+		t.Error("no room for another host")
+	}
+	if len(found) != maxPerHost+1 {
+		t.Errorf("%d descriptions kept", len(found))
+	}
+}
+
+func TestAFailedGroupRequestKeepsTheGroup(t *testing.T) {
+	living, hall := newFakeRenderer(t, "Living room", true), newFakeRenderer(t, "Hallway", true)
+	living.topology = `<ZoneGroups>` + joined + `</ZoneGroups>`
+	hall.topology = living.topology
+	answerSearches(t, living, hall)
+	ctx, cancel := context.WithCancel(t.Context())
+	var mu sync.Mutex
+	var lists []string
+	done := make(chan struct{})
+	go func() {
+		searchRenderers(ctx, func(devs []device) {
+			mu.Lock()
+			defer mu.Unlock()
+			line := ""
+			for _, d := range devs {
+				line += d.Name + ";"
+			}
+			lists = append(lists, line)
+		})
+		close(done)
+	}()
+	get := func() []string { mu.Lock(); defer mu.Unlock(); return slices.Clone(lists) }
+	eventually(t, "the group", func() bool { return len(get()) > 0 })
+	for _, f := range []*fakeRenderer{living, hall} {
+		f.set(func() { f.refuses["GetZoneGroupState"] = "501" })
+	}
+	time.Sleep(3 * ssdpEvery)
+	cancel()
+	<-done
+	if got := get(); !slices.Equal(got, []string{"Living room + Hallway;"}) {
+		t.Errorf("lists %q", got)
+	}
+}
+
+func TestASpeakerWithoutAKnownGroupIsNotListed(t *testing.T) {
+	d := &upnpDevice{id: "RINCON_1", sonos: true, services: map[string]upnpService{svcTopology: {}}}
+	if devs := renderers([]searchAnswer{{dev: d}}); len(devs) != 0 {
+		t.Errorf("listed %v", devs)
+	}
+	delete(d.services, svcTopology)
+	if devs := renderers([]searchAnswer{{dev: d}}); len(devs) != 1 {
+		t.Error("a speaker that has no groups at all is missing")
+	}
+}
+
+func TestNothingIsSentOnceTheSearchIsOff(t *testing.T) {
+	answerSearches(t)
+	conn, err := net.ListenPacket("udp4", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer conn.Close()
+	ssdpAddr, ssdpEvery = conn.LocalAddr().String(), time.Second
+	ctx, cancel := context.WithCancel(t.Context())
+	wait := search(ctx, make(chan searchAnswer))
+	buf := make([]byte, 2048)
+	conn.SetReadDeadline(time.Now().Add(5 * time.Second))
+	for range ssdpTargets {
+		if _, _, err := conn.ReadFrom(buf); err != nil {
+			t.Fatal(err)
+		}
+	}
+	cancel()
+	wait()
+	conn.SetReadDeadline(time.Now().Add(300 * time.Millisecond))
+	if n, _, err := conn.ReadFrom(buf); err == nil {
+		t.Errorf("sent again: %q", buf[:n])
 	}
 }

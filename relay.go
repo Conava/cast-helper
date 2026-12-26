@@ -20,7 +20,13 @@ var relayClient = func() *http.Client {
 	t := http.DefaultTransport.(*http.Transport).Clone()
 	t.ResponseHeaderTimeout = 15 * time.Second
 	t.DisableCompression = true // the device needs the size of what it gets
-	return &http.Client{Transport: t}
+	return &http.Client{Transport: t, CheckRedirect: func(req *http.Request, via []*http.Request) error {
+		req.Header.Del("Referer") // has the link
+		if len(via) >= 10 {
+			return errors.New("too many redirects")
+		}
+		return nil
+	}}
 }()
 
 // withoutLink drops the address that net/http puts into its errors.
@@ -145,8 +151,9 @@ func isMediaType(ct string) bool {
 
 var loggedLink = regexp.MustCompile(`(?i)https?:[^"]*`)
 
-// withoutLinks is a command line for the log: cut short, and without links,
-// which can carry a login or a signature.
-func withoutLinks(line []byte) []byte {
-	return loggedLink.ReplaceAll(line[:min(len(line), maxLogged)], []byte("<link>"))
-}
+// withoutLinks is JSON for the log without its links, which can carry a login
+// or a signature.
+func withoutLinks(b []byte) []byte { return loggedLink.ReplaceAll(b, []byte("<link>")) }
+
+// loggedCommand is a command line for the log, cut short.
+func loggedCommand(line []byte) []byte { return withoutLinks(line[:min(len(line), maxLogged)]) }

@@ -133,7 +133,7 @@ func (s *playerStatus) update(p []byte) (idle string, err error) {
 	case "MEDIA_STATUS":
 	default:
 		if msg.Type != "" {
-			log.Printf("receiver: %s", p)
+			log.Printf("receiver: %s", withoutLinks(p))
 		}
 		return "", nil
 	}

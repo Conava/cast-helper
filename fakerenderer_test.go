@@ -88,7 +88,7 @@ func (f *fakeRenderer) device() device {
 	if err != nil {
 		panic(err)
 	}
-	return renderers([]searchAnswer{{location: f.location(), dev: d}})[0]
+	return renderers([]searchAnswer{{location: f.location(), dev: d, group: &sonosGroup{coordinator: d.id, name: d.name, speakers: 1}}})[0]
 }
 
 func service(name, control string) string {

@@ -33,6 +33,7 @@ const (
 	maxUPnPBody = 256 << 10
 	// A round of the search has at most this many devices.
 	maxRenderers = 64
+	maxPerHost   = 4 // so that one can't take all of them
 	maxUPnPName  = 100
 
 	svcTransport   = "AVTransport"
@@ -337,17 +338,50 @@ type searchAnswer struct {
 	err      error
 }
 
+type foundDevice struct {
+	searchAnswer
+	round  int // the last one it answered in
+	read   int // the last one its description was read in
+	tries  int // to read it in this round
+	asking bool
+}
+
+type foundDevices map[string]*foundDevice // by the address of the description
+
+// answered notes that a device answered in a round, nil when there is no room.
+func (f foundDevices) answered(location string, round int) *foundDevice {
+	e := f[location]
+	if e == nil {
+		same := 0
+		for l := range f {
+			if hostOf(l) == hostOf(location) {
+				same++
+			}
+		}
+		if len(f) >= maxRenderers || same >= maxPerHost {
+			return nil
+		}
+		e = &foundDevice{searchAnswer: searchAnswer{location: location}}
+		f[location] = e
+	}
+	if e.round != round {
+		e.round, e.tries = round, 0
+	}
+	return e
+}
+
+func hostOf(link string) string {
+	u, err := url.Parse(link)
+	if err != nil {
+		return ""
+	}
+	return u.Hostname()
+}
+
 // searchRenderers reports the renderers and speakers on the network on every
 // change until ctx ends.
 func searchRenderers(ctx context.Context, onChange func([]device)) {
-	type entry struct {
-		searchAnswer
-		round  int // the last one it answered in
-		read   int // the last one its description was read in
-		tries  int // to read it in this round
-		asking bool
-	}
-	found := map[string]*entry{}
+	found := foundDevices{}
 	answers := make(chan searchAnswer, maxRenderers)
 	last := []device{}
 	report := func() {
@@ -369,17 +403,10 @@ func searchRenderers(ctx context.Context, onChange func([]device)) {
 			select {
 			case <-roundCtx.Done():
 			case a := <-answers:
-				e := found[a.location]
 				if a.dev == nil && a.err == nil {
+					e := found.answered(a.location, round)
 					if e == nil {
-						if len(found) >= maxRenderers {
-							continue
-						}
-						e = &entry{searchAnswer: searchAnswer{location: a.location}}
-						found[a.location] = e
-					}
-					if e.round != round {
-						e.round, e.tries = round, 0
+						continue
 					}
 					// Sonos groups change, other descriptions don't.
 					if !e.asking && e.read != round && e.tries < 3 && (e.dev == nil || e.dev.sonos) {
@@ -395,6 +422,7 @@ func searchRenderers(ctx context.Context, onChange func([]device)) {
 					}
 					continue
 				}
+				e := found[a.location]
 				if e == nil {
 					continue // gone meanwhile
 				}
@@ -402,6 +430,9 @@ func searchRenderers(ctx context.Context, onChange func([]device)) {
 				if a.err != nil {
 					debugf("renderers: %s: %v", a.location, a.err)
 					continue
+				}
+				if a.group == nil {
+					a.group = e.group // it didn't say, so nothing is known to have changed
 				}
 				e.dev, e.group, e.read = a.dev, a.group, round
 				report()
@@ -450,17 +481,18 @@ func search(ctx context.Context, answers chan<- searchAnswer) (wait func()) {
 			continue
 		}
 		go func() {
+			defer conn.Close()
 			for range 2 { // UDP gets lost
 				for _, target := range ssdpTargets {
 					conn.WriteToUDP(fmt.Appendf(nil, "M-SEARCH * HTTP/1.1\r\nHOST: %s\r\nMAN: \"ssdp:discover\"\r\nMX: 1\r\nST: %s\r\n\r\n", ssdpAddr, target), to)
 				}
 				select {
 				case <-ctx.Done():
+					return
 				case <-time.After(ssdpEvery / 10):
 				}
 			}
 			<-ctx.Done()
-			conn.Close()
 		}()
 		reading.Go(func() {
 			buf := make([]byte, 8<<10)
@@ -492,10 +524,11 @@ func renderers(found []searchAnswer) []device {
 		d := device{Name: f.dev.name, Model: f.dev.model, Protocol: "dlna", Host: f.dev.host, upnp: f.dev}
 		if f.dev.sonos {
 			d.Protocol = "sonos"
-			if g := f.group; g != nil {
-				if g.coordinator != f.dev.id {
-					continue
-				}
+			_, grouped := f.dev.services[svcTopology]
+			switch g := f.group; {
+			case g == nil && grouped, g != nil && g.coordinator != f.dev.id:
+				continue // unknown yet, or part of another one
+			case g != nil:
 				d.Name, d.Speakers = g.name, g.speakers
 			}
 		}

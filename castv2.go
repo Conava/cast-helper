@@ -108,7 +108,7 @@ func (c *castConn) send(dst, ns string, v any) error {
 	frame := binary.BigEndian.AppendUint32(make([]byte, 0, 4+len(b)), uint32(len(b)))
 	frame = append(frame, b...)
 	if ns != nsHeartbeat {
-		debugf("cast → %s %s %s", dst, ns, payload)
+		debugf("cast → %s %s %s", dst, ns, withoutLinks(payload))
 	}
 	c.mu.Lock()
 	defer c.mu.Unlock()

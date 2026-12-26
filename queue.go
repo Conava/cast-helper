@@ -455,7 +455,7 @@ func (m *mediaSession) run() (code string, err error) {
 		it := m.items[i]
 		status, photo := it.status, it.photo()
 		m.mu.Unlock()
-		debugf("showing %d of %d: %s (%s)", i+1, len(m.items), it.source, status)
+		debugf("showing %d of %d: %s (%s)", i+1, len(m.items), it.title, status)
 		m.prune()
 		switch status {
 		case "ready":
