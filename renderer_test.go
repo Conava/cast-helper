@@ -572,3 +572,23 @@ func TestPlayableTypes(t *testing.T) {
 		}
 	}
 }
+
+// The first answers of a new search don't have every device yet.
+func TestTheDeviceOfACastStaysInTheList(t *testing.T) {
+	h := newHelper()
+	speaker := device{ID: "dlna:a", Protocol: "dlna", Protocols: []string{"dlna"}, Host: "10.0.0.6"}
+	tv := device{ID: "chromecast:tv", Protocol: "chromecast", Protocols: []string{"chromecast"}, Host: "10.0.0.5"}
+	listed := func() bool { h.mu.Lock(); defer h.mu.Unlock(); return h.devices[speaker.ID].ID != "" }
+	h.setFound(t.Context(), "upnp", []device{speaker}, nil)
+	s := newMediaSession(h, speaker, asSources("/a.mp3"), 0, queueOptions{})
+	h.sess = s
+	h.setFound(t.Context(), "upnp", nil, nil)
+	h.setFound(t.Context(), "mdns", []device{tv}, nil)
+	if !listed() || len(h.devices) != 2 {
+		t.Errorf("devices %v", h.devices)
+	}
+	h.endSession(s, "", nil)
+	if listed() {
+		t.Error("still listed after the cast, though no search finds it")
+	}
+}

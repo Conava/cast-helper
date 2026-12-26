@@ -69,6 +69,15 @@ func (h *helper) setFound(ctx context.Context, how string, devs []device, noCast
 		h.found = map[string][]device{}
 	}
 	h.found[how] = devs
+	h.mergeFoundLocked()
+	h.mu.Unlock()
+	h.emitState()
+}
+
+// mergeFoundLocked lists what the searches found, and always the device that
+// is cast to.
+func (h *helper) mergeFoundLocked() {
+	was := h.devices
 	h.devices = map[string]device{}
 	chromecasts := map[string]bool{}
 	for _, d := range h.found["mdns"] {
@@ -81,8 +90,12 @@ func (h *helper) setFound(ctx context.Context, how string, devs []device, noCast
 			h.devices[d.ID] = d
 		}
 	}
-	h.mu.Unlock()
-	h.emitState()
+	if h.sess != nil {
+		id := h.sess.deviceID()
+		if d, ok := was[id]; ok && h.devices[id].ID == "" {
+			h.devices[id] = d
+		}
+	}
 }
 
 // newServer starts the file server for the device.

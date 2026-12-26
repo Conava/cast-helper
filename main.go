@@ -597,6 +597,9 @@ func (h *helper) endSession(s activeSession, code string, err error) {
 	h.mu.Lock()
 	if h.sess == s {
 		h.sess = nil
+		if h.found != nil {
+			h.mergeFoundLocked()
+		}
 	}
 	h.mu.Unlock()
 	if code != "" {
