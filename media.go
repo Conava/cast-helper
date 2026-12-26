@@ -7,6 +7,7 @@ import (
 	"encoding/hex"
 	"encoding/json"
 	"fmt"
+	"io"
 	"log"
 	"maps"
 	"net"
@@ -212,13 +213,16 @@ func typeByExt(file string) string {
 	return ""
 }
 
+var serverHeaderTime = 10 * time.Second // to ask for something on a connection
+
 // server serves only the files added to it, under a random path prefix, and
 // only to the TV.
 type server struct {
 	fetched atomic.Bool // the TV has asked for something
 	ln      net.Listener
+	http    *http.Server
+	closed  atomic.Bool
 	prefix  string
-	tvIP    string
 	mu      sync.Mutex
 	routes  map[string]http.HandlerFunc
 	header  http.Header // sent with everything
@@ -231,12 +235,41 @@ func newServer(addr, tvIP string, header http.Header) (*server, error) {
 	}
 	b := make([]byte, 16)
 	rand.Read(b)
-	s := &server{ln: ln, prefix: "/" + hex.EncodeToString(b) + "/", tvIP: tvIP, routes: map[string]http.HandlerFunc{}, header: header}
-	go http.Serve(ln, s)
+	s := &server{ln: ln, prefix: "/" + hex.EncodeToString(b) + "/", routes: map[string]http.HandlerFunc{}, header: header}
+	// No limit on an answer: a device that pauses stops reading.
+	s.http = &http.Server{Handler: s, ReadHeaderTimeout: serverHeaderTime, IdleTimeout: 2 * time.Minute, ErrorLog: log.New(io.Discard, "", 0)}
+	go s.http.Serve(deviceOnly{ln, tvIP})
 	return s, nil
 }
 
-func (s *server) close() { s.ln.Close() }
+// close ends the running answers and kept connections too, since a device could
+// go on reading a link that way.
+func (s *server) close() {
+	s.closed.Store(true)
+	s.http.Close()
+	s.ln.Close()
+}
+
+// deviceOnly hangs up on every other address before it can send anything.
+type deviceOnly struct {
+	net.Listener
+	ip string
+}
+
+func (l deviceOnly) Accept() (net.Conn, error) {
+	for {
+		c, err := l.Listener.Accept()
+		if err != nil {
+			return nil, err
+		}
+		host, _, _ := net.SplitHostPort(c.RemoteAddr().String())
+		if l.ip == "" || host == l.ip {
+			return c, nil
+		}
+		debugf("http: refused %s", host)
+		c.Close()
+	}
+}
 
 func (s *server) url(name string) string {
 	return "http://" + s.ln.Addr().String() + s.prefix + name
@@ -273,9 +306,8 @@ func (s *server) addBytes(name string, data []byte, contentType string) string {
 func (s *server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	host, _, _ := net.SplitHostPort(r.RemoteAddr)
 	debugf("http %s %s %s range=%q", host, r.Method, path.Base(r.URL.Path), r.Header.Get("Range"))
-	if s.tvIP != "" && host != s.tvIP {
-		http.Error(w, "forbidden", http.StatusForbidden)
-		return
+	if s.closed.Load() { // accepted while it closed
+		panic(http.ErrAbortHandler)
 	}
 	s.fetched.Store(true)
 	s.mu.Lock()
