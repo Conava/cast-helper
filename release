@@ -22,7 +22,7 @@ git diff --quiet main.go && die "main.go is already at $v"
 
 tmp=$(mktemp -d)
 trap 'rm -rf "$tmp"' EXIT
-unformatted=$(gofmt -l .)
+unformatted=$(git ls-files -z '*.go' | xargs -0 gofmt -l) || fail "gofmt failed"
 [[ -z $unformatted ]] || fail "gofmt: $unformatted"
 go vet ./... || fail "go vet failed"
 go test ./... || fail "go test failed"

@@ -41,7 +41,7 @@ Everything is one `main` package without subpackages.
 ## Verifying
 
 ```bash
-gofmt -l . ; go vet ./... ; go test ./...
+gofmt -l $(git ls-files '*.go') ; go vet ./... ; go test ./...
 CGO_ENABLED=0 go build -o cast-helper .
 echo '{"cmd": "check"}' | timeout 5 ./cast-helper
 ```
