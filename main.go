@@ -524,7 +524,7 @@ func (h *helper) updateDiscoveryLocked() {
 		h.stopDiscover()
 		h.stopDiscover = nil
 		// Keeps the device being cast to until the cast ends.
-		h.noCast, h.found = nil, map[string][]device{}
+		h.noCast, h.found = nil, nil
 		h.mergeFoundLocked()
 		go h.emitState()
 	}
@@ -702,14 +702,13 @@ func (h *helper) endSession(s activeSession, code string, err error) {
 	h.mu.Lock()
 	if h.sess == s {
 		h.sess = nil
-		if h.found != nil {
-			h.mergeFoundLocked()
-		}
 	}
 	if h.running != nil && h.running.activeSession == s {
 		close(h.running.over)
 		h.running = nil
 	}
+	// Also with the list closed: the device would keep its address for good.
+	h.mergeFoundLocked()
 	h.mu.Unlock()
 	if code != "" {
 		h.emitError(code, err)

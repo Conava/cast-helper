@@ -5,6 +5,7 @@ import (
 	"fmt"
 	"io"
 	"log"
+	"maps"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -395,4 +396,59 @@ func TestQuittingWaitsForACastThatIsStillStopping(t *testing.T) {
 			eventually(t, "the app is closed", func() bool { tv.mu.Lock(); defer tv.mu.Unlock(); return slices.Equal(tv.stops, []string{"s1"}) })
 		})
 	}
+}
+
+func TestADeviceIsForgottenAfterItsCast(t *testing.T) {
+	gone := device{ID: "dlna:a", Protocol: "dlna", Protocols: []string{"dlna"}, Host: "10.0.0.6"}
+	other := device{ID: "chromecast:b", Protocol: "chromecast", Protocols: []string{"chromecast"}, Host: "10.0.0.5"}
+	listed := func(h *helper) (ids []string) {
+		h.mu.Lock()
+		defer h.mu.Unlock()
+		return slices.Sorted(maps.Keys(h.devices))
+	}
+	t.Run("with a start given up while the list is closed", func(t *testing.T) {
+		h := newHelper()
+		p := &pendingSession{h: h, id: gone.ID}
+		h.devices[gone.ID], h.sess = gone, p
+		p.Stop()
+		if ids := listed(h); len(ids) > 0 {
+			t.Errorf("%v would keep its address for good", ids)
+		}
+	})
+	t.Run("only once its cast is over", func(t *testing.T) {
+		h := newHelper()
+		s := newMediaSession(h, gone, asSources("/a.mp3"), 0, queueOptions{})
+		h.devices[gone.ID] = gone
+		h.sess, h.running = s, &runningCast{s, owner{}, make(chan struct{})}
+		h.listShown, h.stopDiscover = true, func() {}
+		s.Stop()
+		h.mu.Lock()
+		p := h.reserveLocked(gone.ID, nil)
+		h.mu.Unlock()
+		p.Stop()
+		h.setDiscovery(&client{}, false) // nor does closing the list forget it
+		if ids := listed(h); !slices.Equal(ids, []string{gone.ID}) {
+			t.Errorf("listed %v, so the next start has to search it again", ids)
+		}
+		h.endSession(s, "", nil)
+		if ids := listed(h); len(ids) > 0 {
+			t.Errorf("%v would keep its address for good", ids)
+		}
+	})
+	t.Run("while the next cast starts", func(t *testing.T) {
+		h := newHelper()
+		h.setFound(t.Context(), "upnp", []device{gone}, nil)
+		s := newMediaSession(h, gone, asSources("/a.mp3"), 0, queueOptions{})
+		h.sess = s
+		h.setFound(t.Context(), "upnp", nil, nil) // unplugged
+		h.setFound(t.Context(), "mdns", []device{other}, nil)
+		s.Stop()
+		h.mu.Lock()
+		h.sess = newMediaSession(h, other, asSources("/b.mp3"), 0, queueOptions{})
+		h.mu.Unlock()
+		h.endSession(s, "", nil)
+		if ids := listed(h); !slices.Equal(ids, []string{other.ID}) {
+			t.Errorf("listed %v", ids)
+		}
+	})
 }

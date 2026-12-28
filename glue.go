@@ -98,7 +98,7 @@ func (h *helper) setFound(ctx context.Context, how string, devs []device, noCast
 }
 
 // mergeFoundLocked lists what the searches found, and always the device that
-// is cast to.
+// is cast to, also while its cast ends: the next one may go there again.
 func (h *helper) mergeFoundLocked() {
 	was := h.devices
 	h.devices = map[string]device{}
@@ -113,11 +113,17 @@ func (h *helper) mergeFoundLocked() {
 			h.devices[d.ID] = d
 		}
 	}
-	if h.sess != nil {
-		id := h.sess.deviceID()
+	keep := func(s activeSession) {
+		id := s.deviceID()
 		if d, ok := was[id]; ok && h.devices[id].ID == "" {
 			h.devices[id] = d
 		}
+	}
+	if h.sess != nil {
+		keep(h.sess)
+	}
+	if h.running != nil {
+		keep(h.running)
 	}
 }
 
