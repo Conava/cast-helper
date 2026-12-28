@@ -694,6 +694,9 @@ func TestPlayableTypes(t *testing.T) {
 	if want := []string{"audio/mpeg", "audio/x-flac", "video/*"}; !slices.Equal(got, want) {
 		t.Errorf("got %v, want %v", got, want)
 	}
+}
+
+func TestParseClock(t *testing.T) {
 	for in, want := range map[string]float64{"0:03:20": 200, "1:00:00.500": 3600.5, "NOT_IMPLEMENTED": -1, "": -1, "0:99:00": -1, "0:00:NaN": -1, "-1:00:00": -1} {
 		if s, ok := parseClock(in); ok != (want >= 0) || ok && s != want {
 			t.Errorf("%q: %v %v", in, s, ok)
