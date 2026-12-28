@@ -761,20 +761,23 @@ func TestEditStartsTheSlideshowTimer(t *testing.T) {
 // login, a token or a signature.
 func TestTitlesOfLinks(t *testing.T) {
 	for link, want := range map[string]string{
-		"https://h.example/music/Song%20One.mp3?token=SECRET": "Song One.mp3",
-		"https://h.example:4533/film.MKV#SECRET":              "film.MKV",
-		"https://user:SECRET@h.example:4533/":                 "h.example",
-		"https://h.example/rest/stream/eyJhbGciSECRET":        "h.example",
-		"https://h.example/a;token=SECRET.mp3":                "h.example",
-		"https://h.example/song.mp3%3Ftoken=SECRET.mp3":       "h.example",
-		"https://h.example/a%26k=SECRET.mp3":                  "h.example",
-		"https://h.example/a%0A%1b%5B2Jb%E2%80%AE.mp3":        "a [2Jb.mp3",
-		"https://h.example/..mp3":                             "..mp3",
-		"https://h.example/v1.SECRET":                         "h.example",
-		"https://h.example/Song 100%.mp3?token=SECRET":        "Link",
-		"https:///stream?token=SECRET":                        "Link",
-		"http://user:SECRET#1@h.example/x.mp3":                "Link",
-		"http://user:1234#SECRET@h.example/x.mp3":             "user",
+		"https://h.example/music/Song%20One.mp3?token=SECRET":         "Song One.mp3",
+		"https://h.example:4533/film.MKV#SECRET":                      "film.MKV",
+		"https://user:SECRET@h.example:4533/":                         "h.example",
+		"https://h.example/rest/stream/eyJhbGciSECRET":                "h.example",
+		"https://h.example/a;token=SECRET.mp3":                        "h.example",
+		"https://h.example/song.mp3%3Ftoken=SECRET.mp3":               "h.example",
+		"https://h.example/a%26k=SECRET.mp3":                          "h.example",
+		"https://h.example/a%0A%1b%5B2Jb%E2%80%AE.mp3":                "a [2Jb.mp3",
+		"https://h.example/Simon%20%26%20Garfunkel%20-%20Cecilia.mp3": "Simon & Garfunkel - Cecilia.mp3",
+		"https://h.example/What%3F.mp3":                               "What?.mp3",
+		"https://h.example/E=mc2;%20live.mp3":                         "E=mc2; live.mp3",
+		"https://h.example/..mp3":                                     "..mp3",
+		"https://h.example/v1.SECRET":                                 "h.example",
+		"https://h.example/Song 100%.mp3?token=SECRET":                "Link",
+		"https:///stream?token=SECRET":                                "Link",
+		"http://user:SECRET#1@h.example/x.mp3":                        "Link",
+		"http://user:1234#SECRET@h.example/x.mp3":                     "user",
 	} {
 		if got := newQueueItem(queueSource{Source: link}).title; got != want {
 			t.Errorf("%s is called %q, want %q", link, got, want)

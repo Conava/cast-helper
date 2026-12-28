@@ -17,6 +17,7 @@ import (
 	"os/exec"
 	"path"
 	"path/filepath"
+	"regexp"
 	"slices"
 	"strconv"
 	"strings"
@@ -122,6 +123,8 @@ func (it *queueItem) photo() bool {
 	return it.kind == "image" || strings.HasPrefix(it.media.contentType, "image/")
 }
 
+var parameter = regexp.MustCompile(`[;?&][^=]*=`)
+
 // linkTitle names a link without giving away more than its file or server. The
 // end of a path without a known extension can be a token, and one with a
 // parameter in it can hold one.
@@ -131,7 +134,7 @@ func linkTitle(link string) string {
 		return "Link"
 	}
 	file := path.Base(u.Path)
-	if typeByExt(file) == "" || strings.ContainsAny(file, ";?=&") {
+	if typeByExt(file) == "" || parameter.MatchString(file) {
 		file = ""
 	}
 	return cmp.Or(cleanText(file), cleanText(u.Hostname()), "Link")
