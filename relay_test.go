@@ -1126,8 +1126,8 @@ func TestAFileForAnItemThatIsGone(t *testing.T) {
 	}
 }
 
-// Some TVs look at the first bytes long before they play a song.
-func TestOnlyWhatReachedTheEndCountsAsSent(t *testing.T) {
+// Some TVs look at the first or last bytes long before they play a song.
+func TestOnlyAWholeFileCountsAsSent(t *testing.T) {
 	body := strings.Repeat("0123456789", 100)
 	up := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		if r.URL.Path == "/bare" { // without saying how much there is
@@ -1144,12 +1144,17 @@ func TestOnlyWhatReachedTheEndCountsAsSent(t *testing.T) {
 	defer s.close()
 	file := filepath.Join(t.TempDir(), "a.mp3")
 	os.WriteFile(file, []byte(body), 0o600)
-	get := func(link, part string) {
-		req, _ := http.NewRequest(http.MethodGet, link, nil)
-		if part != "" {
-			req.Header.Set("Range", part)
-		}
-		for range 2 { // the first is over once the second is answered
+	get := func(link string, parts ...string) {
+		// The answer to a part is over once that to the next request has come.
+		for _, ask := range append(parts, "after the last one") {
+			req, _ := http.NewRequest(http.MethodGet, link, nil)
+			switch ask {
+			case "after the last one":
+				req.URL.Path += "x"
+			case "all":
+			default:
+				req.Header.Set("Range", "bytes="+ask)
+			}
 			resp, err := http.DefaultClient.Do(req)
 			if err != nil {
 				t.Fatal(err)
@@ -1158,16 +1163,36 @@ func TestOnlyWhatReachedTheEndCountsAsSent(t *testing.T) {
 			resp.Body.Close()
 		}
 	}
-	for part, want := range map[string]bool{"": true, "bytes=0-1": false, "bytes=0-998": false, "bytes=0-999": true, "bytes=500-": true, "bytes=-1": true, "bytes=5000-": false} {
+	for _, c := range []struct {
+		parts string
+		want  bool
+	}{
+		{"all", true}, {"0-", true}, {"0-999", true}, {"0-1", false}, {"0-998", false}, {"5000-", false},
+		{"-128", false}, {"500-", false}, {"-1 0-1", false},
+		{"0-499 500-", true}, {"-128 0-1 0-", true}, {"-128 0-871", true}, {"all 0-1", true}, {"5000- 0-499 500-999", true},
+	} {
 		for kind, link := range map[string]string{"file": s.add("a.mp3", file, "audio/mpeg"), "bytes": s.addBytes("b.mp3", []byte(body), "audio/mpeg"), "link": s.relay("c.mp3", up.URL, "audio/mpeg", &origin{})} {
 			s.forgetSent(link)
-			if get(link, part); s.wasSent(link) != want {
-				t.Errorf("%s, %q: sent %v", kind, part, !want)
+			if get(link, strings.Fields(c.parts)...); s.wasSent(link) != c.want {
+				t.Errorf("%s, %s: sent %v", kind, c.parts, !c.want)
 			}
 		}
 	}
+	again := s.add("again.mp3", file, "audio/mpeg")
+	get(again, "0-499")
+	s.forgetSent(again)
+	if get(again, "500-"); s.wasSent(again) {
+		t.Error("half of it counts from before it is played again")
+	}
+	// Whatever a link's server states.
+	for _, stated := range []string{"bytes 0-18446744073709551615/18446744073709551615", "bytes 5-1/10", "bytes 0-9/5", "bytes -5-9/10", "bytes 0-9/*", "x"} {
+		s.addSent("odd", http.Header{"Content-Range": {stated}})
+	}
+	if s.sent["odd"] != 0 {
+		t.Errorf("%d bytes of nothing", s.sent["odd"])
+	}
 	bare := s.relay("d.mp3", up.URL+"/bare", "audio/mpeg", &origin{})
-	if get(bare, "bytes=5000-"); s.wasSent(bare) {
+	if get(bare, "5000-"); s.wasSent(bare) {
 		t.Error("nothing at all counts as sent")
 	}
 
@@ -1175,7 +1200,7 @@ func TestOnlyWhatReachedTheEndCountsAsSent(t *testing.T) {
 	for range maxRelays {
 		s.relays <- struct{}{}
 	}
-	get(busy, "")
+	get(busy, "all")
 	for range maxRelays {
 		<-s.relays
 	}

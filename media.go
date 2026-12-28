@@ -8,6 +8,7 @@ import (
 	"encoding/json"
 	"fmt"
 	"log"
+	"math"
 	"net"
 	"net/http"
 	"os"
@@ -227,7 +228,7 @@ type server struct {
 	relays  chan struct{}                   // one for each request to the server of a link
 	wait    time.Duration                   // for the answer of such a server
 	stop    context.CancelFunc
-	sent    map[string]bool // names that were sent to their end
+	sent    map[string]uint64 // bytes sent for a name, or whole
 }
 
 func (s *server) note(name string, broken bool) {
@@ -248,19 +249,27 @@ func (s *server) brokeOff(link string) bool {
 func (s *server) wasSent(link string) bool {
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	return s.sent[path.Base(link)]
+	return s.sent[path.Base(link)] == whole
 }
 
-// reachesEnd says whether an answer goes on to the end of its file. Some
-// devices look at the first bytes long before they play it.
-func reachesEnd(h http.Header) bool {
+const whole = math.MaxUint64
+
+// addSent counts an answer that was sent. Some devices look at a few bytes at the
+// start or the end long before they play a file, so only all of it together
+// counts. Called with mu held.
+func (s *server) addSent(name string, h http.Header) {
 	part, stated := h["Content-Range"]
 	if !stated {
-		return true
+		s.sent[name] = whole
 	}
-	var first, last, size int64
+	var first, last, size uint64
 	n, _ := fmt.Sscanf(strings.Join(part, ""), "bytes %d-%d/%d", &first, &last, &size)
-	return n == 3 && last == size-1
+	if n < 3 || first > last || last >= size || s.sent[name] == whole {
+		return
+	}
+	if s.sent[name] += last - first + 1; s.sent[name] >= size {
+		s.sent[name] = whole
+	}
 }
 
 // forgetSent is for something the device plays again.
@@ -279,7 +288,7 @@ func newServer(addr, tvIP string, dlna func(contentType string) string) (*server
 	rand.Read(b)
 	ctx, stop := context.WithCancel(context.Background())
 	s := &server{ln: ln, prefix: "/" + hex.EncodeToString(b) + "/", routes: map[string]http.HandlerFunc{}, broken: map[string]bool{},
-		sent: map[string]bool{}, dlna: dlna, relays: make(chan struct{}, maxRelays), wait: answerTime, stop: stop}
+		sent: map[string]uint64{}, dlna: dlna, relays: make(chan struct{}, maxRelays), wait: answerTime, stop: stop}
 	// No limit on an answer: a device that pauses stops reading.
 	s.http = &http.Server{Handler: s, ReadHeaderTimeout: serverHeaderTime, IdleTimeout: 2 * time.Minute, ErrorLog: log.New(serverLog{}, "", 0),
 		BaseContext: func(net.Listener) context.Context { return ctx }}
@@ -418,8 +427,8 @@ func (s *server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		h(w, r)
 		if r.Method == http.MethodGet && r.Context().Err() == nil {
 			s.mu.Lock()
-			if name := path.Base(r.URL.Path); !s.broken[name] && reachesEnd(hd) {
-				s.sent[name] = true
+			if name := path.Base(r.URL.Path); !s.broken[name] {
+				s.addSent(name, hd)
 			}
 			s.mu.Unlock()
 		}

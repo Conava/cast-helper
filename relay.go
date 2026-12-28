@@ -447,7 +447,7 @@ func (s *server) relay(name, link, contentType string, o *origin) string {
 		case http.StatusOK, http.StatusPartialContent, http.StatusRequestedRangeNotSatisfiable:
 			s.describe(w, contentType)
 			if _, stated := hd["Content-Range"]; !stated && resp.StatusCode != http.StatusOK {
-				hd["Content-Range"] = nil // for reachesEnd; nothing is sent for it
+				hd["Content-Range"] = nil // for addSent; nothing is sent for it
 			}
 			if resp.ContentLength < 0 && s.dlna != nil {
 				hd.Set("Transfer-Encoding", "identity") // many TVs can't read chunks
