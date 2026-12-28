@@ -1298,8 +1298,11 @@ func (m *mediaSession) showing(i int) *queueItem {
 	if it != m.startItem {
 		m.startItem = nil
 	}
-	if it.status != "ready" && it.status != "failed" {
+	switch {
+	case it.status != "ready" && it.status != "failed":
 		m.phase = "converting"
+	case m.phase == "converting":
+		m.phase = "casting"
 	}
 	return it
 }
