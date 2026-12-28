@@ -2,7 +2,7 @@
 
 Whether cast-helper works depends on the GPU and its driver, the cast device and the distribution.
 I can only test a small part of that myself, with an AMD system and the few distributions I can reasonably test by hand.
-Testers with other hardware or software are more than welcome: an Intel or NVIDIA GPU, another TV brand, an Apple TV, Debian, Fedora, NixOS or alike.
+Testers with other hardware or software are more than welcome: an Intel or NVIDIA GPU, another TV brand, an Apple TV, a Sonos speaker, a DLNA device, Debian, Fedora, NixOS or alike.
 Please report anything that doesn't work on your machine, and try the fix branches created when you report hardware-specific issues.
 
 ## Before you start
