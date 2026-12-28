@@ -95,6 +95,7 @@ type renderer struct {
 	dev       *upnpDevice
 	sink      []string // the media types it plays, empty when it doesn't say
 	mp3       bool     // it names the profile MP3, which some need to be told
+	ranged    bool     // its volume range was asked for
 	group     *groupVolume
 	volumeMax int
 	volumes   chan float64 // the newest wanted level
@@ -115,16 +116,25 @@ func (r *renderer) transport(ctx context.Context, action string, args ...string)
 
 // learn reads what the device plays and its volume range. Without an answer it
 // gets everything as it is, and the loop finds out whether it is there.
-func (r *renderer) learn(ctx context.Context) {
+func (r *renderer) learn(ctx context.Context) (answered bool) {
 	if s, ok := r.dev.services[svcConnection]; ok {
-		untilAnswered(ctx, func() error {
+		answered = untilAnswered(ctx, func() error {
 			answer, err := s.call(ctx, "GetProtocolInfo")
 			r.sink = playableTypes(answer["Sink"])
 			r.mp3 = mp3Profile.MatchString(answer["Sink"])
 			return err
 		})
 		debugf("renderer: %s plays %s", r.dev.name, strings.Join(r.sink, ", "))
+		if !answered {
+			return false
+		}
 	}
+	r.learnRange(ctx)
+	return true
+}
+
+func (r *renderer) learnRange(ctx context.Context) {
+	r.ranged = true
 	if s, ok := r.dev.services[svcRendering]; ok && r.group == nil && s.scpd != "" {
 		untilAnswered(ctx, func() error {
 			data, err := upnpGet(ctx, s.scpd)
@@ -137,12 +147,16 @@ func (r *renderer) learn(ctx context.Context) {
 }
 
 // untilAnswered asks up to three times.
-func untilAnswered(ctx context.Context, ask func() error) {
+func untilAnswered(ctx context.Context, ask func() error) bool {
 	for range 3 {
-		if err := ask(); err == nil || refused(err) || ctx.Err() != nil {
-			return
+		if err := ask(); err == nil || refused(err) {
+			return true
+		}
+		if ctx.Err() != nil {
+			break
 		}
 	}
+	return false
 }
 
 const maxTypes = 200 // of a device; real ones list about fifty
@@ -640,8 +654,11 @@ func (m *mediaSession) runRenderer(undo *cleanups, stopped func(string, error) (
 	if code, err := m.serveFiles(m.sources()); err != nil {
 		return code, err
 	}
-	r.learn(m.ctx)
-	level, canVolume := r.volume(m.ctx)
+	var level float64
+	var canVolume bool
+	if r.learn(m.ctx) { // else it is asked later
+		level, canVolume = r.volume(m.ctx)
+	}
 	m.mu.Lock()
 	m.refuseYouTube()
 	m.volume, m.canVolume, m.requestID = level, canVolume, 10
@@ -1178,6 +1195,9 @@ func (l *rendererLoop) poll() {
 
 func (l *rendererLoop) pollVolume() {
 	m := l.m
+	if !l.r.ranged {
+		l.r.learnRange(m.ctx) // no volume is set before canVolume says so
+	}
 	level, ok := l.r.volume(m.ctx)
 	m.mu.Lock()
 	changed := ok && (m.volume != level || !m.canVolume) && time.Since(l.r.volumeSet) > settleTime

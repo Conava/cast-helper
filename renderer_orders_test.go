@@ -4,6 +4,7 @@ import (
 	"io"
 	"net/http"
 	"net/http/httptest"
+	"slices"
 	"strings"
 	"testing"
 	"time"
@@ -546,4 +547,25 @@ func TestASongIsPreparedAnewAfterItsFilesAreGone(t *testing.T) {
 			t.Errorf("%+v: %s, files %v, %v", c, it.status, it.files, it.refused)
 		}
 	}
+}
+
+// A gone device is found out by its first song, not by every question before it.
+func TestADeviceThatIsGoneAtTheStart(t *testing.T) {
+	f := newFakeRenderer(t, "Study", false)
+	dev := f.device()
+	f.hangup = true
+	r := newRenderer(dev.upnp)
+	if r.learn(t.Context()) || r.ranged {
+		t.Error("asked on, though the device doesn't answer")
+	}
+	// Later the volume is read with its range.
+	f = newFakeRenderer(t, "Study", false)
+	f.hang["GetProtocolInfo"] = 3
+	cast := castTo(t, f, queueOptions{}, 0, song(t, "a.mp3"))
+	cast.wait(t, "volume", func(st map[string]any) bool { return st["canVolume"] == true })
+	if v := cast.status()["volume"]; v != 0.4 {
+		t.Errorf("volume %v", v)
+	}
+	cast.SetVolume(1)
+	cast.wait(t, "volume", func(map[string]any) bool { return slices.Contains(f.did(), "SetVolume 50") })
 }
