@@ -10,7 +10,7 @@ You install it once, and every app that uses it shares the same cast, so you can
 
 - Screen mirroring incl. sound, encoded in real time, on the GPU where it can. Chromecast gets up to 1080p at 60 fps. AirPlay receivers such as an Apple TV work too.
 - Sound on the cast device, on your computer, or on both.
-- Videos, photos and music on Chromecast devices, with title, artist and cover on the TV. Incompatible files like 8K video, AV1 or HEIC photos are converted on the fly.
+- Videos, photos and music on Chromecast and DLNA devices, and music on Sonos speakers, with title, artist and cover on the device. Incompatible files like 8K video, AV1 or HEIC photos are converted on the fly.
 - Queues of files and links, photo shows on a timer, and `.m3u` and `.pls` playlists.
 - Support for direct media links on the web and YouTube (Controls the cast devices youtube app)
 - MPRIS support, so a cast shows up in media widgets and answers the media keys like any other player.
@@ -20,17 +20,18 @@ You install it once, and every app that uses it shares the same cast, so you can
 | Device | Mirroring | Files, music, links |
 |---|---|---|
 | Chromecast, Google TV, TVs with Chromecast built-in | Yes | Yes |
-| Apple TV and TVs with AirPlay | Yes, through doubletake | Not yet |
+| Apple TV and TVs with AirPlay | Yes, through doubletake | Not yet, except on TVs that also have DLNA |
 | HomePod and other AirPlay speakers | No | Not yet |
 | Sonos speakers and groups | No | Yes, new and not yet tested on real speakers |
 | DLNA devices: many TVs, AV receivers and network speakers | No | Yes, new and not yet tested on real devices |
 
 A TV that speaks both Chromecast and AirPlay allows to select the connection protocol with Chromecast as the default. AirPlay has fewer features, but may offer better quality and lower latency. 
+A TV with AirPlay and DLNA, but without Chromecast, is listed once. It mirrors over AirPlay and plays files, music and links over DLNA.
 
 ## Installation
 
 cast-helper runs on Linux, on x86_64 and aarch64. 
-It finds devices through Avahi and uses GStreamer to encode and convert.
+It finds Chromecast and AirPlay devices through Avahi and uses GStreamer to encode and convert.
 
 ### Video encoding
 
@@ -183,17 +184,39 @@ With AirPlay, sound on the TV is currently not supported, so it stays on your co
 ### DLNA and Sonos
 
 These devices are found without Avahi and need no extra packages.
-Songs in a format the device can't play are converted before they play, which needs `gst-plugins-good`.
+Songs in a format the device can't play are converted before they play, which needs `gst-plugins-good`, and `gst-libav` for some formats such as AAC.
 Files and links play through your computer, so it has to stay on while you listen.
 
-A firewall has to let in the answers to the search and the requests for the files. With `ufw`, for a home network with addresses like 192.168.1.20:
+YouTube links, segmented web streams (HLS, DASH) and subtitles don't work on these devices.
+Some web radio stations, and songs from servers that don't state their length, can take half a minute to start.
 
-```bash
-sudo ufw allow from 192.168.1.0/24 to any port 47831 proto udp
-sudo ufw allow from 192.168.1.0/24 to any port 47830 proto tcp
-```
+Sonos speakers that play as a group are listed as one device.
+If a speaker is missing from the list, check in the Sonos app whether UPnP is switched off.
+With more than about 20 speakers, a group can have the name of only one of its rooms.
 
 The support is new, and so far it has only been tested against simulated devices. Please [report](https://github.com/Conava/cast-helper/issues/new/choose) what works and what doesn't on yours.
+
+### Firewall
+
+If your computer has a firewall, open these ports. The NixOS module already does.
+
+| Port | Needed for |
+|---|---|
+| TCP 47830 | Playing files on any cast device, and links on DLNA and Sonos devices |
+| UDP 47831 | Finding DLNA and Sonos devices |
+
+With `ufw`, for a home network with addresses like 192.168.1.20:
+
+```bash
+sudo ufw allow from 192.168.1.0/24 to any port 47830 proto tcp
+sudo ufw allow from 192.168.1.0/24 to any port 47831 proto udp
+```
+
+With `firewalld`:
+
+```bash
+sudo firewall-cmd --permanent --add-port=47830/tcp --add-port=47831/udp && sudo firewall-cmd --reload
+```
 
 ### Checking the setup
 
@@ -208,9 +231,13 @@ On NixOS it only lists the missing packages, because the module above already in
 ## Network and files
 
 cast-helper talks to the cast devices on your network. 
-While an app shows its device list or starts a cast, it searches for DLNA and Sonos devices with multicast messages to 239.255.255.250, port 1900, and reads the descriptions of the devices that answer.
-Links you play on them are fetched by cast-helper and passed on, so the device never sees the address.
+While an app shows its device list or a cast looks for its device, it searches for DLNA and Sonos devices every 10 seconds, with multicast messages to 239.255.255.250, port 1900, in every local network your computer is connected to.
+It reads the descriptions of the devices that answer, and asks Sonos speakers for their group, or for what they play if they don't tell it.
+The answers to the search come in on UDP port 47831, and the cast device fetches files on TCP port 47830, unless the app asks for another one. If one of these two ports is taken, a random one is used.
+Links you play on DLNA and Sonos devices are fetched by cast-helper and passed on, so the device never sees the address. The same goes for links on your own computer (`localhost`) that you play on a Chromecast.
 It doesn't follow a redirect of such a link from the internet into your home network, or from another computer to yours.
+The public address of your router counts as internet, even if the router forwards it to a device in your home network.
+If a proxy is set in the environment, links are fetched through it, but cast-helper still looks up the names of their servers itself.
 Beyond that it contacts any server that hosts a file you want to cast when a link is provided, and youtube.com to control the YouTube app on the cast device when a YouTube link is provided.
 It never sends your files to the internet.
 It also talks to the portal of your desktop over D-Bus to pick what to share, and, when you cast a window on Hyprland, to Hyprland on your computer to notice when that window closes.
@@ -219,7 +246,7 @@ Your files are served to the cast device and nothing else.
 
 | Path | Description |
 |---|---|
-| `~/.cache/dms/cast` | Converted files while they are playing, songs from links while they are converted, thumbnails, the log |
+| `~/.cache/dms/cast` | Converted files and downloaded songs while they are playing, thumbnails, the log |
 | `~/.local/share/dms/cast` | AirPlay pairings, a downloaded cast-helper or doubletake |
 | `$XDG_RUNTIME_DIR/hypr/<signature>/` | Hyprland's own sockets, read and written (window list and close events) during a window cast, nothing is created there |
 | `$XDG_RUNTIME_DIR` | `cast-helper.sock`, `cast-helper.lock` and `cast-helper.start.lock` (in `~/.cache/dms/cast` if `$XDG_RUNTIME_DIR` is unset), and `dms-cast/` during an AirPlay cast |
