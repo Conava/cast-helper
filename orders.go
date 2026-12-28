@@ -154,9 +154,20 @@ func (o *orders) miss(c command) {
 func (o *orders) again() {
 	o.mu.Lock()
 	defer o.mu.Unlock()
-	if slices.ContainsFunc(o.waiting, ofKind(forTheShow)) {
-		return
+	if !slices.ContainsFunc(o.waiting, ofKind(forTheShow)) {
+		o.restoreLocked()
 	}
+}
+
+// restore is again for a cast that is over: the next one finds out whether the
+// item changes.
+func (o *orders) restore() {
+	o.mu.Lock()
+	defer o.mu.Unlock()
+	o.restoreLocked()
+}
+
+func (o *orders) restoreLocked() {
 	o.waiting, o.missed = append(o.missed, o.waiting...), nil
 	o.wake()
 }

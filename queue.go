@@ -379,12 +379,15 @@ func (m *mediaSession) unread() (left []command) {
 			left = append(left, command{Cmd: "subtitles", On: len(r.extra["activeTrackIds"].([]int)) > 0})
 		}
 	}
+	if cur == m.loaded && cur.media.subURL != "" && !m.subsOn && !m.holds(cur, "EDIT_TRACKS_INFO") {
+		left = append(left, command{Cmd: "subtitles"}) // they come on with a new cast
+	}
 	if m.doing != nil {
 		m.orders.putBack(*m.doing)
 		m.doing = nil
 	}
 	m.mu.Unlock()
-	m.orders.again()
+	m.orders.restore()
 	for {
 		c, ok := m.orders.take()
 		if !ok {
