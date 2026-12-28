@@ -123,6 +123,13 @@ func (o *orders) wake() {
 	}
 }
 
+// starts says whether the next command is one of these.
+func (o *orders) starts(kinds ...string) bool {
+	o.mu.Lock()
+	defer o.mu.Unlock()
+	return len(o.waiting) > 0 && ofKind(kinds)(o.waiting[0])
+}
+
 func (o *orders) take() (c command, ok bool) {
 	o.mu.Lock()
 	defer o.mu.Unlock()

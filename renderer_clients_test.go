@@ -70,6 +70,51 @@ func TestAnItemThatLoadsIsntBeingConverted(t *testing.T) {
 	}
 }
 
+// Nothing is asked between two polls, so the cast doesn't know of the change.
+func TestACommandRightAfterTheDeviceWentOn(t *testing.T) {
+	setFor(t, &rendererPoll, time.Hour)
+	for name, c := range map[string]struct {
+		cmd    command
+		index  int
+		orders int // to load
+	}{
+		"next":             {command{Cmd: "next"}, 2, 2},
+		"previous":         {command{Cmd: "previous"}, 0, 2},
+		"jump":             {command{Cmd: "jump", Index: 2}, 2, 2},
+		"repeat this song": {command{Cmd: "repeat", Repeat: "item"}, 1, 1},
+	} {
+		t.Run(name, func(t *testing.T) {
+			f := newFakeRenderer(t, "Study", false)
+			cast := castTo(t, f, queueOptions{}, 0, song(t, "a.mp3"), song(t, "b.mp3"), song(t, "c.mp3"))
+			cast.playing(t, 0)
+			cast.nextKnown(t)
+			f.goOn()
+			cast.control(c.cmd)
+			cast.did(t, "SetAVTransportURI", c.orders)
+			cast.playing(t, c.index)
+			if !cast.has(c.index) || cast.loads() != c.orders {
+				t.Errorf("did %v", f.did())
+			}
+		})
+	}
+}
+
+func TestACommandDoesntWaitLongForTheDeviceToSayWhatItPlays(t *testing.T) {
+	setFor(t, &rendererPoll, time.Hour)
+	setFor(t, &catchUpTime, 50*time.Millisecond)
+	f := newFakeRenderer(t, "Study", false)
+	cast := castTo(t, f, queueOptions{}, 0, song(t, "a.mp3"), song(t, "b.mp3"))
+	cast.playing(t, 0)
+	cast.nextKnown(t)
+	f.set(func() { f.late["GetTransportInfo"] = never(t) })
+	sent := time.Now()
+	cast.control(command{Cmd: "next"})
+	cast.did(t, "SetAVTransportURI", 2)
+	if d := time.Since(sent); d > upnpTimeout {
+		t.Errorf("waited %v", d)
+	}
+}
+
 func TestHowLongADeviceMayBeSilent(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
 		l := &rendererLoop{m: newMediaSession(newHelper(), device{}, asSources(linkA), 0, queueOptions{}), played: true}

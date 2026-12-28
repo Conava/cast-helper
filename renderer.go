@@ -49,6 +49,8 @@ var (
 	stuckTime  = time.Minute      // the same while the device says it is loading
 	// How long a device may be silent, such as while Wi-Fi changes access points.
 	lostAfter = 30 * time.Second
+	// How long a command waits to know whether the device went on to the next song.
+	catchUpTime = time.Second
 )
 
 var errStopLost = errors.New("the device didn't hear that it should stop")
@@ -640,6 +642,9 @@ func (l *rendererLoop) run(stopped func(string, error) (string, error)) (string,
 			m.mu.Unlock()
 			l.goOn(i)
 		case <-m.orders.added:
+			if m.orders.starts("step", "jump", "repeat") {
+				l.catchUp()
+			}
 			if c, ok := m.take(); ok {
 				l.command(c)
 			}
@@ -702,6 +707,19 @@ func (l *rendererLoop) show(i int) {
 	l.prune()
 	m.prepareAhead()
 	m.h.emitState()
+}
+
+// catchUp follows a device that went on to the next song since it was asked
+// last, before a command that means the one that plays.
+func (l *rendererLoop) catchUp() {
+	if l.next == nil || l.playing == nil || !l.started || l.pending != nil {
+		return
+	}
+	ctx, cancel := context.WithTimeout(l.m.ctx, catchUpTime)
+	defer cancel()
+	if r, err := l.askWithin(ctx); err == nil && l.whose(r.uri) == following {
+		l.wentOn(r)
+	}
 }
 
 // prune keeps what the device has got.
@@ -1012,32 +1030,41 @@ type report struct {
 var playerStates = map[string]string{"PLAYING": "PLAYING", "TRANSITIONING": "BUFFERING", "PAUSED_PLAYBACK": "PAUSED"}
 
 func (l *rendererLoop) ask() (r report, ok bool) {
-	info, err := l.r.transport(l.m.ctx, "GetTransportInfo")
-	if !l.answered(err) {
-		return r, false
+	r, err := l.askWithin(l.m.ctx)
+	return r, err == nil || l.answered(err)
+}
+
+// askWithin asks until ctx ends. A refusal is an answer as well.
+func (l *rendererLoop) askWithin(ctx context.Context) (r report, err error) {
+	info, err := l.r.transport(ctx, "GetTransportInfo")
+	if err != nil && !refused(err) {
+		return r, err
 	}
+	l.answered(err)
 	r.state, r.broken = playerStates[info["CurrentTransportState"]], info["CurrentTransportStatus"] == "ERROR_OCCURRED"
 	l.now(r.state)
 	if !l.noMedia && l.nearEnd(r.state) {
-		media, err := l.r.transport(l.m.ctx, "GetMediaInfo")
-		if !l.answered(err) {
-			return r, false
+		media, err := l.r.transport(ctx, "GetMediaInfo")
+		if err != nil && !refused(err) {
+			return r, err
 		}
+		l.answered(err)
 		// Only the next song counts: some always name the first they were given.
 		if l.next != nil && l.whose(media["CurrentURI"]) == following {
 			r.uri = media["CurrentURI"]
 		}
 		l.noMedia = err != nil
-		return r, true
+		return r, nil
 	}
-	where, err := l.r.transport(l.m.ctx, "GetPositionInfo")
-	if !l.answered(err) {
-		return r, false
+	where, err := l.r.transport(ctx, "GetPositionInfo")
+	if err != nil && !refused(err) {
+		return r, err
 	}
+	l.answered(err)
 	r.uri = where["TrackURI"]
 	r.at, r.hasAt = parseClock(where["RelTime"])
 	r.length, _ = parseClock(where["TrackDuration"])
-	return r, true
+	return r, nil
 }
 
 // nearEnd says whether a song is about to end. Some Samsung TVs stop answering
