@@ -513,6 +513,15 @@ func TestLinksThatNeedTheRelay(t *testing.T) {
 			t.Errorf("%s: %v", link, got)
 		}
 	}
+}
+
+// Releases look up names with Go's own resolver, which asks a server on the
+// network for names below localhost. These tests can use the one of the system.
+func TestNamesOfThisComputerNeedNoServer(t *testing.T) {
+	if os.Getenv("CAST_GO_RESOLVER") == "" {
+		runChild(t, "CAST_GO_RESOLVER=1", "GODEBUG=netdns=go")
+		return
+	}
 	here := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) { w.Header().Set("Content-Type", "audio/mpeg") }))
 	defer here.Close()
 	for _, name := range []string{"0.0.0.0", "LocalHost.", "player.localhost"} {

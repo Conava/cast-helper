@@ -6,6 +6,7 @@ import (
 	"path/filepath"
 	"strings"
 	"testing"
+	"unsafe"
 
 	"github.com/ebitengine/purego"
 )
@@ -230,6 +231,15 @@ func TestRescanKeepsPlaylistsFromOpening(t *testing.T) {
 		}
 		if r := rank(); r != 0 {
 			t.Errorf("hlsdemux has rank %d after a rescan", r)
+		}
+		// Other plugins bring such demuxers too, like the one for editing projects.
+		letOpen()
+		class := gstFactoryMetadata
+		gstFactoryMetadata = func(uintptr, string) *byte { return unsafe.StringData("Codec/Demuxer/Editing\x00") }
+		keepClosed()
+		gstFactoryMetadata = class
+		if f := gstElementFactoryFind("wavparse"); gstFeatureGetRank(f) != 0 {
+			t.Error("a demuxer of the class of editing projects stays in use")
 		}
 	default:
 		if err := loadGst(); err != nil {

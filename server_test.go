@@ -195,39 +195,71 @@ func TestADeviceCantFloodTheServerOfALink(t *testing.T) {
 
 func TestALinksServerThatFallsSilent(t *testing.T) {
 	up, _ := silentServer(t)
-	wasAnswer, wasSilent := answerTime, silentTime
-	t.Cleanup(func() { answerTime, silentTime = wasAnswer, wasSilent })
+	set(t, &silentTime, 50*time.Millisecond)
 	s, err := newServer("127.0.0.1:0", "127.0.0.1", nil)
 	if err != nil {
 		t.Fatal(err)
 	}
 	defer s.close()
-
-	silentTime = 50 * time.Millisecond
 	link := s.relay("a.mp3", up, "audio/mpeg", &origin{})
-	resp, err := http.Get(link)
+	resp, err := (&http.Client{Timeout: 30 * time.Second}).Get(link)
 	if err != nil {
 		t.Fatal(err)
 	}
 	_, err = io.ReadAll(resp.Body)
 	resp.Body.Close()
-	if err == nil || !s.brokeOff(link) {
-		t.Errorf("in the middle: %v, broke off: %v", err, s.brokeOff(link))
+	if err == nil || os.IsTimeout(err) || !s.brokeOff(link) {
+		t.Errorf("%v, broke off: %v", err, s.brokeOff(link))
 	}
+}
 
-	answerTime = 50 * time.Millisecond
-	link = s.relay("b.mp3", up+"/mute", "audio/mpeg", &origin{})
-	resp, err = http.Get(link)
+// A Sonos speaker waits about 10 s for an answer, which includes redirects.
+func TestALinksServerThatDoesntAnswerInTime(t *testing.T) {
+	if answerTime >= 10*time.Second {
+		t.Errorf("waits %v", answerTime)
+	}
+	set(t, &answerTime, 200*time.Millisecond)
+	mute, _ := silentServer(t)
+	slow := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		time.Sleep(50 * time.Millisecond)
+		http.Redirect(w, r, "/again", http.StatusFound)
+	}))
+	defer slow.Close()
+	s, err := newServer("127.0.0.1:0", "127.0.0.1", nil)
 	if err != nil {
 		t.Fatal(err)
 	}
+	defer s.close()
+	for name, link := range map[string]string{"no answer": mute + "/mute", "one redirect after the other": slow.URL} {
+		if _, err := askLink(t.Context(), link, &origin{}); err != errNoAnswer {
+			t.Errorf("%s: %v", name, err)
+		}
+		served := s.relay("a.mp3", link, "audio/mpeg", &origin{})
+		resp, err := (&http.Client{Timeout: 10 * time.Second}).Get(served)
+		if err != nil {
+			t.Errorf("%s: the device got %v", name, err)
+			continue
+		}
+		resp.Body.Close()
+		if resp.StatusCode != http.StatusBadGateway || !s.brokeOff(served) {
+			t.Errorf("%s: the device got %s, broke off: %v", name, resp.Status, s.brokeOff(served))
+		}
+	}
+}
+
+func TestAskingAboutALinkDoesntReadIt(t *testing.T) {
+	up, open := silentServer(t)
+	s, err := newServer("127.0.0.1:0", "127.0.0.1", nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer s.close()
+	resp, err := http.Head(s.relay("a.mp3", up, "audio/mpeg", &origin{}))
+	if err != nil || resp.StatusCode != http.StatusOK {
+		t.Fatalf("%v %v", resp, err)
+	}
 	resp.Body.Close()
-	if resp.StatusCode != http.StatusBadGateway || !s.brokeOff(link) {
-		t.Errorf("at the start: %s, broke off: %v", resp.Status, s.brokeOff(link))
-	}
-	if _, err := askLink(t.Context(), up+"/mute", &origin{}); err != errNoAnswer {
-		t.Errorf("asked for its type: %v", err)
-	}
+	eventually(t, "the link is closed again", func() bool { return open.Load() == 0 })
 }
 
 func TestACrashOfTheFileServerIsLogged(t *testing.T) {
