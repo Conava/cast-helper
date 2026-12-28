@@ -1,6 +1,6 @@
-// Command cast-helper casts the screen and media to Chromecast and AirPlay
-// devices. Clients send one JSON command per line and get one JSON event per
-// line; PROTOCOL.md lists them.
+// Command cast-helper casts the screen to Chromecast and AirPlay devices, and
+// media to Chromecast, DLNA and Sonos devices. Clients send one JSON command per
+// line and get one JSON event per line; PROTOCOL.md lists them.
 //
 //	cast-helper          talks over stdin and stdout, exits when stdin closes
 //	cast-helper serve    the shared helper, on a socket in $XDG_RUNTIME_DIR
