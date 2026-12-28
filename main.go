@@ -189,9 +189,6 @@ type helper struct {
 	owner        owner        // the client that started sess
 	running      *runningCast // the only one that may use a device, a port or doubletake
 	quitting     bool
-	// The portal's restore tokens are single use: the newest one is kept for
-	// moving a cast, which opens a new portal session.
-	restoreToken string
 }
 
 // owner names the client that started a session, so every client can say
@@ -623,7 +620,6 @@ func (s *session) again() func(device) activeSession {
 	s.mu.Lock()
 	opts := s.opts
 	s.mu.Unlock()
-	opts.RestoreToken = cmp.Or(s.h.restoreToken, opts.RestoreToken)
 	return func(d device) activeSession { return s.h.mirror(d, opts, false) }
 }
 

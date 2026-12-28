@@ -16,6 +16,7 @@ import (
 	"net"
 	"os"
 	"slices"
+	"strconv"
 	"testing"
 	"time"
 )
@@ -327,5 +328,22 @@ func TestAMirrorIsOverBeforeItCleansUp(t *testing.T) {
 	}
 	if code := run(); code != "launchRefused" || !ending(s) || toldToStop(s) {
 		t.Errorf("%q, ending: %v, told to stop: %v", code, ending(s), toldToStop(s))
+	}
+}
+
+// Every token works once, and belongs to what the user picked that time.
+func TestAMovedMirrorRestoresItsOwnShare(t *testing.T) {
+	for _, token := range []string{"new", ""} {
+		t.Run("the portal gives "+strconv.Quote(token), func(t *testing.T) {
+			_, s, run := refusedCast(t, castOptions{RestoreToken: "used"}, token)
+			moved := func() string { return s.again()(device{ID: "tv2"}).(*session).opts.RestoreToken }
+			if got := moved(); got != "used" {
+				t.Errorf("moved with %q before the portal answered", got)
+			}
+			run()
+			if got := moved(); got != token {
+				t.Errorf("moved with %q", got)
+			}
+		})
 	}
 }

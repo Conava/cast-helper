@@ -240,10 +240,12 @@ func (s *session) run() (code string, err error) {
 	s.fitToScreen(portal.width, portal.height, portal.sourceType)
 	if token != "" && token != s.opts.RestoreToken {
 		s.h.emit(map[string]any{"event": "restoreToken", "token": token})
-		s.h.mu.Lock()
-		s.h.restoreToken = token
-		s.h.mu.Unlock()
 	}
+	// Each token works once. A move restores this share, or asks the user
+	// again when the portal gave no token for it.
+	s.mu.Lock()
+	s.opts.RestoreToken = token
+	s.mu.Unlock()
 
 	cast, err := dialCast(net.JoinHostPort(s.dev.Host, strconv.Itoa(s.dev.Port)))
 	if err != nil {
