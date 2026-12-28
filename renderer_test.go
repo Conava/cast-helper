@@ -690,6 +690,15 @@ func TestPlayableTypes(t *testing.T) {
 	if want := []string{"audio/mpeg", "audio/x-flac", "video/*", "*"}; !slices.Equal(got, want) {
 		t.Errorf("got %v, want %v", got, want)
 	}
+	for sink, mp3 := range map[string]bool{
+		"http-get:*:application/octet-stream:*": true, "http-get:*:application/json:*": true, "http-get:*:audio/:*": true, "": true, // as good as no list
+		"http-get:*:audio/*:*": true, "*:*:*:*": true, "http-get:*:audio/flac:*": false, "http-get:*:video/*:*": false,
+	} {
+		r := &renderer{sink: playableTypes(sink)}
+		if _, ok := r.accepts("audio/mpeg"); ok != mp3 {
+			t.Errorf("a device that lists %q (%q) takes MP3: %v", sink, r.sink, ok)
+		}
+	}
 }
 
 func TestParseClock(t *testing.T) {

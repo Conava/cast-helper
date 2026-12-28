@@ -158,7 +158,7 @@ func playableTypes(sink string) (types []string) {
 			continue
 		}
 		t, _, _ := strings.Cut(strings.ToLower(strings.TrimSpace(f[2])), ";")
-		if t != "*" && t != "*/*" && !isMediaType(t) && !isMediaType(strings.TrimSuffix(t, "*")+"any") {
+		if t != "*" && t != "*/*" && !isMediaType(t) && !(strings.HasSuffix(t, "/*") && isMediaType(strings.TrimSuffix(t, "*")+"any")) {
 			continue
 		}
 		if strings.Contains(strings.ToLower(f[2]), "opus") && slices.Contains(namesOf("audio/ogg"), t) {
