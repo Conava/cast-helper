@@ -466,6 +466,16 @@ func (m *mediaSession) sendEarly() {
 	}
 }
 
+// passPause hands a pause that waits for an item that failed to the one that plays
+// after it. Called with mu held.
+func (m *mediaSession) passPause(to *queueItem) {
+	for i := range m.early {
+		if m.early[i].typ == "PAUSE" {
+			m.early[i].it = to
+		}
+	}
+}
+
 // silence stops the video or song that plays on when an item that can't be played
 // is shown. Without its session, the answer isn't taken for a stop on the device.
 func (m *mediaSession) silence() {
@@ -695,11 +705,15 @@ func (m *mediaSession) run() (code string, err error) {
 	// decides; it reports false when nothing follows.
 	ended := func() bool {
 		m.mu.Lock()
-		next := m.afterEnd
+		var i int
 		if failing {
-			next, failing = m.afterFailed, false
+			failing = false
+			if i = m.afterFailed(); i >= 0 {
+				m.passPause(m.items[i])
+			}
+		} else {
+			i = m.afterEnd()
 		}
-		i := next()
 		photo := i == m.index && m.items[i].photo()
 		m.mu.Unlock()
 		if i < 0 {
@@ -1259,10 +1273,10 @@ func (m *mediaSession) showing(i int) *queueItem {
 	m.doing = nil
 	if i != m.index {
 		m.itemLeft = m.opts.Times
-		m.early = nil
 	}
 	m.index = i
 	it := m.items[i]
+	m.early = slices.DeleteFunc(m.early, func(r request) bool { return r.it != it })
 	if it != m.startItem {
 		m.startItem = nil
 	}

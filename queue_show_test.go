@@ -309,3 +309,32 @@ func TestMovingAYouTubeVideoAgain(t *testing.T) {
 		t.Errorf("goes on at %v", at)
 	}
 }
+func TestAPauseWhileAFailedItemIsShown(t *testing.T) {
+	isolate(t)
+	for name, first := range map[string]string{"which can't be prepared": "/nonexistent/a.mp4", "which doesn't load": linkA} {
+		t.Run(name, func(t *testing.T) {
+			tv := newFakeTV(t)
+			tv.fails = "a.mp4"
+			c := startCastOn(t, tv, queueOptions{}, 0, first, "/nonexistent/b.mp4", linkB)
+			c.wait(t, "error", func() bool { return len(c.events.errors()) == 1 })
+			c.control(command{Cmd: "pause"})
+			c.wait(t, "pause", func() bool { return c.status()["paused"] == true })
+			c.wait(t, "pause of the next one that plays", func() bool {
+				st := c.status()
+				return st["index"] == 2 && st["playerState"] == "PAUSED" && st["paused"] == true
+			})
+		})
+	}
+}
+
+func TestAPauseDuringAFailedItemIsOverWithASkip(t *testing.T) {
+	isolate(t)
+	c := startCast(t, queueOptions{}, 0, "/nonexistent/a.mp4", linkB)
+	c.wait(t, "error", func() bool { return len(c.events.errors()) == 1 })
+	c.control(command{Cmd: "pause"})
+	c.control(command{Cmd: "next"})
+	c.playing(t)
+	if st := c.status(); st["paused"] == true {
+		t.Errorf("state %v", st)
+	}
+}

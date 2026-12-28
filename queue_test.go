@@ -185,9 +185,11 @@ type fakeTV struct {
 	loads    []string // file names of what was loaded
 	starts   []float64
 	fails    string // the file name that doesn't load
+	tracks   int    // how often the subtitles were switched
 	silent   bool   // doesn't say what becomes of a load
 	deaf     string // the type of request it doesn't answer
 	send     func(status map[string]any)
+	answer   func() // the last load, when that is silent
 }
 
 // finish ends what was loaded last.
@@ -196,6 +198,12 @@ func (f *fakeTV) finish() {
 	send := f.send
 	f.mu.Unlock()
 	send(map[string]any{"playerState": "IDLE", "idleReason": "FINISHED"})
+}
+
+func (f *fakeTV) edited() int {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	return f.tracks
 }
 
 func (f *fakeTV) log() (launches, loads []string) {
@@ -239,7 +247,7 @@ func newFakeTV(t *testing.T) *fakeTV {
 func (f *fakeTV) serve(c net.Conn) {
 	defer c.Close()
 	r := bufio.NewReader(c)
-	app, media, photo := "web-0", 0, false
+	app, media, photo, state := "web-0", 0, false, ""
 	for {
 		var n uint32
 		if binary.Read(r, binary.BigEndian, &n) != nil {
@@ -290,13 +298,20 @@ func (f *fakeTV) serve(c net.Conn) {
 			time.Sleep(delay)
 			c.Write(castFrame(platformID, nsReceiver, map[string]any{"type": "RECEIVER_STATUS", "status": map[string]any{
 				"applications": []any{map[string]any{"appId": req.AppID, "transportId": app, "sessionId": "s" + id}}}}))
+		case "EDIT_TRACKS_INFO":
+			f.mu.Lock()
+			f.tracks++
+			f.mu.Unlock()
 		case "getMdxSessionStatus":
 			c.Write(castFrame(app, nsYouTube, map[string]any{"type": "mdxSessionStatus", "data": map[string]any{"screenId": "screen"}}))
 		case "LOAD", "PAUSE", "PLAY", "SEEK":
 			if photo && (req.Type == "PAUSE" || req.Type == "PLAY") {
 				continue
 			}
-			state, at := "PLAYING", 0.0
+			at := 0.0
+			if req.Type != "SEEK" {
+				state = "PLAYING"
+			}
 			if req.Type == "LOAD" {
 				media++
 				photo = strings.HasSuffix(req.Media.ContentID, ".jpg")
@@ -307,6 +322,10 @@ func (f *fakeTV) serve(c net.Conn) {
 				f.send = func(status map[string]any) {
 					status["mediaSessionId"] = media
 					c.Write(castFrame(app, nsMedia, map[string]any{"type": "MEDIA_STATUS", "requestId": 0, "status": []any{status}}))
+				}
+				f.answer = func() {
+					c.Write(castFrame(app, nsMedia, map[string]any{"type": "MEDIA_STATUS", "requestId": req.RequestID, "status": []any{map[string]any{
+						"mediaSessionId": media, "playerState": "PLAYING"}}}))
 				}
 				fails, silent := f.fails == name, f.silent
 				f.mu.Unlock()
