@@ -204,8 +204,9 @@ type helper struct {
 	lookups      int            // starts waiting for their device
 	lookupSteps  int            // how often each looks for it, 200 ms apart
 	sess         activeSession
-	owner        owner        // the client that started sess
-	running      *runningCast // the only one that may use a device, a port or doubletake
+	owner        owner         // the client that started sess
+	running      *runningCast  // the only one that may use a device, a port or doubletake
+	last         activeSession // the newest that ran, which can still have files to remove
 	quitting     bool
 	turn         int // counts starts, moves and stops, so that a move that waited sees a later one
 }
@@ -740,7 +741,7 @@ func (h *helper) begin(p *pendingSession, from *client) {
 	if m, ok := s.(*mediaSession); ok {
 		m.expect(p.early)
 	}
-	h.sess, h.running = s, &runningCast{s, h.owner, make(chan struct{})}
+	h.sess, h.running, h.last = s, &runningCast{s, h.owner, make(chan struct{})}, s
 	h.mu.Unlock()
 	h.emitState()
 	code, err := s.run()
@@ -870,7 +871,7 @@ func (h *helper) shutdown() {
 	h.mu.Unlock()
 	h.stop()
 	h.mu.Lock()
-	last := h.running
+	last := h.last
 	h.mu.Unlock()
 	if last != nil {
 		last.Wait(stopWait)

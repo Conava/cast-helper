@@ -298,6 +298,13 @@ func early(ok func() bool) bool {
 	return false
 }
 
+// holdCleanup keeps a cast that plays from giving its device back until release.
+func holdCleanup(m *mediaSession) (release func()) {
+	hold := make(chan struct{})
+	m.stopMpris = func() { <-hold }
+	return func() { close(hold) }
+}
+
 func TestAQueueRightAfterAStopWaitsForTheLastOne(t *testing.T) {
 	for _, again := range []int{1, 2} {
 		t.Run(fmt.Sprintf("stopped and started %d times", again), func(t *testing.T) {
@@ -308,7 +315,7 @@ func TestAQueueRightAfterAStopWaitsForTheLastOne(t *testing.T) {
 			h.handle(play, c)
 			events.has(t, `"playerState":"PLAYING"`)
 			first := h.current().(*mediaSession)
-			first.prep.Add(1) // its cleanup waits for a conversion
+			release := holdCleanup(first)
 			for range again {
 				h.handle(command{Cmd: "stop"}, c)
 				h.handle(play, c)
@@ -317,7 +324,7 @@ func TestAQueueRightAfterAStopWaitsForTheLastOne(t *testing.T) {
 			if early(func() bool { return launches() > 1 || len(events.errors()) > 0 }) {
 				t.Error("the next cast began while the last one still used the TV")
 			}
-			first.prep.Done()
+			release()
 			eventually(t, "the next cast", func() bool { return launches() == 2 })
 			if codes := events.errors(); len(codes) > 0 {
 				t.Errorf("errors %v", codes)
@@ -652,11 +659,11 @@ func TestAnEditBeforeTheCastBeginsPlays(t *testing.T) {
 	h.handle(command{Cmd: "play", Device: "tv", URL: linkA}, c)
 	events.has(t, `"playerState":"PLAYING"`)
 	first := h.current().(*mediaSession)
-	first.prep.Add(1) // its cleanup waits for a conversion
+	release := holdCleanup(first)
 	h.handle(command{Cmd: "stop"}, c)
 	h.handle(command{Cmd: "play", Device: "tv", URL: linkA}, c)
 	h.handle(command{Cmd: "edit", Items: []commandItem{{URL: linkB}}}, c)
-	first.prep.Done()
+	release()
 	eventually(t, "the edited queue plays", func() bool {
 		_, loads := tv.log()
 		return loads[len(loads)-1] == "b.mp4"

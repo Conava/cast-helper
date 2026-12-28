@@ -462,22 +462,23 @@ func (m *mediaSession) silence() {
 }
 
 func (m *mediaSession) run() (code string, err error) {
-	defer close(m.done)
 	var undo cleanups
-	// Also for a session the device ended. The device comes first: opening the
-	// next file can hang for as long as its disk does. The files go last, as they
-	// can be written until then.
 	defer func() {
 		m.mu.Lock()
-		m.cancel()
+		m.cancel() // also when the device ended the session
 		m.mu.Unlock()
 		undo.run()
-		m.prep.Wait()
-		m.mu.Lock()
-		for _, it := range m.all {
-			it.removeFiles()
-		}
-		m.mu.Unlock()
+		// Opening the next file can hang for as long as its disk does. The next
+		// cast doesn't wait for that, only the files that can be written until then.
+		go func() {
+			defer close(m.done)
+			m.prep.Wait()
+			m.mu.Lock()
+			defer m.mu.Unlock()
+			for _, it := range m.all {
+				it.removeFiles()
+			}
+		}()
 	}()
 	stopped := func(c string, e error) (string, error) {
 		if m.ctx.Err() != nil {

@@ -910,3 +910,58 @@ func TestStopDoesntWaitForTheDiskOfTheNextItem(t *testing.T) {
 		stop(t, c.mediaSession, release, func() bool { return count(f.did(), "Stop") > before })
 	})
 }
+
+func TestWhatComesAfterACastWithAStuckDisk(t *testing.T) {
+	play := func(t *testing.T) (h *helper, c *client, events *testEvents, tv, tv2 *fakeTV, release func()) {
+		isolate(t)
+		tv, tv2 = newFakeTV(t), newFakeTV(t)
+		dev := func(id string, tv *fakeTV) device {
+			return device{ID: id, Host: "127.0.0.1", Port: tv.port, Protocols: []string{"chromecast"}}
+		}
+		next, release := stuckFile(t, "b.mp3")
+		h, c, events = castClient(t, dev("tv", tv), dev("tv2", tv2))
+		h.handle(command{Cmd: "queue", Device: "tv", Items: []commandItem{{URL: linkA}, {Path: next}}, Port: 47833}, c)
+		events.has(t, `"status":"preparing"`)
+		events.has(t, `"playerState":"PLAYING"`)
+		return h, c, events, tv, tv2, release
+	}
+	// It would lose the queue, if it gave up on the cast before.
+	t.Run("a move works", func(t *testing.T) {
+		h, c, events, _, tv2, release := play(t)
+		h.handle(command{Cmd: "move", Device: "tv2"}, c)
+		eventually(t, "it goes on", func() bool { _, loads := tv2.log(); return slices.Equal(loads, []string{"a.mp4"}) })
+		if codes := events.errors(); len(codes) > 0 {
+			t.Errorf("errors %v", codes)
+		}
+		release()
+	})
+	t.Run("quitting removes the files", func(t *testing.T) {
+		h, c, _, tv, _, release := play(t)
+		first := h.current().(*mediaSession)
+		h.handle(command{Cmd: "stop"}, c)
+		eventually(t, "the TV is free", func() bool { h.mu.Lock(); defer h.mu.Unlock(); return h.running == nil })
+		if tv.mu.Lock(); len(tv.stops) != 1 {
+			t.Errorf("closed the apps %v", tv.stops)
+		}
+		tv.mu.Unlock()
+		quit := make(chan struct{})
+		go func() { h.shutdown(); close(quit) }()
+		if early(func() bool {
+			select {
+			case <-quit:
+				return true
+			default:
+				return false
+			}
+		}) {
+			t.Error("quit before the files could be removed")
+		}
+		release()
+		<-quit
+		select {
+		case <-first.done:
+		default:
+			t.Error("quit without removing them")
+		}
+	})
+}
