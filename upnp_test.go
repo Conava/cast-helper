@@ -1334,6 +1334,26 @@ func TestALookupDoesntWaitForTheNextRound(t *testing.T) {
 	}
 }
 
+// A start can still be waiting for its device when the helper quits.
+func TestNoSearchStartsWhileQuitting(t *testing.T) {
+	t.Setenv("DBUS_SYSTEM_BUS_ADDRESS", "unix:path=/nonexistent")
+	h := newHelper()
+	waitForSearches(t, h)
+	c := newClient(io.Discard, nil)
+	h.clients[c] = true
+	h.setDiscovery(c, true)
+	h.shutdown()
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	h.lookups++
+	h.updateDiscoveryLocked()
+	if h.stopDiscover != nil {
+		t.Error("searches")
+		h.stopDiscover()
+		h.stopDiscover = nil
+	}
+}
+
 func TestTheDeviceOfACastIsForgottenWithTheListClosed(t *testing.T) {
 	t.Setenv("DBUS_SYSTEM_BUS_ADDRESS", "unix:path=/nonexistent")
 	h := newHelper()

@@ -271,6 +271,7 @@ func TestLongCommandsAreCutInTheLog(t *testing.T) {
 // castClient is a helper that knows one device, and a client of it.
 func castClient(t *testing.T, d device) (*helper, *client, *testEvents) {
 	h, events := newHelper(), &testEvents{}
+	waitForSearches(t, h)
 	c := newClient(events, nil)
 	h.clients[c] = true
 	h.setFound(t.Context(), "mdns", []device{d}, nil)
@@ -377,6 +378,7 @@ func TestQuittingWaitsForACastThatIsStillStopping(t *testing.T) {
 	} {
 		t.Run(name, func(t *testing.T) {
 			isolate(t)
+			t.Setenv("DBUS_SYSTEM_BUS_ADDRESS", "unix:path=/nonexistent") // tv2 is searched
 			tv := newFakeTV(t)
 			h, c, events := castClient(t, device{ID: "tv", Host: "127.0.0.1", Port: tv.port, Protocols: []string{"chromecast"}})
 			h.handle(command{Cmd: "play", Device: "tv", URL: linkA}, c)

@@ -497,7 +497,7 @@ func (h *helper) setDiscovery(from *client, on bool) {
 }
 
 func (h *helper) updateDiscoveryLocked() {
-	wanted := h.listShown || h.lookups > 0
+	wanted := (h.listShown || h.lookups > 0) && !h.quitting
 	if wanted && h.stopDiscover == nil {
 		ctx, cancel := context.WithCancel(context.Background())
 		h.stopDiscover = cancel
@@ -770,6 +770,7 @@ func (h *helper) shutdown() {
 	s, last := h.sess, h.running
 	if h.stopDiscover != nil {
 		h.stopDiscover()
+		h.stopDiscover = nil
 	}
 	h.mu.Unlock()
 	if s != nil {

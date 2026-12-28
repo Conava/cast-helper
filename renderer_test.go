@@ -578,6 +578,7 @@ func TestMovingAMirrorToARendererKeepsIt(t *testing.T) {
 					isolate(t)
 					t.Setenv("DBUS_SYSTEM_BUS_ADDRESS", "unix:path=/nonexistent")
 					h := newHelper()
+					waitForSearches(t, h)
 					events := &testEvents{}
 					h.clients[newClient(events, nil)] = true
 					if listed {
