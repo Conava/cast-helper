@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"net"
 	"net/http"
 	"strings"
@@ -67,6 +68,88 @@ func TestAnItemThatLoadsIsntBeingConverted(t *testing.T) {
 	cast.did(t, "Play", 2)
 	if st := cast.status(); st["phase"] != "casting" || st["playerState"] != "BUFFERING" {
 		t.Errorf("the device has it, phase %v, %v", st["phase"], st["playerState"])
+	}
+}
+
+// The device takes seconds to answer the order before.
+func TestClientsHearOfASkipWhileTheDeviceIsBusy(t *testing.T) {
+	isolate(t)
+	f := newFakeRenderer(t, "TV", false)
+	h, c, events := castClient(t)
+	h.setFound(t.Context(), "upnp", []device{f.device()}, nil)
+	answer := make(chan struct{})
+	f.late["Play"] = answer
+	var items []commandItem
+	for i := range 4 {
+		items = append(items, commandItem{Path: song(t, fmt.Sprintf("%d.mp3", i)).Source})
+	}
+	h.handle(command{Cmd: "queue", Device: "dlna:TV", Items: items}, c)
+	eventually(t, "order", func() bool { return count(f.did(), "Play") == 1 })
+	for i, cmd := range []command{{Cmd: "next"}, {Cmd: "next"}, {Cmd: "previous"}, {Cmd: "jump", Index: 3}, {Cmd: "next"}} {
+		h.handle(cmd, c)
+		told := events.told()
+		if at, want := told[len(told)-1]["index"], []float64{1, 2, 1, 3, 3}[i]; at != want {
+			t.Errorf("after %d commands, clients are at %v, want %v", i+1, at, want)
+		}
+	}
+	f.set(func() { delete(f.late, "Play") })
+	close(answer)
+	eventually(t, "last song", func() bool { st := h.current().status(); return st["index"] == 3 && st["playerState"] == "PLAYING" })
+}
+
+func TestWhereTheWaitingCommandsLead(t *testing.T) {
+	step := func(n int) command { return command{Cmd: "step", Index: n} }
+	for name, c := range map[string]struct {
+		opts    queueOptions
+		doing   *command
+		waiting []command
+		want    int
+	}{
+		"nowhere":                    {waiting: []command{{Cmd: "pause"}}, want: 1},
+		"past the end":               {waiting: []command{step(9)}, want: 2},
+		"around":                     {opts: queueOptions{Repeat: "show"}, waiting: []command{step(2)}, want: 0},
+		"around once":                {opts: queueOptions{Repeat: "show", Times: 1}, waiting: []command{step(6)}, want: 2},
+		"around as asked before":     {waiting: []command{{Cmd: "repeat", Repeat: "show"}, step(2)}, want: 0},
+		"to a place that isn't":      {waiting: []command{{Cmd: "jump", Index: 3}}, want: 1},
+		"the one being carried out":  {doing: &command{Cmd: "jump", Index: 0}, waiting: []command{step(1)}, want: 1},
+		"not into a queue to come":   {waiting: []command{step(1), {Cmd: "edit", sources: asSources(linkA)}, {Cmd: "jump"}}, want: 2},
+		"on in a queue just changed": {doing: &command{Cmd: "edit", sources: asSources(linkA)}, waiting: []command{step(1)}, want: 2},
+	} {
+		m := newMediaSession(nil, device{upnp: &upnpDevice{}}, asSources("/a.mp3", "/b.mp3", "/c.mp3"), 1, c.opts)
+		m.doing, m.orders.waiting = c.doing, c.waiting
+		if st := m.status(); st["index"] != c.want {
+			t.Errorf("%s: %v, want %d", name, st["index"], c.want)
+		}
+		if m.index != 1 || m.opts != c.opts || m.showLeft != c.opts.Times {
+			t.Errorf("%s: carried out by looking", name)
+		}
+	}
+}
+
+func TestWhatIsShownOfAnItemToCome(t *testing.T) {
+	for name, c := range map[string]struct {
+		item         string
+		status       string
+		starting     bool
+		phase, state string
+		still        bool
+	}{
+		"a song":                     {item: "/b.mp3", status: "ready", phase: "casting", state: "BUFFERING"},
+		"a photo of a held show":     {item: "/b.jpg", status: "ready", phase: "casting", state: "BUFFERING", still: true},
+		"one that isn't prepared":    {item: "/b.mp3", status: "waiting", phase: "converting", state: "BUFFERING"},
+		"one that can't be played":   {item: "/b.mp3", status: "failed", phase: "casting", state: "IDLE"},
+		"one before the cast begins": {item: "/b.mp3", status: "waiting", starting: true, phase: "starting"},
+	} {
+		m := newMediaSession(nil, device{upnp: &upnpDevice{}}, asSources("/a.mp3", c.item), 0, queueOptions{})
+		m.items[1].status, m.paused, m.loaded = c.status, true, m.items[0]
+		if !c.starting {
+			m.phase, m.st = "casting", playerStatus{PlayerState: "PAUSED", CurrentTime: 40, Duration: 100, at: time.Now()}
+		}
+		m.control(command{Cmd: "next"})
+		st := m.status()
+		if st["phase"] != c.phase || st["playerState"] != c.state || st["paused"] != c.still || st["position"] != 0.0 || st["duration"] != 0.0 {
+			t.Errorf("%s: %v", name, st)
+		}
 	}
 }
 

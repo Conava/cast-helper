@@ -195,7 +195,7 @@ func TestThePhotoTimerWaitsForThePhoto(t *testing.T) {
 	cast.playing(t, 0)
 	release := cast.holdBack(3)
 	cast.control(command{Cmd: "jump", Index: 3})
-	cast.wait(t, "converting", func(st map[string]any) bool { return st["phase"] == "converting" })
+	cast.converting(t)
 	for _, c := range []string{"slideshow", "pause", "resume"} {
 		cast.control(command{Cmd: c, Interval: 1})
 	}
@@ -435,7 +435,7 @@ func TestTheStateWhileTheNextItemIsPrepared(t *testing.T) {
 	cast.at(t, 70)
 	release := cast.holdBack(3)
 	cast.control(command{Cmd: "jump", Index: 3})
-	cast.wait(t, "converting", func(st map[string]any) bool { return st["phase"] == "converting" })
+	cast.converting(t)
 	cast.polled(t, 1)
 	cast.events.mu.Lock()
 	seen := cast.events.b.Len()
@@ -793,7 +793,7 @@ func TestTheFilesOfWhatPlaysStay(t *testing.T) {
 	there(true, true)
 	release := cast.holdBack(4)
 	cast.control(command{Cmd: "jump", Index: 4})
-	cast.wait(t, "converting", func(st map[string]any) bool { return st["phase"] == "converting" })
+	cast.converting(t)
 	cast.polled(t, 1)
 	there(true, true)
 	release()

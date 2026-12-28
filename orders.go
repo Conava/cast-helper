@@ -130,6 +130,12 @@ func (o *orders) starts(kinds ...string) bool {
 	return len(o.waiting) > 0 && ofKind(kinds)(o.waiting[0])
 }
 
+func (o *orders) list() []command {
+	o.mu.Lock()
+	defer o.mu.Unlock()
+	return slices.Clone(o.waiting)
+}
+
 func (o *orders) take() (c command, ok bool) {
 	o.mu.Lock()
 	defer o.mu.Unlock()

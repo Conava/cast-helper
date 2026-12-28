@@ -309,6 +309,7 @@ func TestMovingAYouTubeVideoAgain(t *testing.T) {
 		t.Errorf("goes on at %v", at)
 	}
 }
+
 func TestAPauseWhileAFailedItemIsShown(t *testing.T) {
 	isolate(t)
 	for name, first := range map[string]string{"which can't be prepared": "/nonexistent/a.mp4", "which doesn't load": linkA} {

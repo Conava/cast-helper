@@ -195,12 +195,24 @@ func (m *mediaSession) deviceID() string { return m.dev.ID }
 func (m *mediaSession) status() map[string]any {
 	m.mu.Lock()
 	defer m.mu.Unlock()
-	cur, st := m.items[m.index], m.st
-	if cur != m.loaded { // the device may still play the one before
+	index := m.leadsTo()
+	cur, st, phase, paused := m.items[index], m.st, m.phase, m.paused
+	coming := index != m.index
+	if coming {
+		paused = paused && cur.photo() // a song plays then
+		switch {
+		case phase == "starting":
+		case cur.status == "ready" || cur.status == "failed":
+			phase = "casting"
+		default:
+			phase = "converting"
+		}
+	}
+	if coming || cur != m.loaded { // the device may still play the one before
 		st = playerStatus{PlayerState: st.PlayerState, CurrentTime: m.startOf(cur)}
 		switch {
-		case m.dev.upnp != nil: // says it already
-		case m.phase == "starting" || m.phase == "authorizing":
+		case m.dev.upnp != nil && !coming: // says it already
+		case phase == "starting" || phase == "authorizing":
 		case cur.status == "failed":
 			st.PlayerState = "IDLE"
 		default:
@@ -234,15 +246,43 @@ func (m *mediaSession) status() map[string]any {
 		queue[i] = q
 	}
 	interval := m.opts.Interval
-	if m.paused {
+	if paused {
 		interval = 0
 	}
-	return map[string]any{"kind": "media", "device": m.dev.ID, "name": m.dev.Name, "phase": m.phase, "since": m.since.Unix(),
+	return map[string]any{"kind": "media", "device": m.dev.ID, "name": m.dev.Name, "phase": phase, "since": m.since.Unix(),
 		"title": title, "progress": cur.progress, "playerState": st.PlayerState, "position": st.CurrentTime,
 		"positionAt": at, "duration": st.Duration, "rate": max(st.Rate, 1),
 		"subtitles": cur.media.subURL != "", "subtitlesOn": m.subsOn, "volume": m.volume, "canVolume": m.canVolume,
-		"queue": queue, "index": m.index, "interval": interval, "paused": m.paused,
+		"queue": queue, "index": index, "interval": interval, "paused": paused,
 		"loop": m.wraps(), "repeat": m.opts.Repeat, "times": m.opts.Times}
+}
+
+// leadsTo is the item that the commands waiting for a renderer lead to. That can
+// take seconds to answer the one before. Called with mu held.
+func (m *mediaSession) leadsTo() int {
+	if m.dev.upnp == nil {
+		return m.index
+	}
+	waiting := m.orders.list()
+	if m.doing != nil && m.doing.Cmd != "edit" { // which has changed the queue by now
+		waiting = append([]command{*m.doing}, waiting...)
+	}
+	at := m.place()
+	for _, c := range waiting {
+		switch c.Cmd {
+		case "step":
+			at.walk(c.Index)
+		case "jump":
+			if c.Index >= 0 && c.Index < at.items {
+				at.index = c.Index
+			}
+		case "repeat":
+			at.repeat, at.times, at.left = c.Repeat, max(c.Times, 0), max(c.Times, 0)
+		case "edit":
+			return at.index
+		}
+	}
+	return at.index
 }
 
 // position is where the current item is now.
@@ -1262,26 +1302,69 @@ func (m *mediaSession) hasLinks() bool {
 	return false
 }
 
-// wraps says whether the show starts over after its last item. Called with mu held.
-func (m *mediaSession) wraps() bool {
-	return m.opts.Repeat == "show" && (m.opts.Times == 0 || m.showLeft > 0)
+// place is where a show is, to find out where commands lead.
+type place struct {
+	index, items int
+	repeat       string
+	times, left  int // of the show
 }
 
-// stepTo is the item delta away from the current one, wrapping around while
-// the show repeats, or -1 at an end. Going past the last item uses up a
-// repeat. Called with mu held.
-func (m *mediaSession) stepTo(delta int) int {
-	i, n := m.index+delta, len(m.items)
-	if i >= 0 && i < n {
-		return i
+// place is called with mu held.
+func (m *mediaSession) place() place {
+	return place{m.index, len(m.items), m.opts.Repeat, m.opts.Times, m.showLeft}
+}
+
+// wraps says whether the show starts over after its last item.
+func (p *place) wraps() bool { return p.repeat == "show" && (p.times == 0 || p.left > 0) }
+
+// step goes to the item delta away, wrapping around while the show repeats. Going
+// past the last item uses up a repeat. At an end it stays and reports false.
+func (p *place) step(delta int) bool {
+	i, n := p.index+delta, p.items
+	if i < 0 || i >= n {
+		if !p.wraps() {
+			return false
+		}
+		if delta > 0 && p.times > 0 {
+			p.left--
+		}
+		i = (i%n + n) % n
 	}
-	if !m.wraps() {
+	p.index = i
+	return true
+}
+
+// walk goes delta items on one by one, as far as there are any. It reports whether
+// it got anywhere.
+func (p *place) walk(delta int) (moved bool) {
+	one := 1
+	if delta < 0 {
+		one, delta = -1, -delta
+	}
+	for range delta {
+		if !p.step(one) {
+			break
+		}
+		moved = true
+	}
+	return moved
+}
+
+// wraps is called with mu held.
+func (m *mediaSession) wraps() bool {
+	p := m.place()
+	return p.wraps()
+}
+
+// stepTo is the item delta away from the current one, or -1 at an end. Called with
+// mu held.
+func (m *mediaSession) stepTo(delta int) int {
+	p := m.place()
+	if !p.step(delta) {
 		return -1
 	}
-	if delta > 0 && m.opts.Times > 0 {
-		m.showLeft--
-	}
-	return (i%n + n) % n
+	m.showLeft = p.left
+	return p.index
 }
 
 // showing makes the item at i the current one, which is all of a command that

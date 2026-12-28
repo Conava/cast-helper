@@ -443,7 +443,7 @@ func TestAGapWhileTheFirstSongIsPrepared(t *testing.T) {
 	defer srv.Close()
 	f := newFakeRenderer(t, "Study", false)
 	cast := castTo(t, f, queueOptions{}, 0, queueSource{Source: srv.URL + "/a"})
-	cast.wait(t, "converting", func(st map[string]any) bool { return st["phase"] == "converting" })
+	cast.converting(t)
 	f.set(func() { f.hang["GetTransportInfo"] = 2 * startMisses })
 	cast.wait(t, "end of the gap", func(map[string]any) bool { return f.has(func() bool { return f.hang["GetTransportInfo"] == 0 }) })
 	close(answer)

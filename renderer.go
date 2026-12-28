@@ -1414,25 +1414,14 @@ func (l *rendererLoop) newItem() {
 
 // step goes delta items on, as far as there are any.
 func (l *rendererLoop) step(delta int) {
-	m := l.m
-	one := 1
-	if delta < 0 {
-		one, delta = -1, -delta
-	}
-	m.mu.Lock()
-	from, to := m.index, -1
-	for range delta {
-		i := m.stepTo(one)
-		if i < 0 {
-			break
-		}
-		m.index, to = i, i
-	}
-	m.index = from
-	m.mu.Unlock()
-	if to >= 0 {
+	l.m.mu.Lock()
+	to := l.m.place()
+	moved := to.walk(delta)
+	l.m.showLeft = to.left
+	l.m.mu.Unlock()
+	if moved {
 		l.newItem()
-		l.show(to)
+		l.show(to.index)
 	}
 }
 

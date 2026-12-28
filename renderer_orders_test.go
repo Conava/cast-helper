@@ -294,7 +294,7 @@ func TestAPauseWhileTheNextSongIsPrepared(t *testing.T) {
 			cast.playing(t, 0)
 			release := cast.holdBack(3)
 			cast.control(command{Cmd: "jump", Index: 3})
-			cast.wait(t, "converting", func(st map[string]any) bool { return st["phase"] == "converting" })
+			cast.converting(t)
 			f.set(func() { f.state, f.next, f.refuses["Pause"] = state, "", "701" })
 			cast.polled(t, 2)
 			if state == "STOPPED" {
@@ -327,7 +327,7 @@ func TestAMissedPauseIsForItsSong(t *testing.T) {
 	cast.control(command{Cmd: "pause"})
 	cast.missed(t)
 	cast.control(command{Cmd: "next"})
-	cast.wait(t, "skip", func(st map[string]any) bool { return st["index"] == 1 })
+	cast.shows(t, 1)
 	f.set(func() { f.hangup = false })
 	cast.playing(t, 1)
 	cast.polled(t, 3)
@@ -589,7 +589,7 @@ func TestTheDeviceNeedsntFetchWhileTheNextItemIsPrepared(t *testing.T) {
 	cast.playing(t, 0)
 	release := cast.holdBack(1)
 	cast.control(command{Cmd: "next"})
-	cast.wait(t, "converting", func(st map[string]any) bool { return st["phase"] == "converting" })
+	cast.converting(t)
 	time.Sleep(2 * unreachableAfter)
 	select {
 	case <-cast.ended:

@@ -367,13 +367,18 @@ func (h *helper) handle(c command, from *client) {
 			c.sources = queueSources(c.Items)
 		}
 		h.mu.Lock() // or a move could leave it behind
+		slow := false
 		switch s := h.sess.(type) {
 		case *pendingSession:
 			s.keepLocked(c)
 		case *mediaSession:
 			s.control(c)
+			slow = s.dev.upnp != nil
 		}
 		h.mu.Unlock()
+		if slow {
+			h.emitState() // where it leads to, before the device has followed
+		}
 	case "stop":
 		h.stop()
 	case "volume":
