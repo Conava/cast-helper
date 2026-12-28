@@ -549,6 +549,24 @@ func TestASongIsPreparedAnewAfterItsFilesAreGone(t *testing.T) {
 	}
 }
 
+func TestTheLogOfOrders(t *testing.T) {
+	f := newFakeRenderer(t, "TV", false)
+	f.refuses["Stop"] = "701"
+	dev := f.device()
+	m := newMediaSession(nil, dev, asSources(linkA), 0, queueOptions{})
+	l := &rendererLoop{m: m, r: newRenderer(dev.upnp)}
+	logged := captureLog(t)
+	debug.Store(true)
+	defer debug.Store(false)
+	l.do("Seek", "Unit", "REL_TIME", "Target", "0:00:40")
+	l.do("Stop")
+	for _, want := range []string{"renderer: Seek 0:00:40\n", "renderer: Stop: "} {
+		if !strings.Contains(logged.String(), want) {
+			t.Errorf("no %q in %q", want, logged)
+		}
+	}
+}
+
 // A gone device is found out by its first song, not by every question before it.
 func TestADeviceThatIsGoneAtTheStart(t *testing.T) {
 	f := newFakeRenderer(t, "Study", false)

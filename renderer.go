@@ -599,6 +599,9 @@ func (l *rendererLoop) do(action string, args ...string) error {
 	about := ""
 	if len(args) > 1 {
 		about = args[1]
+		if action == "Seek" {
+			about = args[3]
+		}
 		if isLink(about) {
 			about = path.Base(about)
 		}
@@ -606,8 +609,8 @@ func (l *rendererLoop) do(action string, args ...string) error {
 	_, err := l.r.transport(l.m.ctx, action, args...)
 	if err == nil {
 		debugf("renderer: %s %s", action, about)
-	} else {
-		debugf("renderer: %s: %v", about, err)
+	} else { // it names the action
+		debugf("renderer: %v %s", err, about)
 	}
 	if !stillBusy(err) {
 		l.answered(err)
