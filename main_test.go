@@ -382,9 +382,11 @@ func TestAMovedCastThatWaitsShowsItsQueue(t *testing.T) {
 		s        activeSession
 		to, name string
 	}{{m, "tv2", "Bedroom"}, {m, "unknown", ""}, {mirror, "tv2", "Bedroom"}} {
+		h.mu.Lock() // the cast of the last case can still be waiting
 		h.sess = c.s
 		h.running = &runningCast{c.s, owner{}, make(chan struct{})} // it takes its time to end
 		h.quitting = false
+		h.mu.Unlock()
 		m.told.Store(false)
 		h.move(c.to, nil)
 		st := h.stateEvent()["session"].(map[string]any)
