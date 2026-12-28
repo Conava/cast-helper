@@ -7,7 +7,10 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"runtime"
+	"strconv"
 	"strings"
+	"syscall"
 	"testing"
 	"time"
 )
@@ -21,7 +24,36 @@ func TestMain(m *testing.M) {
 		main()
 		os.Exit(0)
 	}
-	os.Exit(m.Run())
+	if os.Getenv("CAST_TEST_REGISTRY") == "" {
+		restartWithOwnRegistry()
+	}
+	code := m.Run()
+	if os.Getenv("CAST_TEST_REGISTRY") == strconv.Itoa(os.Getpid()) { // not a child of a test
+		os.RemoveAll(filepath.Dir(os.Getenv("GST_REGISTRY")))
+	}
+	os.Exit(code)
+}
+
+// restartWithOwnRegistry keeps the tests away from GStreamer's registry file,
+// which all apps of the user share. GStreamer reads the variable when it starts,
+// so the process starts over with it. A copy saves scanning every plugin.
+func restartWithOwnRegistry() {
+	dir, err := os.MkdirTemp("", "cast-test-registry-")
+	if err != nil {
+		panic(err)
+	}
+	file := filepath.Join(dir, "registry.bin")
+	if cache, err := os.UserCacheDir(); err == nil {
+		arch := map[string]string{"amd64": "x86_64", "arm64": "aarch64"}[runtime.GOARCH]
+		if b, err := os.ReadFile(filepath.Join(cache, "gstreamer-1.0", "registry."+arch+".bin")); err == nil {
+			os.WriteFile(file, b, 0o600)
+		}
+	}
+	self, err := os.Executable()
+	if err == nil {
+		err = syscall.Exec(self, os.Args, append(os.Environ(), "GST_REGISTRY="+file, "CAST_TEST_REGISTRY="+strconv.Itoa(os.Getpid())))
+	}
+	panic(err)
 }
 
 func TestTwoClientsShareOneServer(t *testing.T) {
