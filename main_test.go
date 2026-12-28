@@ -678,12 +678,12 @@ func TestAMoveThatWaitsForAirPlayCanBeOvertaken(t *testing.T) {
 		want  string
 		codes []string
 	}{
-		"not overtaken":              {mirror, nil, true, "airplay:x", nil},
+		"not overtaken":              {mirror, nil, true, "dlna:x", nil},
 		"not overtaken, not found":   {mirror, nil, false, "tv", []string{"launchRefused"}},
-		"of one that only starts":    {pending, nil, true, "airplay:x", nil},
+		"of one that only starts":    {pending, nil, true, "dlna:x", nil},
 		"by a move":                  {mirror, []command{move("b")}, true, "b", nil},
 		"by a move, not found":       {mirror, []command{move("b")}, false, "b", nil},
-		"by a move that waits too":   {mirror, []command{move("dlna:y"), move("dlna:x")}, true, "airplay:x", nil},
+		"by a move that waits too":   {mirror, []command{move("dlna:y"), move("dlna:x")}, true, "dlna:x", nil},
 		"by staying":                 {mirror, []command{move("tv")}, true, "tv", nil},
 		"by a stop":                  {pending, []command{{Cmd: "stop"}}, false, "", nil},
 		"by a stop of one that runs": {mirror, []command{{Cmd: "stop"}}, false, "tv", nil}, // it still ends

@@ -568,10 +568,10 @@ func TestCastingToAFoundRenderer(t *testing.T) {
 	events.has(t, `"event":"state"`)
 	io.WriteString(out, `{"cmd":"discover","on":true}`+"\n")
 	events.has(t, `"devices":[{"id":"dlna:Study","name":"Study","model":"Receiver 1","protocol":"dlna","protocols":["dlna"]}]`)
-	io.WriteString(out, `{"cmd":"discover","on":false}`+"\n")
-
+	h.alone("dlna:Study")
 	io.WriteString(out, `{"cmd":"start","device":"dlna:Study"}`+"\n")
 	events.has(t, `"code":"launchRefused"`)
+	io.WriteString(out, `{"cmd":"discover","on":false}`+"\n")
 	eventually(t, "the slot is free", func() bool { h.mu.Lock(); defer h.mu.Unlock(); return h.sess == nil })
 	io.WriteString(out, fmt.Sprintf(`{"cmd":"play","device":"dlna:Study","path":%q}`+"\n", song(t, "a.mp3").Source))
 	events.has(t, `"playerState":"PLAYING"`)
@@ -636,6 +636,9 @@ func TestMovingAMirrorToARendererKeepsIt(t *testing.T) {
 						events := &testEvents{}
 						h.clients[newClient(events, nil)] = true
 						s := h.current()
+						if listed {
+							h.alone(id)
+						}
 						h.move(id, nil)
 						if !c.kept {
 							if h.current() == s || len(events.errors()) > 0 {

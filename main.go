@@ -44,7 +44,8 @@ type device struct {
 	Speakers    int      `json:"speakers,omitempty"` // 9: in a Sonos group
 
 	upnp *upnpDevice // DLNA renderers and Sonos speakers
-	twin string      // the id of a TV with AirPlay and DLNA by its other half
+	also []string    // the ids of its other entries, such as DLNA for a TV with AirPlay
+	seen time.Time   // when it was first listed
 }
 
 func (d device) has(protocol string) bool { return slices.Contains(d.Protocols, protocol) }
@@ -193,7 +194,7 @@ type helper struct {
 	mu           sync.Mutex
 	devices      map[string]device
 	found        map[string][]device // the parts of devices, by how they were found
-	twins        map[string]device   // by AirPlay id: the TV's name, and its id as a renderer
+	pairs        []tvPair            // the newest at the end
 	noCast       []string
 	stopDiscover context.CancelFunc
 	searchAgain  chan struct{}  // makes the search for renderers ask again at once
@@ -217,7 +218,7 @@ type owner struct {
 }
 
 func newHelper() *helper {
-	return &helper{clients: map[*client]bool{}, devices: map[string]device{}, twins: map[string]device{}, lookupSteps: 30, idle: make(chan struct{}, 1)}
+	return &helper{clients: map[*client]bool{}, devices: map[string]device{}, lookupSteps: 30, idle: make(chan struct{}, 1)}
 }
 
 func main() {
@@ -549,7 +550,7 @@ func (h *helper) updateDiscoveryLocked() {
 // (the Control Center tile starts a cast without showing the list). With only
 // one half of a TV known that doesn't suit the cast, it waits for the other.
 func (h *helper) lookup(id string, suits func(device) bool) (device, bool) {
-	enough := func(d device) bool { return !d.isHalf() || suits(d) }
+	enough := func(d device) bool { return !h.mayGrow(d) || suits(d) }
 	h.mu.Lock()
 	d, ok := byID(h.devices, id)
 	if ok && enough(d) {
@@ -584,6 +585,12 @@ func (h *helper) lookup(id string, suits func(device) bool) (device, bool) {
 		}
 	}
 	return d, ok
+}
+
+// mayGrow says whether waiting for the other half of a device is worth it. One
+// that was listed for as long as a lookup takes has none.
+func (h *helper) mayGrow(d device) bool {
+	return d.isHalf() && (len(d.also) > 0 || time.Since(d.seen) < time.Duration(h.lookupSteps)*200*time.Millisecond)
 }
 
 // isHalf says whether AirPlay or DLNA may still be found on the same TV.
@@ -685,9 +692,6 @@ func (h *helper) start(id string, from *client, create func(device) activeSessio
 	h.turn++
 	if from != nil {
 		h.owner = from.owner
-	}
-	if d, ok := byID(h.devices, id); ok {
-		id = d.ID
 	}
 	p := h.reserveLocked(id, create)
 	h.mu.Unlock()
@@ -794,11 +798,8 @@ func (h *helper) move(id string, from *client) {
 func (h *helper) moveAndUnlock(id string, from *client) {
 	s := h.sess
 	to, known := byID(h.devices, id)
-	if known {
-		id = to.ID
-	}
 	m, ok := s.(movable)
-	if !ok || s.deviceID() == id || toldToStop(s) || h.quitting {
+	if !ok || s.deviceID() == id || to.goesBy(s.deviceID()) || toldToStop(s) || h.quitting {
 		h.mu.Unlock()
 		return
 	}
@@ -813,7 +814,7 @@ func (h *helper) moveAndUnlock(id string, from *client) {
 	if _, refused := moved.(*refusedMirror); refused {
 		turn := h.turn
 		h.mu.Unlock()
-		if !known && renderer || to.twin != "" {
+		if !known && renderer || known && h.mayGrow(to) {
 			go h.moveOverAirplay(id, from, create, turn)
 			return
 		}
@@ -837,13 +838,22 @@ func (h *helper) moveAndUnlock(id string, from *client) {
 // moveOverAirplay moves a mirroring cast to a renderer that may have AirPlay,
 // which no search has found yet. The cast goes on until then.
 func (h *helper) moveOverAirplay(id string, from *client, create func(device) activeSession, turn int) {
+	h.mu.Lock()
+	h.lookups++ // until the move has begun, so that it doesn't search again
+	h.mu.Unlock()
+	defer func() {
+		h.mu.Lock()
+		h.lookups--
+		h.updateDiscoveryLocked()
+		h.mu.Unlock()
+	}()
 	d, found := h.lookup(id, suited(create))
 	h.mu.Lock()
 	switch {
 	case h.turn != turn || h.sess == nil: // it no longer counts
 		h.mu.Unlock()
 	case found && d.has("airplay"):
-		h.moveAndUnlock(d.ID, from)
+		h.moveAndUnlock(id, from) // clients wait for the id they sent
 	default:
 		h.mu.Unlock()
 		h.emitError("launchRefused", errNoMirror)
