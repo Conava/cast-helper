@@ -690,8 +690,8 @@ func (f *fakeRenderer) playsAt(pos float64) bool {
 }
 
 func TestPlayableTypes(t *testing.T) {
-	got := playableTypes("http-get:*:audio/mpeg:*, http-get:*:AUDIO/X-FLAC;rate=1:*,rtsp:*:audio/ogg:*,http-get:*:audio/mpeg:DLNA,junk,http-get:*:\"><x>:*,http-get:*:video/*:*")
-	if want := []string{"audio/mpeg", "audio/x-flac", "video/*"}; !slices.Equal(got, want) {
+	got := playableTypes("http-get:*:audio/mpeg:*, http-get:*:AUDIO/X-FLAC;rate=1:*,rtsp:*:audio/ogg:*,http-get:*:audio/mpeg:DLNA,junk,http-get:*:\"><x>:*,http-get:*:video/*:*,http-get:*:a\n12:00:00 forged/*:*,http-get:*:a\nforged/*:*,http-get:*:*:*")
+	if want := []string{"audio/mpeg", "audio/x-flac", "video/*", "*"}; !slices.Equal(got, want) {
 		t.Errorf("got %v, want %v", got, want)
 	}
 }
