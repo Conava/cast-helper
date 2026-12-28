@@ -74,6 +74,7 @@ var (
 	gstFeatureSetRank  func(feature uintptr, rank uint32)
 	gstFeatureListFree func(list *featureList)
 	gstObjectRef       func(obj uintptr) uintptr
+	gstCoreErrors      func() uint32
 )
 
 const (
@@ -124,7 +125,7 @@ var loadGst = loadOnce(func() error {
 			"gst_update_registry":                   &gstUpdateRegistry,
 			"gst_element_factory_list_get_elements": &gstFactoryList, "gst_element_factory_get_metadata": &gstFactoryMetadata,
 			"gst_plugin_feature_get_rank": &gstFeatureGetRank, "gst_plugin_feature_set_rank": &gstFeatureSetRank,
-			"gst_plugin_feature_list_free": &gstFeatureListFree, "gst_object_ref": &gstObjectRef,
+			"gst_plugin_feature_list_free": &gstFeatureListFree, "gst_object_ref": &gstObjectRef, "gst_core_error_quark": &gstCoreErrors,
 			"gst_element_factory_find": &gstElementFactoryFind, "gst_element_factory_make": &gstElementFactoryMake,
 			"gst_plugin_feature_get_plugin": &gstFeatureGetPlugin, "gst_plugin_get_version": &gstPluginGetVersion,
 			"gst_element_get_factory": &gstElementGetFactory, "gst_plugin_get_name": &gstPluginGetName,
@@ -405,7 +406,16 @@ func (p *gstPipeline) watchScreen() {
 }
 
 // errorMessage is the text of an error message from the bus, in one line.
-func errorMessage(msg uintptr) string {
+func errorMessage(msg uintptr) string { return errorOf(msg).Error() }
+
+// noPluginError is the failure of a pipeline that a plugin is missing for, such
+// as a decoder. Its text is translated, so it can't be told by that.
+type noPluginError string
+
+func (e noPluginError) Error() string { return string(e) }
+
+func errorOf(msg uintptr) error {
+	const missingPlugin = 12
 	var gerr *gError
 	var debug *byte
 	gstMessageParseError(msg, unsafe.Pointer(&gerr), unsafe.Pointer(&debug))
@@ -413,7 +423,11 @@ func errorMessage(msg uintptr) string {
 	if gerr != nil {
 		defer gstErrorFree(gerr)
 	}
-	return addReason(gerrorMessage(gerr), goString(debug))
+	text := addReason(gerrorMessage(gerr), goString(debug))
+	if gerr != nil && gerr.domain == gstCoreErrors() && gerr.code == missingPlugin {
+		return noPluginError(text)
+	}
+	return errors.New(text)
 }
 
 // addReason completes messages like "Internal data stream error." with the

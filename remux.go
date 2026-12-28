@@ -364,7 +364,7 @@ func runGst(ctx context.Context, desc string, props map[string]map[string]string
 		if gstMessageGetStructure(msg) == 0 {
 			return nil // EOS
 		}
-		return errors.New(errorMessage(msg))
+		return errorOf(msg)
 	}
 	return ctx.Err()
 }

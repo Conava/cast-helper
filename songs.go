@@ -1,6 +1,7 @@
 package main
 
 import (
+	"cmp"
 	"context"
 	"encoding/binary"
 	"errors"
@@ -9,6 +10,7 @@ import (
 	"net/http"
 	"os"
 	"path"
+	"path/filepath"
 	"slices"
 	"strings"
 	"syscall"
@@ -46,7 +48,12 @@ const (
 	errTooLarge = linkProblem("the song is too large to download")
 )
 
-var maxDownload float64 = 500 << 20 // of a link
+// Tests change these too.
+var (
+	maxDownload float64 = 500 << 20 // of a link
+	sizeSlack   float64 = 1 << 30   // that a converted song may be off its planned size
+	sizeCheck           = time.Second
+)
 
 // pickFormat finds what to convert a song of that length to, within the free space.
 func (r *renderer) pickFormat(seconds, free float64) (f songFormat, name string, err error) {
@@ -72,7 +79,7 @@ func (r *renderer) pickFormat(seconds, free float64) (f songFormat, name string,
 	return songFormat{}, "", err
 }
 
-func freeSpace(dir string) float64 {
+var freeSpace = func(dir string) float64 {
 	var st syscall.Statfs_t
 	if syscall.Statfs(dir, &st) != nil {
 		return 0
@@ -107,26 +114,88 @@ func (m *mediaSession) convertSong(ctx context.Context, it *queueItem, file stri
 	if err != nil {
 		return "", "", err
 	}
-	f, name, err := m.renderer.pickFormat(probeSound(file).seconds, freeSpace(dir))
+	seconds := probeSound(file).seconds
+	f, name, err := m.renderer.pickFormat(seconds, freeSpace(dir))
 	if err != nil {
 		return "", "", fmt.Errorf("%s: %w", m.dev.Name, err)
 	}
 	element, _, _ := strings.Cut(f.encoder, " ")
+	const good = "gst-plugins-good"
 	if !hasElement(element) {
-		return "", "", &missingError{feature: "convert", missing: []string{"gst-plugins-good"}}
+		rescan()
+	}
+	if !hasElement(element) || faked(good) {
+		return "", "", &missingError{feature: "convert", missing: []string{good}}
 	}
 	out, err = newCacheFile("song" + f.ext)
 	if err != nil {
 		return "", "", err
 	}
 	it.files = append(it.files, out)
-	err = runGst(ctx, "filesrc name=src ! decodebin ! audioconvert ! audioresample ! "+
-		"audio/x-raw,format=S16LE,channels=[1,2],rate={44100,48000} ! "+f.encoder+" ! filesink name=sink",
-		map[string]map[string]string{"src": {"location": file}, "sink": {"location": out}}, m.setItemProgress(it))
+	limit := 2*cmp.Or(seconds, longSong)*f.rate + sizeSlack
+	convert := func() error {
+		ctx, stop := guardSize(ctx, out, limit)
+		defer stop()
+		err := runGst(ctx, "filesrc name=src ! decodebin ! audioconvert ! audioresample ! "+
+			"audio/x-raw,format=S16LE,channels=[1,2],rate={44100,48000} ! "+f.encoder+" ! filesink name=sink",
+			map[string]map[string]string{"src": {"location": file}, "sink": {"location": out}}, m.setItemProgress(it))
+		if sizeOf(out) > limit {
+			return errTooLong
+		}
+		if ctx.Err() != nil && err != nil {
+			return context.Cause(ctx)
+		}
+		return err
+	}
+	err = convert()
+	var noPlugin noPluginError
+	if errors.As(err, &noPlugin) && !hasElement("avenc_aac") {
+		if err = needPackage("convert", "gst-libav"); err == nil { // installed meanwhile
+			err = convert()
+		}
+	}
 	if err != nil {
 		os.Remove(out)
 	}
 	return out, name, err
+}
+
+var (
+	errTooLong = errors.New("the song is much longer than it says")
+	errNoSpace = errors.New("there is too little free space to go on converting the song")
+)
+
+func sizeOf(file string) float64 {
+	st, err := os.Stat(file)
+	if err != nil {
+		return 0
+	}
+	return float64(st.Size())
+}
+
+// guardSize ends the context once a file grows over the limit or fills the disk.
+// A small song can state a length of seconds and go on for days.
+func guardSize(ctx context.Context, file string, limit float64) (guarded context.Context, stop func()) {
+	guarded, cancel := context.WithCancelCause(ctx)
+	tick, done := time.NewTicker(sizeCheck), make(chan struct{})
+	go func() {
+		defer close(done)
+		defer tick.Stop()
+		for {
+			select {
+			case <-guarded.Done():
+				return
+			case <-tick.C:
+				if sizeOf(file) > limit {
+					cancel(errTooLong)
+				}
+				if freeSpace(filepath.Dir(file)) < spaceKept {
+					cancel(errNoSpace)
+				}
+			}
+		}
+	}()
+	return guarded, func() { cancel(nil); <-done }
 }
 
 // download fetches a song that can't be passed on as it is.
