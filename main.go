@@ -10,6 +10,7 @@ package main
 
 import (
 	"bufio"
+	"bytes"
 	"cmp"
 	"context"
 	"encoding/json"
@@ -191,6 +192,7 @@ type helper struct {
 	// Held from taking a state snapshot until every client has it, so that an
 	// older one can't arrive last. Taken before mu.
 	stateMu sync.Mutex
+	sent    []byte // the last one, guarded by stateMu
 
 	mu           sync.Mutex
 	devices      map[string]device
@@ -282,6 +284,7 @@ func (h *helper) serveClient(c *client, r io.Reader) {
 	h.clients[c] = true
 	h.cmu.Unlock()
 	c.send(h.stateEvent())
+	h.sent = nil // the others may not have this one yet
 	h.stateMu.Unlock()
 	sc := bufio.NewScanner(r)
 	sc.Buffer(make([]byte, 64<<10), maxCommand)
@@ -469,11 +472,20 @@ func need(feature string) error {
 	return err
 }
 
-// emitState pushes the full state; clients keep no state of their own.
+// emitState pushes the full state when it changed; clients keep no state of their
+// own.
 func (h *helper) emitState() {
 	h.stateMu.Lock()
 	defer h.stateMu.Unlock()
-	h.emit(h.stateEvent())
+	state, err := json.Marshal(h.stateEvent())
+	if err != nil {
+		log.Printf("encode state: %v", err)
+		return
+	}
+	if !bytes.Equal(state, h.sent) {
+		h.sent = state
+		h.emit(json.RawMessage(state))
+	}
 }
 
 func (h *helper) stateEvent() map[string]any {

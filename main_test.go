@@ -930,6 +930,34 @@ func TestAMoveTakesWhatIsHeldForAnItem(t *testing.T) {
 	}
 }
 
+func TestAStateIsSentOnce(t *testing.T) {
+	h, events := newHelper(), &testEvents{}
+	h.clients[newClient(events, nil)] = true
+	states := func(e *testEvents) int { return len(e.told()) }
+	h.emitState()
+	h.emitState()
+	if n := states(events); n != 1 {
+		t.Errorf("sent %d times", n)
+	}
+	setName := func(name string) { h.mu.Lock(); h.noCast = []string{name}; h.mu.Unlock() }
+
+	// A new client gets it, and what it was told is no reason to keep a change
+	// from it: here one that is over before the others heard of it.
+	setName("TV")
+	in, out := io.Pipe()
+	defer out.Close()
+	late := &testEvents{}
+	go h.serveClient(newClient(late, nil), in)
+	eventually(t, "state for the new client", func() bool { return states(late) == 1 })
+	h.mu.Lock()
+	h.noCast = nil
+	h.mu.Unlock()
+	h.emitState()
+	if n := states(late); n != 2 {
+		t.Errorf("the new client got %d states, want the one that counts now as well", n)
+	}
+}
+
 // slowDisk is a cast whose files can only be removed later.
 type slowDisk struct {
 	activeSession
