@@ -35,7 +35,7 @@ func readGroup(ctx context.Context, d *upnpDevice, known *sonosGroup) *sonosGrou
 			return group
 		}
 	} else if !refused(err) {
-		debugf("renderers: groups of %s: %v", d.host, err)
+		debugf("renderers: groups of %s: %.*v", d.host, maxLogged, err)
 		return known
 	}
 	debugf("renderers: groups of %s: %.*v", d.host, maxLogged, err)
@@ -51,9 +51,10 @@ func groupByTrack(ctx context.Context, d *upnpDevice, known *sonosGroup) *sonosG
 		return known
 	case strings.HasPrefix(strings.TrimSpace(answer["TrackURI"]), "x-rincon:"):
 		return &sonosGroup{guess: true}
-	case known != nil && !known.guess:
+	case known != nil && !known.guess && (known.coordinator == d.id || known.coordinator == ""):
 		return known
 	}
+	// On its own, also when it followed another speaker before.
 	return &sonosGroup{coordinator: d.id, name: d.name, guess: true}
 }
 
@@ -81,9 +82,12 @@ func parseGroup(data []byte, id string) (*sonosGroup, error) {
 		return nil, errors.New("no groups in the answer")
 	}
 	for _, z := range groups {
+		if !plainID.MatchString(z.Coordinator) {
+			continue
+		}
 		g := &sonosGroup{coordinator: z.Coordinator}
 		var names []string
-		member := false
+		member, led := false, false
 		for _, m := range z.Members {
 			member = member || m.UUID == id
 			// The second speaker of a stereo pair and a subwoofer are
@@ -95,9 +99,9 @@ func parseGroup(data []byte, id string) (*sonosGroup, error) {
 			g.speakers++
 			switch {
 			case slices.Contains(names, name):
-			case m.UUID == z.Coordinator:
-				names = slices.Insert(names, 0, name)
-			default:
+			case m.UUID == z.Coordinator && !led:
+				names, led = slices.Insert(names, 0, name), true
+			case len(strings.Join(names, " + ")) <= maxUPnPName: // the rest is cut off anyway
 				names = append(names, name)
 			}
 		}

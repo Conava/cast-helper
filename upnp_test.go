@@ -413,15 +413,34 @@ func TestSonosGroups(t *testing.T) {
 		"in no group":           {groups, "Bath", &sonosGroup{}},
 		"a surround speaker": {`<ZoneGroups><ZoneGroup Coordinator="Bar"><ZoneGroupMember UUID="Bar" ZoneName="TV"><Satellite UUID="Rear" ZoneName="TV" Invisible="1"/></ZoneGroupMember></ZoneGroup></ZoneGroups>`,
 			"Rear", &sonosGroup{}},
-		"a bridge":                 {`<ZoneGroups><ZoneGroup Coordinator="B"><ZoneGroupMember UUID="B" ZoneName="BRIDGE" Invisible="1"/></ZoneGroup></ZoneGroups>`, "B", &sonosGroup{}},
-		"the format of older ones": {`<ZoneGroups>` + kitchen + `</ZoneGroups>`, "Kitchen", &sonosGroup{coordinator: "Kitchen", name: "Kitchen", speakers: 1}},
-		"entities":                 {`<!DOCTYPE x []>` + groups, "Kitchen", nil},
-		"nothing":                  {"", "Kitchen", nil},
-		"no groups":                {`<ZoneGroupState><ZoneGroups/></ZoneGroupState>`, "Kitchen", nil},
+		"a coordinator without a usable id": {`<ZoneGroups><ZoneGroup Coordinator="` + strings.Repeat("K", 200) + `"><ZoneGroupMember UUID="Kitchen" ZoneName="K"/></ZoneGroup></ZoneGroups>`, "Kitchen", &sonosGroup{}},
+		"a bridge":                          {`<ZoneGroups><ZoneGroup Coordinator="B"><ZoneGroupMember UUID="B" ZoneName="BRIDGE" Invisible="1"/></ZoneGroup></ZoneGroups>`, "B", &sonosGroup{}},
+		"the format of older ones":          {`<ZoneGroups>` + kitchen + `</ZoneGroups>`, "Kitchen", &sonosGroup{coordinator: "Kitchen", name: "Kitchen", speakers: 1}},
+		"entities":                          {`<!DOCTYPE x []>` + groups, "Kitchen", nil},
+		"nothing":                           {"", "Kitchen", nil},
+		"no groups":                         {`<ZoneGroupState><ZoneGroups/></ZoneGroupState>`, "Kitchen", nil},
 	} {
 		if got, err := parseGroup([]byte(c.xml), c.id); !reflect.DeepEqual(got, c.want) || (err != nil) != (c.want == nil) {
 			t.Errorf("%s: got %+v %v, want %+v", name, got, err, c.want)
 		}
+	}
+}
+
+// The names of a long list are cut, and the leader still comes first.
+func TestAGroupOfManySpeakers(t *testing.T) {
+	var b strings.Builder
+	b.WriteString(`<ZoneGroups><ZoneGroup Coordinator="K">`)
+	n := 0
+	for ; b.Len() < 200<<10; n++ {
+		fmt.Fprintf(&b, `<ZoneGroupMember UUID="%d" ZoneName="Room %d"/>`, n, n)
+	}
+	b.WriteString(`<ZoneGroupMember UUID="K" ZoneName="Kitchen"/><ZoneGroupMember UUID="K" ZoneName="Copy"/></ZoneGroup></ZoneGroups>`)
+	g, err := parseGroup([]byte(b.String()), "K")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !strings.HasPrefix(g.name, "Kitchen + Room 0 + Room 1 +") || len([]rune(g.name)) != maxUPnPName || g.speakers != n+2 {
+		t.Errorf("%d of %d speakers, %q", g.speakers, n+2, g.name)
 	}
 }
 
@@ -440,7 +459,7 @@ func TestTheGroupOfASpeaker(t *testing.T) {
 		"refused, plays its queue":         {"", "501", "x-rincon-queue:Kitchen#0", nil, room},
 		"refused, follows another":         {"", "501", "x-rincon:Hallway", nil, follows},
 		"refused, known":                   {"", "501", "", own, own},
-		"refused, known to follow":         {"", "501", "", other, other},
+		"refused, left another one":        {"", "501", "x-rincon-queue:Kitchen#0", other, room},
 		"refused, known, follows another":  {"", "501", " x-rincon:Hallway", own, follows},
 		"refused, followed another before": {"", "501", "", follows, room},
 		"refused, known to be hidden":      {"", "501", "", none, none},
@@ -575,7 +594,7 @@ func TestSearchFindsRenderersAndSonosGroups(t *testing.T) {
 func TestAFailedGroupRequestKeepsTheGroup(t *testing.T) {
 	living, hall := newFakeRenderer(t, "Living room", true), newFakeRenderer(t, "Hallway", true)
 	living.topology = `<ZoneGroups>` + joined + `</ZoneGroups>`
-	hall.topology = living.topology
+	hall.topology, hall.uri = living.topology, "x-rincon:Living-room"
 	rounds := answerSearches(t, living, hall).rounds
 	lists, _ := startSearch(t)
 	eventually(t, "the group", func() bool { return lists.get() != "" })
