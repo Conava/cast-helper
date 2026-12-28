@@ -2,6 +2,7 @@ package main
 
 import (
 	"bufio"
+	"context"
 	"encoding/json"
 	"io"
 	"os"
@@ -45,6 +46,7 @@ const (
 	registryPrefix = "cast-test-registry-"
 	ownRegistry    = "CAST_TEST_REGISTRY"       // the folder made for the tests
 	registryOwner  = "CAST_TEST_REGISTRY_OWNER" // the process that deletes it
+	startedOver    = "CAST_TEST_STARTED_OVER"
 )
 
 // registryFolder says whether a path is one restartWithOwnRegistry makes. No
@@ -60,7 +62,7 @@ func registryFolder(dir string) bool {
 func withoutRegistry(env []string) []string {
 	return slices.DeleteFunc(slices.Clone(env), func(entry string) bool {
 		name, _, _ := strings.Cut(entry, "=")
-		return slices.Contains([]string{"GST_REGISTRY", "GST_REGISTRY_1_0", ownRegistry, registryOwner}, name)
+		return slices.Contains([]string{"GST_REGISTRY", "GST_REGISTRY_1_0", ownRegistry, registryOwner, startedOver}, name)
 	})
 }
 
@@ -68,6 +70,9 @@ func withoutRegistry(env []string) []string {
 // which all apps of the user share. GStreamer reads the variable when it starts,
 // so the process starts over with it. A copy saves scanning every plugin.
 func restartWithOwnRegistry() {
+	if os.Getenv(startedOver) != "" { // each time adds a copy, which once filled the disk
+		panic("the tests started over once and still have no registry of their own")
+	}
 	dir, err := os.MkdirTemp("", registryPrefix)
 	if err != nil {
 		panic(err)
@@ -84,9 +89,16 @@ func restartWithOwnRegistry() {
 	}
 	self, err := os.Executable()
 	if err == nil {
-		err = syscall.Exec(self, os.Args, append(withoutRegistry(os.Environ()), "GST_REGISTRY="+file, ownRegistry+"="+dir, registryOwner+"="+strconv.Itoa(os.Getpid())))
+		err = syscall.Exec(self, os.Args, append(withoutRegistry(os.Environ()), "GST_REGISTRY="+file, ownRegistry+"="+dir, registryOwner+"="+strconv.Itoa(os.Getpid()), startedOver+"=1"))
 	}
 	panic(err)
+}
+
+func TestTheTestsHaveTheirOwnRegistry(t *testing.T) {
+	file, dir := os.Getenv("GST_REGISTRY"), os.Getenv(ownRegistry)
+	if !registryFolder(dir) || filepath.Dir(file) != dir {
+		t.Errorf("registry %q, folder %q", file, dir)
+	}
 }
 
 // The tests delete the registry they made, and nothing they were given.
@@ -100,17 +112,23 @@ func TestTheTestsDeleteOnlyTheirOwnRegistry(t *testing.T) {
 		"a registry under its other name":      {"GST_REGISTRY_1_0=$victim/registry.bin"},
 		"a forged folder":                      {"GST_REGISTRY=$victim/registry.bin", ownRegistry + "=$victim"},
 		"a forged folder and owner":            {"GST_REGISTRY=$victim/registry.bin", ownRegistry + "=$victim", registryOwner + "=$pid"},
-		"a folder with the name elsewhere":     {ownRegistry + "=$victim/" + registryPrefix + "1", registryOwner + "=$pid"},
-		"a way out of the temporary folder":    {ownRegistry + "=$tmp/" + registryPrefix + "2/../../victim", registryOwner + "=$pid"},
-		"a link with the name":                 {ownRegistry + "=$tmp/" + registryPrefix + "3", registryOwner + "=$pid"},
-		"the folder of another test run":       {ownRegistry + "=$tmp/" + registryPrefix + "2", registryOwner + "=1"},
+		"a folder with the name elsewhere":     {"GST_REGISTRY=$tmp/reg", ownRegistry + "=$victim/" + registryPrefix + "1", registryOwner + "=$pid"},
+		"a way out of the temporary folder":    {"GST_REGISTRY=$tmp/reg", ownRegistry + "=$tmp/" + registryPrefix + "2/../../victim", registryOwner + "=$pid"},
+		"a link with the name":                 {"GST_REGISTRY=$tmp/reg", ownRegistry + "=$tmp/" + registryPrefix + "3", registryOwner + "=$pid"},
+		"a way out through a link":             {"GST_REGISTRY=$tmp/reg", ownRegistry + "=$tmp/" + registryPrefix + "3/../" + registryPrefix + "4", registryOwner + "=$pid"},
+		"a folder without the name":            {"GST_REGISTRY=$tmp/reg", ownRegistry + "=$tmp/other", registryOwner + "=$pid"},
+		"only the folder of another test run":  {ownRegistry + "=$tmp/" + registryPrefix + "2", registryOwner + "=1"},
+		"the folder of another test run":       {"GST_REGISTRY=$tmp/" + registryPrefix + "2/registry.bin", ownRegistry + "=$tmp/" + registryPrefix + "2", registryOwner + "=1"},
+		"nothing, but it started over before":  {startedOver + "=1"},
+		"a registry, and started over before":  {"GST_REGISTRY=$victim/registry.bin", startedOver + "=0"},
 		"a process number instead of a folder": {"GST_REGISTRY=$victim/registry.bin", ownRegistry + "=$pid"},
 	} {
-		for _, run := range []string{"^$", "^TestLookAhead$"} {
+		for _, run := range []string{"^$", "^TestTheTestsHaveTheirOwnRegistry$"} {
 			t.Run(name+", run "+run, func(t *testing.T) {
 				dir := t.TempDir()
 				victim, tmp := filepath.Join(dir, "victim"), filepath.Join(dir, "tmp")
-				others := []string{filepath.Join(victim, "notes.txt"), filepath.Join(victim, registryPrefix+"1", "notes.txt"), filepath.Join(tmp, registryPrefix+"2", "notes.txt")}
+				others := []string{filepath.Join(victim, "notes.txt"), filepath.Join(victim, registryPrefix+"1", "notes.txt"), filepath.Join(tmp, registryPrefix+"2", "notes.txt"),
+					filepath.Join(dir, registryPrefix+"4", "notes.txt"), filepath.Join(tmp, "other", "notes.txt")}
 				for _, file := range others {
 					os.MkdirAll(filepath.Dir(file), 0o700)
 					os.WriteFile(file, []byte("keep"), 0o600)
@@ -120,12 +138,16 @@ func TestTheTestsDeleteOnlyTheirOwnRegistry(t *testing.T) {
 
 				// The shell knows the process number before the tests start.
 				script := `pid=$$; for entry in "$@"; do export "$(eval "echo \"$entry\"")"; done; exec "$self" -test.run "$run"`
-				cmd := exec.Command("sh", append([]string{"-c", script, "sh"}, given...)...)
+				ctx, cancel := context.WithTimeout(t.Context(), time.Minute)
+				defer cancel()
+				cmd := exec.CommandContext(ctx, "sh", append([]string{"-c", script, "sh"}, given...)...)
 				cmd.Env = append(withoutRegistry(os.Environ()), "TMPDIR="+tmp, "victim="+victim, "tmp="+tmp, "self="+self, "run="+run,
-					"GORACE=atexit_sleep_ms=0") // else each one waits a second at its end for races
+					"XDG_CACHE_HOME="+filepath.Join(dir, "cache"), // no registry to copy
+					"GORACE=atexit_sleep_ms=0")                    // else each one waits a second at its end for races
 				cmd.Dir = dir
-				if out, err := cmd.CombinedOutput(); err != nil {
-					t.Fatalf("%v: %s", err, out)
+				stops := strings.Contains(name, "started over before")
+				if out, err := cmd.CombinedOutput(); (err != nil) != stops || stops && !strings.Contains(string(out), "panic: the tests started over once") {
+					t.Errorf("%v: %s", err, out)
 				}
 				for _, file := range others {
 					if b, err := os.ReadFile(file); err != nil || string(b) != "keep" {
