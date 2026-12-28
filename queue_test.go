@@ -19,6 +19,7 @@ import (
 	"strconv"
 	"strings"
 	"sync"
+	"syscall"
 	"testing"
 	"time"
 )
@@ -833,4 +834,79 @@ func TestStopWhileConnecting(t *testing.T) {
 	if launches, _ := tv.log(); len(launches) > 0 {
 		t.Errorf("launched %v after the stop", launches)
 	}
+}
+
+// stuckFile makes a file that can't be opened until release, as on a disk that
+// doesn't answer.
+func stuckFile(t *testing.T, name string) (file string, release func()) {
+	t.Helper()
+	file = filepath.Join(t.TempDir(), name)
+	if err := syscall.Mkfifo(file, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	release = sync.OnceFunc(func() {
+		waiting, err := os.OpenFile(file, os.O_RDWR, 0)
+		if err != nil {
+			t.Error(err)
+			return
+		}
+		os.Remove(file)
+		os.WriteFile(file, []byte("not really media"), 0o600)
+		waiting.Close()
+	})
+	t.Cleanup(release)
+	return file, release
+}
+
+func TestStopDoesntWaitForTheDiskOfTheNextItem(t *testing.T) {
+	stop := func(t *testing.T, m *mediaSession, release func(), stopped func() bool) {
+		t.Helper()
+		done, err := newCacheFile("song.mp3")
+		if err != nil {
+			t.Fatal(err)
+		}
+		m.mu.Lock()
+		m.items[1].files = append(m.items[1].files, done)
+		m.mu.Unlock()
+		port := m.server().ln.Addr().String()
+		m.Stop()
+		eventually(t, "the device is stopped", stopped)
+		eventually(t, "its port is free", func() bool {
+			ln, err := net.Listen("tcp", port)
+			if err == nil {
+				ln.Close()
+			}
+			return err == nil
+		})
+		select {
+		case <-m.done:
+			t.Error("it is over while a file is still being prepared")
+		default:
+		}
+		if _, err := os.Stat(done); err != nil {
+			t.Errorf("removed while it can still be written: %v", err)
+		}
+		release()
+		m.Wait(30 * time.Second)
+		if _, err := os.Stat(done); err == nil {
+			t.Error("a temporary file is left")
+		}
+	}
+	t.Run("Chromecast", func(t *testing.T) {
+		isolate(t)
+		next, release := stuckFile(t, "b.mp3")
+		c := startCast(t, queueOptions{}, 0, mediaFile(t, "a.mp3"), next)
+		c.playing(t)
+		c.wait(t, "next item", func() bool { return c.status()["queue"].([]map[string]any)[1]["status"] == "preparing" })
+		stop(t, c.mediaSession, release, func() bool { c.tv.mu.Lock(); defer c.tv.mu.Unlock(); return len(c.tv.stops) == 1 })
+	})
+	t.Run("DLNA", func(t *testing.T) {
+		next, release := stuckFile(t, "b.mp3")
+		f := newFakeRenderer(t, "Study", false)
+		c := castTo(t, f, queueOptions{}, 0, song(t, "a.mp3"), queueSource{Source: next})
+		c.playing(t, 0)
+		c.wait(t, "next item", func(st map[string]any) bool { return st["queue"].([]map[string]any)[1]["status"] == "preparing" })
+		before := count(f.did(), "Stop")
+		stop(t, c.mediaSession, release, func() bool { return count(f.did(), "Stop") > before })
+	})
 }
