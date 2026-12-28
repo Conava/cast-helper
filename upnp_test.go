@@ -554,3 +554,26 @@ func TestNothingIsSentOnceTheSearchIsOff(t *testing.T) {
 		t.Errorf("sent again: %q", buf[:n])
 	}
 }
+
+func TestTheDeviceOfACastIsForgottenWithTheListClosed(t *testing.T) {
+	t.Setenv("DBUS_SYSTEM_BUS_ADDRESS", "unix:path=/nonexistent")
+	h := newHelper()
+	c := newClient(io.Discard, nil)
+	h.clients[c] = true
+	h.setDiscovery(c, true)
+	d := newFakeRenderer(t, "Study", false).device()
+	h.setFound(t.Context(), "upnp", []device{d}, nil)
+	s := newMediaSession(h, d, asSources("/a.mp3"), 0, queueOptions{})
+	h.mu.Lock()
+	h.sess = s
+	h.mu.Unlock()
+	listed := func() bool { h.mu.Lock(); defer h.mu.Unlock(); return h.devices[d.ID].ID != "" }
+	h.setDiscovery(c, false)
+	if !listed() {
+		t.Error("gone during the cast")
+	}
+	h.endSession(s, "", nil)
+	if listed() {
+		t.Error("kept with an address that can be out of date by the next cast")
+	}
+}

@@ -509,13 +509,9 @@ func (h *helper) updateDiscoveryLocked() {
 	if !wanted && h.stopDiscover != nil {
 		h.stopDiscover()
 		h.stopDiscover = nil
-		h.noCast, h.found = nil, nil
-		// Keep the device being cast to; forget the rest.
-		for id := range h.devices {
-			if h.sess == nil || h.sess.deviceID() != id {
-				delete(h.devices, id)
-			}
-		}
+		// Keeps the device being cast to until the cast ends.
+		h.noCast, h.found = nil, map[string][]device{}
+		h.mergeFoundLocked()
 		go h.emitState()
 	}
 }
