@@ -9,7 +9,6 @@ import (
 	"errors"
 	"fmt"
 	"io"
-	"maps"
 	"net"
 	"net/http"
 	"net/netip"
@@ -176,6 +175,8 @@ type origin struct {
 	mu    sync.Mutex
 	known bool
 	at    reach
+
+	unknown map[string]bool // hosts nobody here knows, see lookUp
 }
 
 // answered notes where the link's server was. Of several first requests at the
@@ -202,6 +203,7 @@ func (o *origin) trail() *trail {
 // than the server that sent it, or a server on the internet could have the
 // relay open pages of this computer and the home network.
 type trail struct {
+	of         *origin
 	first, at  reach // of the link's own server and the last one
 	held       bool  // it may not go further in than at
 	redirected bool
@@ -258,18 +260,13 @@ var (
 	}
 )
 
-// unknownHosts are the names nobody here knows, with the time to ask again.
-// Where only the proxy looks up names, asking takes its full time.
-var unknownHosts = struct {
-	sync.Mutex
-	until map[string]time.Time
-}{until: map[string]time.Time{}}
-
-func lookUp(ctx context.Context, host string) []netip.Addr {
-	u := &unknownHosts
-	u.Lock()
-	unknown := time.Now().Before(u.until[host])
-	u.Unlock()
+// lookUp finds the addresses of a host. Where only the proxy looks up names,
+// asking takes its full time, so a name that isn't found is remembered for the
+// link. Found later, it could lead further in than the link may go by then.
+func (o *origin) lookUp(ctx context.Context, host string) []netip.Addr {
+	o.mu.Lock()
+	unknown := o.unknown[host]
+	o.mu.Unlock()
 	if unknown {
 		return nil
 	}
@@ -277,11 +274,12 @@ func lookUp(ctx context.Context, host string) []netip.Addr {
 	defer cancel()
 	ips, err := lookUpHost(asking, host)
 	if err != nil && ctx.Err() == nil {
-		now := time.Now()
-		u.Lock()
-		defer u.Unlock()
-		maps.DeleteFunc(u.until, func(_ string, until time.Time) bool { return now.After(until) })
-		u.until[host] = now.Add(10 * time.Minute)
+		o.mu.Lock()
+		defer o.mu.Unlock()
+		if o.unknown == nil {
+			o.unknown = map[string]bool{}
+		}
+		o.unknown[host] = true
 	}
 	return ips
 }
@@ -292,7 +290,7 @@ var shortIP = regexp.MustCompile(`(^|\.)([0-9]+|0[xX][0-9a-fA-F]*)\.?$`)
 
 // reachThroughProxy is how far inside the server is that a proxy will connect to.
 // The proxy looks up names itself, so one that isn't known here is up to it.
-func reachThroughProxy(ctx context.Context, host string) reach {
+func (o *origin) reachThroughProxy(ctx context.Context, host string) reach {
 	if ip, err := netip.ParseAddr(host); err == nil {
 		return reachOf(ip)
 	}
@@ -300,7 +298,7 @@ func reachThroughProxy(ctx context.Context, host string) reach {
 		return thisComputer
 	}
 	r := internet
-	for _, ip := range lookUp(ctx, host) {
+	for _, ip := range o.lookUp(ctx, host) {
 		r = max(r, reachOf(ip))
 	}
 	return r
@@ -318,7 +316,7 @@ var relayClient = func() *http.Client {
 		if err != nil || proxy == nil {
 			return nil, err
 		}
-		to := reachThroughProxy(req.Context(), req.URL.Hostname())
+		to := t.of.reachThroughProxy(req.Context(), req.URL.Hostname())
 		if err := t.allows(to); err != nil {
 			return nil, err
 		}

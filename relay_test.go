@@ -1005,46 +1005,45 @@ func TestASlowSongWithoutALength(t *testing.T) {
 }
 
 // With a proxy only the proxy may know the names, so each lookup takes its time.
-func TestAnUnknownNameIsLookedUpOnce(t *testing.T) {
-	forget := func() { unknownHosts.Lock(); defer unknownHosts.Unlock(); clear(unknownHosts.until) }
-	forget()
-	t.Cleanup(forget)
-	asked := 0
+func TestAnUnknownNameIsLookedUpOnceForALink(t *testing.T) {
+	asked, found := 0, false
 	set(t, &lookUpHost, func(ctx context.Context, host string) ([]netip.Addr, error) {
 		asked++
 		if by, ok := ctx.Deadline(); !ok || time.Until(by) > time.Second {
 			t.Errorf("waits until %v", by)
 		}
-		if host == "known.example" {
+		if found || host == "known.example" {
 			return []netip.Addr{netip.MustParseAddr("192.168.1.5")}, nil
 		}
 		return nil, errors.New("no answer")
 	})
-	for range 3 {
-		if r := reachThroughProxy(t.Context(), "unknown.example"); r != internet {
-			t.Errorf("an unknown name is %d", r)
+	playing := &origin{}
+	look := func(name string, o *origin, host string, want reach, times int) {
+		t.Helper()
+		asked = 0
+		for range 2 {
+			if r := o.reachThroughProxy(t.Context(), host); r != want {
+				t.Errorf("%s is %d, want %d", name, r, want)
+			}
+		}
+		if asked != times {
+			t.Errorf("%s: asked %d times, want %d", name, asked, times)
 		}
 	}
-	if asked != 1 {
-		t.Errorf("asked %d times for an unknown name", asked)
-	}
-	// Where a known one leads can change.
-	for range 2 {
-		if r := reachThroughProxy(t.Context(), "known.example"); r != home {
-			t.Errorf("a name at home is %d", r)
-		}
-	}
-	if asked != 3 {
-		t.Errorf("asked %d times in all", asked)
-	}
+	look("an unknown name", playing, "nas.example", internet, 1)
+	look("a known one, which can change", playing, "known.example", home, 2)
+	// The link that plays must not be refused because its name is found again.
+	found = true
+	look("the name found again, for the same link", playing, "nas.example", internet, 0)
+	look("for another link", &origin{}, "nas.example", home, 2)
+
 	// A cast that ends says nothing about the name.
+	found = false
 	ctx, stop := context.WithCancel(t.Context())
 	stop()
-	reachThroughProxy(ctx, "stopped.example")
-	reachThroughProxy(t.Context(), "stopped.example")
-	if asked != 5 {
-		t.Errorf("asked %d times after a cast that ended", asked)
-	}
+	o := &origin{}
+	o.reachThroughProxy(ctx, "nas.example")
+	look("a name asked for as the cast ended", o, "nas.example", internet, 1)
 }
 
 // Only the race detector sees it: localhost is ::1 and 127.0.0.1, and the check
