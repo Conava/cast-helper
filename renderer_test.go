@@ -550,6 +550,7 @@ func TestARendererInAChromecastIsNotListedTwice(t *testing.T) {
 	}
 }
 
+// The device may only be known by its id, when no list is open.
 func TestMovingAMirrorToARendererKeepsIt(t *testing.T) {
 	media := func(h *helper) func(device) activeSession {
 		return func(d device) activeSession { return newMediaSession(h, d, asSources(linkA), 0, queueOptions{}) }
@@ -571,7 +572,7 @@ func TestMovingAMirrorToARendererKeepsIt(t *testing.T) {
 		"queue that is starting":  {pending(media), false},
 	} {
 		for _, id := range []string{"dlna:Study", "sonos:Study"} {
-			for _, listed := range []bool{true} {
+			for _, listed := range []bool{true, false} {
 				t.Run(fmt.Sprintf("%s to %s, listed: %v", name, id, listed), func(t *testing.T) {
 					isolate(t)
 					t.Setenv("DBUS_SYSTEM_BUS_ADDRESS", "unix:path=/nonexistent")

@@ -724,15 +724,15 @@ func (h *helper) move(id string, from *client) {
 	for p == nil {
 		h.mu.Lock()
 		s = h.sess
-		to := h.devices[id]
 		h.mu.Unlock()
 		m, ok := s.(movable)
 		if !ok || s.deviceID() == id {
 			return
 		}
 		create := m.again()
-		if to.upnp != nil {
-			if _, refused := create(to).(*refusedMirror); refused {
+		// The id says it even when no search has found the device yet.
+		if strings.HasPrefix(id, "dlna:") || strings.HasPrefix(id, "sonos:") {
+			if _, refused := create(device{ID: id, upnp: &upnpDevice{}}).(*refusedMirror); refused {
 				h.emitError("launchRefused", errNoMirror) // keep the running one
 				return
 			}
