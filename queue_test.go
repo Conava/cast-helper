@@ -172,6 +172,17 @@ func TestRepeat(t *testing.T) {
 	}
 }
 
+func TestAnItemAnEditShowsHasAllItsRepeats(t *testing.T) {
+	m := newMediaSession(nil, device{}, asSources("/a.mp3", "/b.mp3"), 0, queueOptions{Repeat: "item", Times: 2})
+	m.afterEnd() // a has played twice
+	if m.edit(asSources("/a.mp3", "/c.mp3"), 0); m.itemLeft != 1 {
+		t.Errorf("the item that goes on has %d repeats left, want 1", m.itemLeft)
+	}
+	if m.edit(asSources("/c.mp3"), 0); m.itemLeft != 2 {
+		t.Errorf("the new one has %d, want 2", m.itemLeft)
+	}
+}
+
 // fakeTV is a receiver that launches any app, plays whatever is loaded and
 // records both.
 type fakeTV struct {

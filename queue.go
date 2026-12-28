@@ -1419,7 +1419,11 @@ func (m *mediaSession) edit(srcs []queueSource, index int) bool {
 	}
 	markYouTube(items, m.video)
 	m.items, m.index = items, index
-	return items[index] != cur
+	if items[index] == cur {
+		return false
+	}
+	m.itemLeft = m.opts.Times
+	return true
 }
 
 // indexOf is where an item is in the queue now, or -1 once it was dropped.
