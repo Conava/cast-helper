@@ -2,6 +2,7 @@ package main
 
 import (
 	"bufio"
+	"maps"
 	"os/exec"
 	"slices"
 	"strings"
@@ -176,6 +177,76 @@ func TestPositionTicksOnlyWhilePlayingWithAPlayer(t *testing.T) {
 		m.player, m.st.PlayerState = c.player, c.state
 		if m.ticking() != c.want {
 			t.Errorf("player %v, %q: ticking %v", c.player != nil, c.state, !c.want)
+		}
+	}
+}
+
+// godbus encodes an answer after giving up its lock, so a map it was given
+// must not change any more: that can end the process.
+func TestMprisMetadataIsReplacedNotChanged(t *testing.T) {
+	conn, player := privateBus(t)
+	changes := make(chan *dbus.Signal, 16)
+	conn.Signal(changes)
+	if err := conn.AddMatchSignal(dbus.WithMatchInterface(propertiesInterface), dbus.WithMatchMember("PropertiesChanged")); err != nil {
+		t.Fatal(err)
+	}
+	own, err := dbus.ConnectSessionBus()
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { own.Close() })
+	p, err := StartPlayer(own, "first", playerControls{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	p.set("Metadata", metadata("song", 100))
+	answer, _ := p.props.Get(mprisPlayer, "Metadata")
+	all, _ := p.props.GetAll(mprisPlayer)
+	p.set("Metadata", metadata("radio", 0))
+	for _, held := range []any{answer.Value(), all["Metadata"].Value()} {
+		if md := held.(map[string]dbus.Variant); len(md) != 3 || md["xesam:title"].Value() != "song" {
+			t.Errorf("an answer that is being sent changed to %v", md)
+		}
+	}
+	// The length of the last song doesn't stay either, also not in the signal.
+	want := metadata("radio", 0)
+	var props map[string]dbus.Variant
+	if err := player.Call(propertiesInterface+".GetAll", 0, mprisPlayer).Store(&props); err != nil {
+		t.Fatal(err)
+	}
+	for how, md := range map[string]any{"Get": property(player, "Metadata"), "GetAll": props["Metadata"].Value()} {
+		if !equalVariant(md, want) {
+			t.Errorf("%s answers %v, want %v", how, md, want)
+		}
+	}
+	p.set("Metadata", metadata("radio", 0)) // the same again, no signal
+	p.set("CanSeek", true)
+	for _, want := range []map[string]any{{"Metadata": "song"}, {"Metadata": "radio"}, {"CanSeek": true}} {
+		got := nextChange(t, changes)
+		if md, ok := got["Metadata"].(map[string]dbus.Variant); ok {
+			got["Metadata"] = md["xesam:title"].Value()
+		}
+		if !maps.Equal(got, want) {
+			t.Errorf("signal %v, want %v", got, want)
+		}
+	}
+}
+
+func nextChange(t *testing.T, signals <-chan *dbus.Signal) map[string]any {
+	t.Helper()
+	for {
+		select {
+		case s := <-signals:
+			if s.Name != propertiesInterface+".PropertiesChanged" {
+				continue
+			}
+			got := map[string]any{}
+			for name, v := range s.Body[1].(map[string]dbus.Variant) {
+				got[name] = v.Value()
+			}
+			return got
+		case <-time.After(30 * time.Second):
+			t.Fatal("no signal")
 		}
 	}
 }

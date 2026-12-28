@@ -5,6 +5,7 @@ import (
 	"errors"
 	"log"
 	"math"
+	"sync/atomic"
 	"time"
 
 	"github.com/godbus/dbus/v5"
@@ -17,6 +18,8 @@ const (
 	mprisPath   = dbus.ObjectPath("/org/mpris/MediaPlayer2")
 	mprisRoot   = "org.mpris.MediaPlayer2"
 	mprisPlayer = "org.mpris.MediaPlayer2.Player"
+
+	propertiesInterface = "org.freedesktop.DBus.Properties"
 )
 
 // playerControls are what the MPRIS buttons do. A nil control is shown as
@@ -31,13 +34,36 @@ type playerControls struct {
 // media widgets.
 type Player struct {
 	conn  *dbus.Conn
-	props *prop.Properties
+	props *playerProperties
 	c     playerControls
 
 	// Where playback was at the last update, to notice jumps.
 	load, sessionID int64
 	at, rate        float64
 	since           time.Time
+}
+
+// playerProperties keeps the metadata itself. godbus changes a map it holds in
+// place, also while it still encodes an answer with it, which can end the
+// process, and it leaves entries that the new map doesn't have.
+type playerProperties struct {
+	*prop.Properties
+	metadata atomic.Pointer[map[string]dbus.Variant] // replaced, never changed
+}
+
+func (p *playerProperties) Get(iface, name string) (dbus.Variant, *dbus.Error) {
+	if iface == mprisPlayer && name == "Metadata" {
+		return dbus.MakeVariant(*p.metadata.Load()), nil
+	}
+	return p.Properties.Get(iface, name)
+}
+
+func (p *playerProperties) GetAll(iface string) (map[string]dbus.Variant, *dbus.Error) {
+	all, err := p.Properties.GetAll(iface)
+	if err == nil && iface == mprisPlayer {
+		all["Metadata"] = dbus.MakeVariant(*p.metadata.Load())
+	}
+	return all, err
 }
 
 type mprisRootMethods struct{}
@@ -142,7 +168,12 @@ func StartPlayer(conn *dbus.Conn, title string, c playerControls) (*Player, erro
 	if err != nil {
 		return nil, err
 	}
-	p.props = props
+	p.props = &playerProperties{Properties: props}
+	first := metadata(title, 0)
+	p.props.metadata.Store(&first)
+	if err := conn.Export(p.props, mprisPath, propertiesInterface); err != nil {
+		return nil, err
+	}
 	if err := conn.Export(mprisRootMethods{}, mprisPath, mprisRoot); err != nil {
 		return nil, err
 	}
@@ -179,7 +210,13 @@ func (p *Player) set(name string, v any) {
 	if cur, err := p.props.Get(mprisPlayer, name); err == nil && equalVariant(cur.Value(), v) {
 		return
 	}
-	p.props.SetMust(mprisPlayer, name, v)
+	md, ok := v.(map[string]dbus.Variant)
+	if !ok {
+		p.props.SetMust(mprisPlayer, name, v)
+		return
+	}
+	p.props.metadata.Store(&md)
+	p.conn.Emit(mprisPath, propertiesInterface+".PropertiesChanged", mprisPlayer, map[string]dbus.Variant{name: dbus.MakeVariant(md)}, []string{})
 }
 
 func equalVariant(a, b any) bool {
