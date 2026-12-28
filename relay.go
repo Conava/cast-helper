@@ -9,6 +9,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"maps"
 	"net"
 	"net/http"
 	"net/netip"
@@ -234,12 +235,13 @@ func dialLink(ctx context.Context, network, addr string) (net.Conn, error) {
 	if host, port, err := net.SplitHostPort(addr); err == nil && net.ParseIP(host) == nil && onThisComputer(host) {
 		addr = net.JoinHostPort("localhost", port)
 	}
+	limit := *t // a second attempt can still run when the first has connected and changes t
 	d.Control = func(_, address string, _ syscall.RawConn) error {
 		to, err := netip.ParseAddrPort(address)
 		if err != nil {
 			return err
 		}
-		return t.allows(reachOf(to.Addr()))
+		return limit.allows(reachOf(to.Addr()))
 	}
 	c, err := d.DialContext(ctx, network, addr)
 	if err != nil {
@@ -252,11 +254,37 @@ func dialLink(ctx context.Context, network, addr string) (net.Conn, error) {
 var (
 	proxyFor   = http.ProxyFromEnvironment // tests replace both
 	lookUpHost = func(ctx context.Context, host string) ([]netip.Addr, error) {
-		ctx, cancel := context.WithTimeout(ctx, 5*time.Second)
-		defer cancel()
 		return net.DefaultResolver.LookupNetIP(ctx, "ip", host)
 	}
 )
+
+// unknownHosts are the names nobody here knows, with the time to ask again.
+// Where only the proxy looks up names, asking takes its full time.
+var unknownHosts = struct {
+	sync.Mutex
+	until map[string]time.Time
+}{until: map[string]time.Time{}}
+
+func lookUp(ctx context.Context, host string) []netip.Addr {
+	u := &unknownHosts
+	u.Lock()
+	unknown := time.Now().Before(u.until[host])
+	u.Unlock()
+	if unknown {
+		return nil
+	}
+	asking, cancel := context.WithTimeout(ctx, time.Second)
+	defer cancel()
+	ips, err := lookUpHost(asking, host)
+	if err != nil && ctx.Err() == nil {
+		now := time.Now()
+		u.Lock()
+		defer u.Unlock()
+		maps.DeleteFunc(u.until, func(_ string, until time.Time) bool { return now.After(until) })
+		u.until[host] = now.Add(10 * time.Minute)
+	}
+	return ips
+}
 
 // shortIP matches the odd ways to write an IPv4 address, such as 127.1. Go
 // doesn't take them, but a proxy can.
@@ -272,8 +300,7 @@ func reachThroughProxy(ctx context.Context, host string) reach {
 		return thisComputer
 	}
 	r := internet
-	ips, _ := lookUpHost(ctx, host)
-	for _, ip := range ips {
+	for _, ip := range lookUp(ctx, host) {
 		r = max(r, reachOf(ip))
 	}
 	return r
@@ -309,16 +336,19 @@ var relayClient = func() *http.Client {
 	}}
 }()
 
+const sonosWait = 9 * time.Second // a Sonos speaker gives up after about 10 s
+
 // Tests shorten both.
 var (
-	answerTime = 9 * time.Second // a Sonos speaker gives up after about 10 s
-	silentTime = time.Minute     // of a server in the middle of a file
+	answerTime = 30 * time.Second // disks take a while to wake up, and some servers convert first
+	silentTime = time.Minute      // of a server in the middle of a file
 )
 
-// openLink sends a request for a link. The body of the answer has to be closed.
-func openLink(ctx context.Context, method, link string, ask http.Header, o *origin) (*http.Response, error) {
+// openLink sends a request for a link and waits that long for its answer, whose
+// body has to be closed.
+func openLink(ctx context.Context, wait time.Duration, method, link string, ask http.Header, o *origin) (*http.Response, error) {
 	ctx, cancel := context.WithCancelCause(ctx)
-	wait := time.AfterFunc(answerTime, func() { cancel(errNoAnswer) })
+	late := time.AfterFunc(wait, func() { cancel(errNoAnswer) })
 	t := o.trail()
 	resp, err := func() (*http.Response, error) {
 		req, err := http.NewRequestWithContext(context.WithValue(ctx, trailKey{}, t), method, link, nil)
@@ -332,7 +362,7 @@ func openLink(ctx context.Context, method, link string, ask http.Header, o *orig
 		}
 		return relayClient.Do(req)
 	}()
-	wait.Stop()
+	late.Stop()
 	if err == nil {
 		if err = o.answered(t.first); err != nil {
 			resp.Body.Close()
@@ -392,7 +422,7 @@ func (s *server) relay(name, link, contentType string, o *origin) string {
 			http.Error(w, "too many requests at once", http.StatusServiceUnavailable)
 			return
 		}
-		resp, err := openLink(r.Context(), http.MethodGet, link, r.Header, o)
+		resp, err := openLink(r.Context(), s.wait, http.MethodGet, link, r.Header, o)
 		if err != nil {
 			if r.Context().Err() == nil {
 				debugf("relay %s: %v", name, err)
@@ -487,9 +517,9 @@ type linkInfo struct {
 // askLink asks the server of a link for its media type, since a stream address
 // rarely ends in one, and for a look at the start.
 func askLink(ctx context.Context, link string, o *origin) (l linkInfo, err error) {
-	ctx, cancel := context.WithTimeout(ctx, 15*time.Second)
+	ctx, cancel := context.WithTimeout(ctx, 2*answerTime)
 	defer cancel()
-	resp, err := openLink(ctx, http.MethodGet, link, http.Header{"Range": {fmt.Sprintf("bytes=0-%d", headSize-1)}}, o)
+	resp, err := openLink(ctx, answerTime, http.MethodGet, link, http.Header{"Range": {fmt.Sprintf("bytes=0-%d", headSize-1)}}, o)
 	if err != nil {
 		return l, err
 	}

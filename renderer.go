@@ -319,14 +319,11 @@ func (m *mediaSession) prepareRelay(ctx context.Context, it *queueItem) error {
 		it.code = "unsupportedLink"
 		return fmt.Errorf("%s doesn't play %s, and a stream without an end can't be converted", m.dev.Name, ct)
 	case m.dev.upnp != nil && isSong(ct) && !l.radio && (!ok || l.size < 0 || m.tooFine(headSound(l.head))):
-		// A song without a stated length may be a stream without an end. Speakers
-		// need the length, so it is only passed on as it is when it takes long.
-		wait := downloading
-		if ok && l.size < 0 {
-			wait = unknownWait
-		}
-		file, err := m.download(ctx, it.source, &it.origin, wait)
-		if ok && l.size < 0 && (err == errTooSlow || err == errTooLarge) {
+		// Speakers need the length of a song, so it is only passed on without one
+		// when it may be a live stream.
+		maybeLive := ok && l.size < 0
+		file, err := m.download(ctx, it.source, &it.origin, maybeLive)
+		if maybeLive && (err == errTooSlow || err == errTooLarge) {
 			break
 		}
 		if err != nil {

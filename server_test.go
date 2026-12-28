@@ -213,11 +213,42 @@ func TestALinksServerThatFallsSilent(t *testing.T) {
 	}
 }
 
-// A Sonos speaker waits about 10 s for an answer, which includes redirects.
-func TestALinksServerThatDoesntAnswerInTime(t *testing.T) {
-	if answerTime >= 10*time.Second {
-		t.Errorf("waits %v", answerTime)
+// A Sonos speaker waits about 10 s for an answer. Others wait longer, and so
+// does the helper before the device is told of a link: disks have to wake up.
+func TestHowLongALinksServerMayTake(t *testing.T) {
+	for name, c := range map[string]struct {
+		dev      *upnpDevice
+		min, max time.Duration
+	}{"Sonos": {&upnpDevice{sonos: true}, 8 * time.Second, 9500 * time.Millisecond}, "DLNA": {&upnpDevice{}, 25 * time.Second, time.Minute}, "Chromecast": {nil, 25 * time.Second, time.Minute}} {
+		m := newMediaSession(newHelper(), device{Host: "127.0.0.1", upnp: c.dev}, asSources("/a.mp3"), 0, queueOptions{})
+		if _, err := m.startServer(); err != nil {
+			t.Fatal(err)
+		}
+		m.srv.close()
+		if m.srv.wait < c.min || m.srv.wait > c.max || answerTime < 25*time.Second {
+			t.Errorf("%s waits %v", name, m.srv.wait)
+		}
 	}
+
+	isolate(t)
+	slow := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		time.Sleep(200 * time.Millisecond)
+		w.Header().Set("Content-Type", "audio/mpeg")
+		io.WriteString(w, "sound")
+	}))
+	defer slow.Close()
+	m := newMediaSession(newHelper(), device{Host: "127.0.0.1", upnp: &upnpDevice{}}, asSources(slow.URL), 0, queueOptions{})
+	if _, err := m.startServer(); err != nil {
+		t.Fatal(err)
+	}
+	defer m.srv.close()
+	m.srv.wait = 50 * time.Millisecond
+	if err := m.prepare(t.Context(), m.items[0]); err != nil {
+		t.Errorf("not ready although nobody waits for it yet: %v", err)
+	}
+}
+
+func TestALinksServerThatDoesntAnswerInTime(t *testing.T) {
 	set(t, &answerTime, 200*time.Millisecond)
 	mute, _ := silentServer(t)
 	slow := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {

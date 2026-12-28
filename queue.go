@@ -858,6 +858,9 @@ func (m *mediaSession) startServer() (code string, err error) {
 	if err != nil {
 		return "portInUse", err
 	}
+	if m.dev.upnp != nil && m.dev.upnp.sonos {
+		srv.wait = sonosWait
+	}
 	m.mu.Lock()
 	m.srv = srv
 	m.mu.Unlock()

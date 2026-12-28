@@ -329,7 +329,7 @@ func TestALinksNameDoesntMoveFurtherIn(t *testing.T) {
 			t.Errorf("the device got a page of this computer from %s", path.Base(link))
 		}
 	}
-	if _, err := m.download(t.Context(), link, &it.origin, time.Minute); err == nil {
+	if _, err := m.download(t.Context(), link, &it.origin, false); err == nil {
 		t.Error("downloaded a page of this computer")
 	}
 	if err := m.prepare(t.Context(), it); err == nil {
@@ -901,4 +901,114 @@ func TestAStreamWithoutALengthBreaksOff(t *testing.T) {
 			t.Errorf("ended with %v, broke off: %v", err, s.brokeOff(link))
 		}
 	}
+}
+
+// A song on a slow server arrives in time, but only its speed tells it from a
+// live stream.
+func TestASlowSongWithoutALength(t *testing.T) {
+	isolate(t)
+	set(t, &unknownWait, 500*time.Millisecond)
+	set(t, &liveBytes, 1000)
+	up := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "audio/mpeg")
+		w.Write(make([]byte, 2000))
+		w.(http.Flusher).Flush()
+		if r.Header.Get("Range") == "" {
+			time.Sleep(3 * unknownWait)
+		}
+		w.Write(make([]byte, 500))
+	}))
+	defer up.Close()
+	m := newMediaSession(newHelper(), device{upnp: &upnpDevice{}}, asSources(up.URL), 0, queueOptions{})
+	s, err := newServer("127.0.0.1:0", "", nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer s.close()
+	m.srv, m.renderer = s, &renderer{}
+	if err := m.prepare(t.Context(), m.items[0]); err != nil {
+		t.Fatal(err)
+	}
+	resp, err := http.Get(m.items[0].media.url)
+	if err != nil {
+		t.Fatal(err)
+	}
+	resp.Body.Close()
+	if resp.ContentLength != 2500 {
+		t.Errorf("the device is told of %d bytes", resp.ContentLength)
+	}
+}
+
+// With a proxy only the proxy may know the names, so each lookup takes its time.
+func TestAnUnknownNameIsLookedUpOnce(t *testing.T) {
+	forget := func() { unknownHosts.Lock(); defer unknownHosts.Unlock(); clear(unknownHosts.until) }
+	forget()
+	t.Cleanup(forget)
+	asked := 0
+	set(t, &lookUpHost, func(ctx context.Context, host string) ([]netip.Addr, error) {
+		asked++
+		if by, ok := ctx.Deadline(); !ok || time.Until(by) > time.Second {
+			t.Errorf("waits until %v", by)
+		}
+		if host == "known.example" {
+			return []netip.Addr{netip.MustParseAddr("192.168.1.5")}, nil
+		}
+		return nil, errors.New("no answer")
+	})
+	for range 3 {
+		if r := reachThroughProxy(t.Context(), "unknown.example"); r != internet {
+			t.Errorf("an unknown name is %d", r)
+		}
+	}
+	if asked != 1 {
+		t.Errorf("asked %d times for an unknown name", asked)
+	}
+	// Where a known one leads can change.
+	for range 2 {
+		if r := reachThroughProxy(t.Context(), "known.example"); r != home {
+			t.Errorf("a name at home is %d", r)
+		}
+	}
+	if asked != 3 {
+		t.Errorf("asked %d times in all", asked)
+	}
+	// A cast that ends says nothing about the name.
+	ctx, stop := context.WithCancel(t.Context())
+	stop()
+	reachThroughProxy(ctx, "stopped.example")
+	reachThroughProxy(t.Context(), "stopped.example")
+	if asked != 5 {
+		t.Errorf("asked %d times after a cast that ended", asked)
+	}
+}
+
+// Only the race detector sees it: localhost is ::1 and 127.0.0.1, and the check
+// of the first can still run when the second has connected.
+func TestTwoAttemptsToConnectAtOnce(t *testing.T) {
+	if os.Getenv("CAST_TWO_ATTEMPTS") == "" {
+		runChild(t, "CAST_TWO_ATTEMPTS=1") // reachOf can't be put back while the first runs
+		return
+	}
+	ips, _ := net.DefaultResolver.LookupNetIP(t.Context(), "ip", "localhost")
+	if len(ips) < 2 {
+		t.Skip("localhost has one address")
+	}
+	was := reachOf
+	reachOf = func(ip netip.Addr) reach {
+		if ip.Is6() {
+			time.Sleep(700 * time.Millisecond) // the second attempt starts after 300 ms
+		}
+		return was(ip)
+	}
+	ln, err := net.Listen("tcp4", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer ln.Close()
+	c, err := dialLink(context.WithValue(t.Context(), trailKey{}, &trail{held: true, at: thisComputer}), "tcp", strings.Replace(ln.Addr().String(), "127.0.0.1", "localhost", 1))
+	if err != nil {
+		t.Fatal(err)
+	}
+	c.Close()
+	time.Sleep(time.Second) // for the first
 }

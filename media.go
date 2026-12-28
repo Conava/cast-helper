@@ -37,7 +37,7 @@ func remoteType(ctx context.Context, link string, o *origin) string {
 	}
 	ctx, cancel := context.WithTimeout(ctx, 5*time.Second)
 	defer cancel()
-	if resp, err := openLink(ctx, http.MethodHead, link, nil, o); err == nil {
+	if resp, err := openLink(ctx, answerTime, http.MethodHead, link, nil, o); err == nil {
 		resp.Body.Close()
 		if t := sentType(resp.Header); !untyped(t) {
 			return t
@@ -226,6 +226,7 @@ type server struct {
 	header  http.Header     // sent with everything
 	broken  map[string]bool // names whose last answer broke off or failed
 	relays  chan struct{}   // one for each request to the server of a link
+	wait    time.Duration   // for the answer of such a server
 	stop    context.CancelFunc
 	sent    map[string]bool // names that were sent to their end
 }
@@ -267,7 +268,7 @@ func newServer(addr, tvIP string, header http.Header) (*server, error) {
 	rand.Read(b)
 	ctx, stop := context.WithCancel(context.Background())
 	s := &server{ln: ln, prefix: "/" + hex.EncodeToString(b) + "/", routes: map[string]http.HandlerFunc{}, broken: map[string]bool{},
-		sent: map[string]bool{}, header: header, relays: make(chan struct{}, maxRelays), stop: stop}
+		sent: map[string]bool{}, header: header, relays: make(chan struct{}, maxRelays), wait: answerTime, stop: stop}
 	// No limit on an answer: a device that pauses stops reading.
 	s.http = &http.Server{Handler: s, ReadHeaderTimeout: serverHeaderTime, IdleTimeout: 2 * time.Minute, ErrorLog: log.New(serverLog{}, "", 0),
 		BaseContext: func(net.Listener) context.Context { return ctx }}

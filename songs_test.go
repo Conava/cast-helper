@@ -148,11 +148,11 @@ func TestAFailedDownloadLeavesNoFile(t *testing.T) {
 		return left
 	}
 	for _, path := range []string{"/stated", "/endless", "/broken", "/refused"} {
-		if _, err := m.download(t.Context(), srv.URL+path, &origin{}, time.Minute); err == nil || len(files()) > 0 {
+		if _, err := m.download(t.Context(), srv.URL+path, &origin{}, false); err == nil || len(files()) > 0 {
 			t.Errorf("%s: %v, left %v", path, err, files())
 		}
 	}
-	if file, err := m.download(t.Context(), srv.URL+"/ok", &origin{}, time.Minute); err != nil || len(files()) != 1 || files()[0] != file {
+	if file, err := m.download(t.Context(), srv.URL+"/ok", &origin{}, false); err != nil || len(files()) != 1 || files()[0] != file {
 		t.Errorf("%s %v, files %v", file, err, files())
 	}
 }

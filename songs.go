@@ -13,6 +13,7 @@ import (
 	"path/filepath"
 	"slices"
 	"strings"
+	"sync/atomic"
 	"syscall"
 	"time"
 )
@@ -37,10 +38,13 @@ const (
 	spaceKept = 500 << 20 // free space a conversion leaves
 )
 
-// How long a song may take to download. Tests shorten both.
+// How long a song may take to download. Tests change these.
 var (
 	downloading = 3 * time.Minute
-	unknownWait = 30 * time.Second // without a stated length, which a stream without an end hasn't either
+	// A song without a stated length may be a stream without an end. After this
+	// time it counts as one, unless more has arrived than a live one sends.
+	unknownWait       = 30 * time.Second
+	liveBytes   int64 = 5 << 20
 )
 
 const (
@@ -198,11 +202,14 @@ func guardSize(ctx context.Context, file string, limit float64) (guarded context
 	return guarded, func() { cancel(nil); <-done }
 }
 
-// download fetches a song that can't be passed on as it is.
-func (m *mediaSession) download(ctx context.Context, link string, o *origin, wait time.Duration) (file string, err error) {
-	ctx, cancel := context.WithTimeoutCause(ctx, wait, errTooSlow)
+// download fetches a song that can't be passed on as it is. It gives up early
+// on what may be a live stream.
+func (m *mediaSession) download(ctx context.Context, link string, o *origin, maybeLive bool) (file string, err error) {
+	ctx, cancel := context.WithTimeoutCause(ctx, downloading, errTooSlow)
 	defer cancel()
-	resp, err := openLink(ctx, http.MethodGet, link, nil, o)
+	ctx, giveUp := context.WithCancelCause(ctx)
+	defer giveUp(nil)
+	resp, err := openLink(ctx, answerTime, http.MethodGet, link, nil, o)
 	if err != nil {
 		return "", err
 	}
@@ -231,7 +238,15 @@ func (m *mediaSession) download(ctx context.Context, link string, o *origin, wai
 	if err != nil {
 		return "", err
 	}
-	n, err := io.Copy(f, io.LimitReader(resp.Body, limit+1))
+	var got byteCount
+	if enough := liveBytes; maybeLive {
+		defer time.AfterFunc(unknownWait, func() {
+			if got.Load() < enough {
+				giveUp(errTooSlow)
+			}
+		}).Stop()
+	}
+	n, err := io.Copy(io.MultiWriter(f, &got), io.LimitReader(resp.Body, limit+1))
 	if closed := f.Close(); err == nil {
 		err = closed
 	}
@@ -239,6 +254,14 @@ func (m *mediaSession) download(ctx context.Context, link string, o *origin, wai
 		err = errTooLarge
 	}
 	return out, err
+}
+
+// byteCount counts what is written to it.
+type byteCount struct{ atomic.Int64 }
+
+func (c *byteCount) Write(p []byte) (int, error) {
+	c.Add(int64(len(p)))
+	return len(p), nil
 }
 
 // sound is what is known about a song, 0 for what isn't.
