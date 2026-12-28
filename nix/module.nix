@@ -31,7 +31,7 @@ in
       cfg.package
     ] ++ lib.optional cfg.airPlayEnable (pkgs.callPackage ./doubletake.nix { });
 
-    # Devices are found through Avahi.
+    # Chromecast and AirPlay devices are found through Avahi.
     services.avahi.enable = true;
 
     networking.firewall = {

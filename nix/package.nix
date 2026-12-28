@@ -68,7 +68,7 @@ buildGoModule {
   '';
 
   meta = {
-    description = "Cast a Linux desktop to Chromecast and AirPlay devices";
+    description = "Cast a Linux desktop to Chromecast and AirPlay devices, and media to DLNA and Sonos devices";
     homepage = "https://github.com/Conava/cast-helper";
     license = lib.licenses.mit;
     platforms = [
