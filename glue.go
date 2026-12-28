@@ -216,7 +216,18 @@ func (h *helper) keepLocked(s activeSession, was map[string]device) {
 			h.devices[tv.ID] = tv
 			return
 		}
-		old.also = slices.DeleteFunc(slices.Clone(old.also), func(id string) bool { _, ok := byID(h.devices, id); return ok })
+		old.also = slices.Clone(old.also)
+		if old.has("chromecast") { // what is left of the TV would be a second device
+			for _, other := range old.also {
+				if tv, ok := h.devices[other]; ok && tv.Host == old.Host {
+					delete(h.devices, other)
+					old.also = append(old.also, tv.also...)
+				}
+			}
+			slices.Sort(old.also)
+			old.also = slices.Compact(old.also)
+		}
+		old.also = slices.DeleteFunc(old.also, func(id string) bool { _, ok := byID(h.devices, id); return ok })
 		h.devices[old.ID] = old
 		return
 	}

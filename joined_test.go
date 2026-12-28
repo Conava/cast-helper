@@ -347,6 +347,65 @@ func TestATVWithChromecastKeepsItsID(t *testing.T) {
 	}
 }
 
+// The cast keeps its device in the list, and what is left of the TV is no second one.
+func TestATVThatLosesChromecastDuringItsCastIsListedOnce(t *testing.T) {
+	cast, air, player := chromecastPart(tvAddr), airplayPart("tv", tvAddr), rendererPart("tv", tvAddr)
+	const tv = `chromecast:c chromecast airplay+chromecast "Cast"`
+	for name, left := range map[string]struct{ mdns, upnp []device }{
+		"AirPlay and DLNA are left": {merged(air), []device{player}},
+		"AirPlay is left":           {merged(air), nil},
+		"DLNA is left":              {nil, []device{player}},
+	} {
+		h := newHelper()
+		h.finds(t, "upnp", player)
+		h.finds(t, "mdns", merged(cast, air)...)
+		s := queueOn(h, "chromecast:c")
+		h.finds(t, "mdns", left.mdns...)
+		h.finds(t, "upnp", left.upnp...)
+		if got := h.lists(); got != tv {
+			t.Errorf("%s: %s, want %s", name, got, tv)
+		}
+		for _, id := range []string{"airplay:tv", "dlna:tv"} {
+			if d, _ := byID(h.devices, id); d.ID != "chromecast:c" {
+				t.Errorf("%s: %s leads to %q", name, id, d.ID)
+			}
+		}
+		h.finds(t, "mdns", merged(cast, air)...)
+		if got := h.lists(); got != tv {
+			t.Errorf("%s, then all: %s, want %s", name, got, tv)
+		}
+		h.finds(t, "mdns", left.mdns...)
+		h.endSession(s, "", nil)
+		if got := h.lists(); strings.Contains(got, "chromecast") {
+			t.Errorf("%s, after the cast: %s", name, got)
+		}
+	}
+
+	// The cast began before Chromecast was found, and then AirPlay is lost.
+	h := newHelper()
+	h.finds(t, "mdns", merged(air)...)
+	queueOn(h, "airplay:tv")
+	h.finds(t, "mdns", merged(cast, air)...)
+	h.finds(t, "mdns", merged(cast)...)
+	if got, want := h.lists(), `airplay:tv chromecast airplay+chromecast "Cast"`; got != want {
+		t.Errorf("a cast to its AirPlay id: %s, want %s", got, want)
+	}
+
+	// Another device at the address, and the AirPlay half at another address.
+	for name, other := range map[string]device{
+		`airplay:other airplay airplay "[LG] other"`: airplayPart("other", tvAddr),
+		`airplay:tv airplay airplay "[LG] tv"`:       airplayPart("tv", "10.0.0.7"),
+	} {
+		h := newHelper()
+		h.finds(t, "mdns", merged(cast, air)...)
+		queueOn(h, "chromecast:c")
+		h.finds(t, "mdns", merged(other)...)
+		if got, want := h.lists(), name+"; "+tv; got != want {
+			t.Errorf("got %s, want %s", got, want)
+		}
+	}
+}
+
 func TestARendererBelongsToOneTV(t *testing.T) {
 	h := newHelper()
 	h.finds(t, "upnp", rendererPart("r", tvAddr))
