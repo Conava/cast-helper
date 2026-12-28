@@ -1,12 +1,14 @@
 package main
 
 import (
+	"log"
 	"slices"
 	"sync"
 )
 
-// orders are the commands waiting for a device that takes seconds to follow
-// each. Adding one never waits, and what a later one makes pointless is dropped.
+// orders are the commands waiting for a cast. Adding one never waits. For a
+// renderer, which takes seconds to follow each, what a later one makes pointless
+// is dropped.
 type orders struct {
 	mu      sync.Mutex
 	waiting []command
@@ -25,7 +27,30 @@ func ofKind(kinds []string) func(command) bool {
 	return func(c command) bool { return slices.Contains(kinds, c.Cmd) }
 }
 
-// add puts a command in line for a queue of so many items.
+// maxWaiting bounds the commands for a Chromecast, more than a move can bring.
+const maxWaiting = 3 * maxEarly
+
+// put puts a command in line as it is.
+func (o *orders) put(c command) {
+	o.mu.Lock()
+	defer o.mu.Unlock()
+	if len(o.waiting) >= maxWaiting {
+		log.Printf("dropped %s: too many commands wait", c.Cmd)
+		return
+	}
+	o.waiting = append(o.waiting, c)
+	o.wake()
+}
+
+// putBack puts a command that was taken in front again.
+func (o *orders) putBack(c command) {
+	o.mu.Lock()
+	defer o.mu.Unlock()
+	o.waiting = slices.Insert(o.waiting, 0, c)
+	o.wake()
+}
+
+// add puts a command in line for a queue of so many items, merged with others.
 func (o *orders) add(c command, items int) {
 	o.mu.Lock()
 	defer o.mu.Unlock()

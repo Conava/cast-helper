@@ -637,16 +637,21 @@ func TestCommandsLeftByARenderer(t *testing.T) {
 		}
 		return names
 	}
-	m.expect([]command{{Cmd: "next"}, {Cmd: "pause"}, {Cmd: "next"}})
+	expect := func(cmds ...string) {
+		for _, c := range cmds {
+			m.control(command{Cmd: c})
+		}
+	}
+	expect("next", "pause", "next")
 	if got := names(m.unread()); !slices.Equal(got, []string{"next", "next"}) {
 		t.Errorf("left %v", got)
 	}
 	m.orders.miss(command{Cmd: "seek"}) // the device didn't answer
-	m.expect([]command{{Cmd: "pause"}})
+	expect("pause")
 	if got := names(m.unread()); !slices.Equal(got, []string{"seek", "pause"}) {
 		t.Errorf("left %v", got)
 	}
-	m.expect([]command{{Cmd: "previous"}, {Cmd: "previous"}, {Cmd: "next"}, {Cmd: "repeat"}})
+	expect("previous", "previous", "next", "repeat")
 	if got := names(m.unread()); !slices.Equal(got, []string{"previous", "repeat"}) {
 		t.Errorf("left %v", got)
 	}
@@ -925,5 +930,157 @@ func TestAWaitingCastDoesntKeepCommandsWithoutEnd(t *testing.T) {
 	p.keepLocked(command{Cmd: "pause"})
 	if n := len(p.early); n != maxEarly+1 {
 		t.Errorf("%d commands wait", n)
+	}
+}
+
+// What a device was told but hadn't done yet moves along, and nothing twice.
+func TestAMoveTakesTheCommandInWorkAlong(t *testing.T) {
+	seek := command{Cmd: "seek", Position: 40}
+	for name, c := range map[string]struct {
+		send  command
+		stuck string
+		want  func(to *fakeRenderer) bool
+		index int
+	}{
+		"a seek":   {seek, "Seek", func(to *fakeRenderer) bool { return to.playsAt(40) }, 0},
+		"a pause":  {command{Cmd: "pause"}, "Pause", func(to *fakeRenderer) bool { return to.has(func() bool { return to.state == "PAUSED_PLAYBACK" }) }, 0},
+		"one step": {command{Cmd: "next"}, "SetAVTransportURI", func(to *fakeRenderer) bool { return to.playsAt(0) }, 1},
+	} {
+		t.Run(name, func(t *testing.T) {
+			isolate(t)
+			from, to := newFakeRenderer(t, "Study", false), newFakeRenderer(t, "Kitchen", true)
+			h, client, events := castClient(t, from.device())
+			h.setFound(t.Context(), "upnp", []device{to.device()}, nil)
+			var q []commandItem
+			for _, n := range []string{"a.mp3", "b.mp3", "c.mp3"} {
+				q = append(q, commandItem{Path: song(t, n).Source})
+			}
+			h.handle(command{Cmd: "queue", Device: "dlna:Study", Items: q}, client)
+			events.has(t, `"playerState":"PLAYING"`)
+			never := make(chan struct{})
+			t.Cleanup(func() { close(never) })
+			was := count(from.did(), c.stuck)
+			from.set(func() { from.late[c.stuck] = never })
+			h.handle(c.send, client)
+			eventually(t, "the device has it", func() bool { return count(from.did(), c.stuck) > was })
+			h.handle(command{Cmd: "move", Device: "sonos:Kitchen"}, client)
+			eventually(t, "it arrives", func() bool { return c.want(to) })
+			if early(func() bool { return !c.want(to) || h.current().status()["index"] != c.index }) {
+				t.Errorf("the device did %v, state %v", to.did(), h.current().status())
+			}
+		})
+	}
+	t.Run("a seek on a Chromecast", func(t *testing.T) {
+		isolate(t)
+		tv, tv2 := newFakeTV(t), newFakeTV(t)
+		tv.deaf = "SEEK"
+		dev := func(id string, tv *fakeTV) device {
+			return device{ID: id, Host: "127.0.0.1", Port: tv.port, Protocols: []string{"chromecast"}}
+		}
+		h, c, events := castClient(t, dev("tv", tv), dev("tv2", tv2))
+		h.handle(command{Cmd: "play", Device: "tv", URL: linkA}, c)
+		events.has(t, `"playerState":"PLAYING"`)
+		m := h.current().(*mediaSession)
+		h.handle(seek, c)
+		eventually(t, "it is sent", func() bool { m.mu.Lock(); defer m.mu.Unlock(); return m.seeking != 0 })
+		h.handle(command{Cmd: "move", Device: "tv2"}, c)
+		eventually(t, "it goes on", func() bool { _, loads := tv2.log(); return len(loads) == 1 })
+		tv2.mu.Lock()
+		defer tv2.mu.Unlock()
+		if at := tv2.starts[0]; at != 40 {
+			t.Errorf("goes on at %v", at)
+		}
+	})
+}
+
+// Whatever the cast is at when it moves, each step counts once.
+func TestAStepRightBeforeAMove(t *testing.T) {
+	run := func(t *testing.T, items []commandItem, ids [2]string, devs ...device) {
+		h, c, _ := castClient(t, devs...)
+		if devs[0].upnp != nil {
+			h.setFound(t.Context(), "upnp", devs, nil)
+		}
+		h.handle(command{Cmd: "queue", Device: ids[0], Items: items, Repeat: "show"}, c)
+		want := 0
+		for i := range 30 {
+			step := []string{"next", "previous", "next", "next"}[i%4]
+			want += map[string]int{"next": 1, "previous": len(items) - 1}[step]
+			cast := func() bool {
+				m, plays := h.current().(*mediaSession)
+				return plays && m.status()["phase"] == "casting"
+			}
+			if i%3 > 0 { // else it is still starting
+				eventually(t, "it plays", cast)
+			}
+			h.handle(command{Cmd: step}, c)
+			h.handle(command{Cmd: "move", Device: ids[(i+1)%2]}, c)
+		}
+		index := func() any { return h.current().status()["index"] }
+		eventually(t, "the last one begins", func() bool { _, plays := h.current().(*mediaSession); return plays })
+		eventually(t, "all steps are done", func() bool { return index() == want%len(items) })
+		if early(func() bool { return index() != want%len(items) }) {
+			t.Errorf("at %v instead of %d", index(), want%len(items))
+		}
+	}
+	t.Run("Chromecast", func(t *testing.T) {
+		isolate(t)
+		dev := func(id string) device {
+			return device{ID: id, Host: "127.0.0.1", Port: newFakeTV(t).port, Protocols: []string{"chromecast"}}
+		}
+		links := []commandItem{{URL: linkA}, {URL: linkB}, {URL: photoA}, {URL: photoB}, {URL: linkA + "?2"}}
+		run(t, links, [2]string{"tv", "tv2"}, dev("tv"), dev("tv2"))
+	})
+	t.Run("DLNA", func(t *testing.T) {
+		isolate(t)
+		var songs []commandItem
+		for _, name := range []string{"a.mp3", "b.mp3", "c.mp3", "d.mp3", "e.mp3"} {
+			songs = append(songs, commandItem{Path: song(t, name).Source})
+		}
+		run(t, songs, [2]string{"dlna:Study", "dlna:Attic"}, newFakeRenderer(t, "Study", false).device(), newFakeRenderer(t, "Attic", false).device())
+	})
+}
+
+// The move reads the item and the command one after the other, while the loop
+// of the old cast can still be at it.
+func TestTheCommandInWork(t *testing.T) {
+	for _, dev := range []device{{}, {upnp: &upnpDevice{}}} {
+		cast := func() *mediaSession {
+			m := newMediaSession(newHelper(), dev, asSources(linkA, linkB), 0, queueOptions{})
+			m.control(command{Cmd: "next"})
+			m.control(command{Cmd: "seek", Position: 5})
+			if c, ok := m.take(); !ok || c.Cmd == "seek" {
+				t.Fatalf("took %q first", c.Cmd)
+			}
+			return m
+		}
+		left := func(m *mediaSession) (names string) {
+			for _, c := range m.unread() {
+				names += c.Cmd + " "
+			}
+			return names
+		}
+		m := cast()
+		m.Stop()
+		if m.did(); m.showing(1) != nil || m.index != 0 {
+			t.Error("the stopped cast goes on")
+		}
+		if c, ok := m.take(); ok {
+			t.Errorf("the stopped cast took %q", c.Cmd)
+		}
+		if got := left(m); got != "next seek " {
+			t.Errorf("not shown yet: left %q", got)
+		}
+		m = cast()
+		m.showing(1)
+		m.Stop()
+		if got := left(m); got != "seek " {
+			t.Errorf("shown: left %q", got)
+		}
+		m = cast()
+		m.did()
+		m.Stop()
+		if got := left(m); got != "seek " {
+			t.Errorf("done: left %q", got)
+		}
 	}
 }

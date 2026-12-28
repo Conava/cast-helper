@@ -365,15 +365,14 @@ func (h *helper) handle(c command, from *client) {
 		if c.Cmd == "edit" {
 			c.sources = queueSources(c.Items)
 		}
-		h.mu.Lock()
-		m, _ := h.sess.(*mediaSession)
-		if p, waits := h.sess.(*pendingSession); waits {
-			p.keepLocked(c)
+		h.mu.Lock() // or a move could leave it behind
+		switch s := h.sess.(type) {
+		case *pendingSession:
+			s.keepLocked(c)
+		case *mediaSession:
+			s.control(c)
 		}
 		h.mu.Unlock()
-		if m != nil {
-			m.control(c)
-		}
 	case "stop":
 		h.stop()
 	case "volume":
@@ -648,6 +647,9 @@ func (m *mediaSession) again() func(device) activeSession {
 	m.mu.Lock() // once for all of it, or an edit could come in between
 	index, opts, srcs := m.index, m.opts, m.sourcesLocked()
 	opts.StartAt = m.positionLocked() // also of an item that still waits to be moved there
+	if m.seeking != 0 && m.items[index] == m.loaded {
+		opts.StartAt = m.seekTo
+	}
 	m.mu.Unlock()
 	return func(d device) activeSession { return newMediaSession(m.h, d, srcs, index, opts) }
 }
@@ -739,7 +741,9 @@ func (h *helper) begin(p *pendingSession, from *client) {
 	}
 	s := p.create(d)
 	if m, ok := s.(*mediaSession); ok {
-		m.expect(p.early)
+		for _, c := range p.early {
+			m.control(c)
+		}
 	}
 	h.sess, h.running, h.last = s, &runningCast{s, h.owner, make(chan struct{})}, s
 	h.mu.Unlock()
@@ -809,6 +813,9 @@ func (h *helper) moveAndUnlock(id string, from *client) {
 	renderer := strings.HasPrefix(id, "dlna:")
 	if !known && (renderer || strings.HasPrefix(id, "sonos:")) {
 		to.upnp = &upnpDevice{}
+	}
+	if m, plays := s.(*mediaSession); plays {
+		m.Stop() // from here on, it carries out no command that the next one does
 	}
 	create := m.again()
 	moved := create(to)

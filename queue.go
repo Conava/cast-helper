@@ -41,7 +41,6 @@ type mediaSession struct {
 	cancel context.CancelFunc
 	told   atomic.Bool // to stop
 	done   chan struct{}
-	cmds   chan command
 	ready  chan *queueItem // an item finished preparing
 
 	mu        sync.Mutex
@@ -71,9 +70,12 @@ type mediaSession struct {
 	loaded    *queueItem // what st is about: another item is shown while that is prepared, or failed
 	startItem *queueItem // begins at startAt, until the device has been told
 	startAt   float64
-	early     []request   // for the current item, which the device hasn't loaded yet
+	early     []request // for the current item, which the device hasn't loaded yet
+	seeking   int64     // the request of a seek the device hasn't answered
+	seekTo    float64
 	hold      atomic.Bool // a renderer pauses what plays next as soon as it does
-	orders    *orders     // commands for a DLNA renderer or Sonos speaker
+	orders    *orders     // commands that wait for the run loop
+	doing     *command    // the one it carries out, until its item is shown or it is done
 	renderer  *renderer   // while playing on a DLNA renderer or Sonos speaker
 }
 
@@ -171,7 +173,7 @@ func newQueueItem(src queueSource) *queueItem {
 func newMediaSession(h *helper, d device, sources []queueSource, index int, opts queueOptions) *mediaSession {
 	ctx, cancel := context.WithCancel(context.Background())
 	m := &mediaSession{h: h, dev: d, opts: opts, ctx: ctx, cancel: cancel, done: make(chan struct{}),
-		cmds: make(chan command, 8), orders: newOrders(), ready: make(chan *queueItem, 8), phase: "starting", index: index}
+		orders: newOrders(), ready: make(chan *queueItem, 8), phase: "starting", index: index}
 	for _, s := range sources {
 		m.items = append(m.items, newQueueItem(s))
 	}
@@ -319,30 +321,41 @@ func (m *mediaSession) SetVolume(level float64) {
 
 // control hands a command to the run loop, which owns the queue.
 func (m *mediaSession) control(c command) {
-	if m.dev.upnp != nil {
-		m.mu.Lock()
-		items := len(m.items)
-		m.mu.Unlock()
-		m.orders.add(c, items)
+	if m.dev.upnp == nil {
+		m.orders.put(c)
 		return
 	}
-	select {
-	case m.cmds <- c:
-	case <-m.ctx.Done():
-	}
+	m.mu.Lock()
+	items := len(m.items)
+	m.mu.Unlock()
+	m.orders.add(c, items)
 }
 
-// expect takes the commands that came before the session, which doesn't run
-// yet. They all have to fit, as nothing reads them until it does.
-func (m *mediaSession) expect(early []command) {
-	m.cmds = make(chan command, cap(m.cmds)+len(early))
-	for _, c := range early {
-		m.control(c)
+// take is the next command to carry out. A stopped session leaves the rest, for
+// the one that goes on elsewhere.
+func (m *mediaSession) take() (c command, ok bool) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	if m.ctx.Err() != nil {
+		return c, false
+	}
+	if c, ok = m.orders.take(); ok {
+		m.doing = &c
+	}
+	return c, ok
+}
+
+// did notes that a command is done, unless a stop could have cut it short.
+func (m *mediaSession) did() {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	if m.ctx.Err() == nil {
+		m.doing = nil
 	}
 }
 
 // unread takes the commands that a stopped session has left, first those for the
-// item that it hadn't loaded.
+// item that it hadn't loaded, then the one it was at.
 func (m *mediaSession) unread() (left []command) {
 	m.mu.Lock()
 	cur := m.items[m.index]
@@ -360,15 +373,13 @@ func (m *mediaSession) unread() (left []command) {
 			left = append(left, command{Cmd: "subtitles", On: len(r.extra["activeTrackIds"].([]int)) > 0})
 		}
 	}
+	if m.doing != nil {
+		m.orders.putBack(*m.doing)
+		m.doing = nil
+	}
 	m.mu.Unlock()
 	m.orders.again()
 	for {
-		select {
-		case c := <-m.cmds:
-			left = append(left, c)
-			continue
-		default:
-		}
 		c, ok := m.orders.take()
 		if !ok {
 			return left
@@ -414,6 +425,11 @@ func (m *mediaSession) send(typ string, extra map[string]any) {
 	req := map[string]any{"type": typ, "mediaSessionId": sid, "requestId": id}
 	for k, v := range extra {
 		req[k] = v
+	}
+	if typ == "SEEK" {
+		m.mu.Lock()
+		m.seeking, m.seekTo = id, extra["currentTime"].(float64)
+		m.mu.Unlock()
 	}
 	c.send(tr, nsMedia, req)
 }
@@ -554,6 +570,7 @@ func (m *mediaSession) run() (code string, err error) {
 		yt, _ := parseYouTube(m.video.source)
 		yt.start = max(yt.start, int(m.startOf(m.video)))
 		m.st, m.startItem = playerStatus{follow: true, CurrentTime: float64(yt.start)}, nil
+		m.seeking = 0
 		m.mu.Unlock()
 		if err := playOnYouTube(m.ctx, cast, transport, yt); err != nil {
 			return err
@@ -617,6 +634,10 @@ func (m *mediaSession) run() (code string, err error) {
 		advance, failing = nil, false
 		m.mu.Lock()
 		it := m.showing(i)
+		if it == nil {
+			m.mu.Unlock()
+			return
+		}
 		status, photo := it.status, it.photo()
 		m.mu.Unlock()
 		debugf("showing %d of %d: %q (%s)", i+1, len(m.items), it.title, status)
@@ -727,6 +748,7 @@ func (m *mediaSession) run() (code string, err error) {
 		if failErr != nil {
 			return stopped(failCode, failErr)
 		}
+		m.did()
 		select {
 		case <-m.ctx.Done():
 			return "", nil
@@ -748,7 +770,8 @@ func (m *mediaSession) run() (code string, err error) {
 			if !ended() {
 				advance = nil
 			}
-		case c := <-m.cmds:
+		case <-m.orders.added:
+			c, _ := m.take()
 			switch c.Cmd {
 			case "next":
 				step(1)
@@ -857,6 +880,9 @@ func (m *mediaSession) run() (code string, err error) {
 					continue
 				}
 				idle, err := m.st.update(msg.payload)
+				if requestIDOf(msg.payload) == m.seeking {
+					m.seeking = 0
+				}
 				cur := m.items[m.index]
 				title, photo := cur.title, cur.photo()
 				m.mu.Unlock()
@@ -1011,7 +1037,7 @@ func (m *mediaSession) load(it *queueItem) {
 	id := m.requestID
 	m.loadReq = id
 	start := m.startOf(it)
-	m.st, m.loaded, m.startItem = playerStatus{CurrentTime: start}, it, nil
+	m.st, m.loaded, m.startItem, m.seeking = playerStatus{CurrentTime: start}, it, nil, 0
 	if !m.holds(it, "EDIT_TRACKS_INFO") {
 		m.subsOn = it.media.subURL != ""
 	}
@@ -1189,9 +1215,16 @@ func (m *mediaSession) stepTo(delta int) int {
 	return (i%n + n) % n
 }
 
-// showing makes the item at i the current one. Clients see it together with
-// what goes on, or it would seem to play already. Called with mu held.
+// showing makes the item at i the current one, which is all of a command that
+// asks for it. Once the session is stopped it returns nil and leaves everything
+// to the cast that goes on elsewhere, or that would move twice. Clients see the
+// item together with what goes on, or it would seem to play already. Called with
+// mu held.
 func (m *mediaSession) showing(i int) *queueItem {
+	if m.ctx.Err() != nil {
+		return nil
+	}
+	m.doing = nil
 	if i != m.index {
 		m.itemLeft = m.opts.Times
 		m.early = nil

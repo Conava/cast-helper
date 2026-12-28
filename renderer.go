@@ -694,6 +694,7 @@ func (l *rendererLoop) run(stopped func(string, error) (string, error)) (string,
 		if l.over {
 			return stopped(l.code, l.err)
 		}
+		m.did()
 		select {
 		case <-m.ctx.Done():
 			return "", nil
@@ -721,7 +722,7 @@ func (l *rendererLoop) run(stopped func(string, error) (string, error)) (string,
 			m.mu.Unlock()
 			l.goOn(i)
 		case <-m.orders.added:
-			if c, ok := m.orders.take(); ok {
+			if c, ok := m.take(); ok {
 				l.command(c)
 			}
 		}
@@ -756,6 +757,10 @@ func (l *rendererLoop) show(i int) {
 	l.advance, l.pending = nil, nil
 	m.mu.Lock()
 	it := m.showing(i)
+	if it == nil {
+		m.mu.Unlock()
+		return
+	}
 	m.st = playerStatus{PlayerState: "BUFFERING", CurrentTime: m.startOf(it), at: time.Now()}
 	status, code, err, title := it.status, it.code, it.err, it.title
 	if status == "failed" && it.refused != nil && !it.converted { // converting it didn't help, as it is it may play another time
@@ -793,6 +798,9 @@ func (l *rendererLoop) prune() {
 // failed reports an item that can't be played and moves on after a moment.
 func (l *rendererLoop) failed(code string, err error) {
 	m := l.m
+	if m.ctx.Err() != nil {
+		return // it was cut short, and a move takes its position along
+	}
 	l.failures++
 	if l.touched && !l.photo { // without a photo the screen would only go dark
 		l.stop() // the item before can still play
@@ -1223,7 +1231,10 @@ func (l *rendererLoop) wentOn(r report) {
 	i := m.afterEnd()
 	wanted := i >= 0 && m.items[i] == g.item
 	if wanted {
-		m.showing(i)
+		if m.showing(i) == nil {
+			m.mu.Unlock()
+			return
+		}
 		m.itemLeft = m.opts.Times
 	}
 	m.mu.Unlock()

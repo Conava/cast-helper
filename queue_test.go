@@ -186,6 +186,7 @@ type fakeTV struct {
 	starts   []float64
 	fails    string // the file name that doesn't load
 	silent   bool   // doesn't say what becomes of a load
+	deaf     string // the type of request it doesn't answer
 	send     func(status map[string]any)
 }
 
@@ -260,6 +261,12 @@ func (f *fakeTV) serve(c net.Conn) {
 			}
 		}
 		json.Unmarshal(m.payload, &req)
+		f.mu.Lock()
+		deaf := f.deaf == req.Type && req.Type != ""
+		f.mu.Unlock()
+		if deaf {
+			continue
+		}
 		switch req.Type {
 		case "STOP":
 			if m.ns == nsMedia {
