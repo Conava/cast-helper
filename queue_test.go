@@ -753,3 +753,39 @@ func TestTitlesOfLinks(t *testing.T) {
 		}
 	}
 }
+
+func TestStopWhileConnecting(t *testing.T) {
+	isolate(t)
+	tv := newFakeTV(t)
+	// The way to the TV that passes nothing on yet.
+	ln, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { ln.Close() })
+	connecting, goOn := make(chan struct{}), make(chan struct{})
+	go func() {
+		c, err := ln.Accept()
+		if err != nil {
+			return
+		}
+		defer c.Close()
+		close(connecting)
+		<-goOn
+		on, err := net.Dial("tcp", "127.0.0.1:"+strconv.Itoa(tv.port))
+		if err != nil {
+			return
+		}
+		defer on.Close()
+		go io.Copy(on, c)
+		io.Copy(c, on)
+	}()
+	c := startCastOn(t, &fakeTV{port: ln.Addr().(*net.TCPAddr).Port}, queueOptions{}, 0, linkA)
+	<-connecting
+	c.Stop()
+	close(goOn)
+	<-c.ended
+	if launches, _ := tv.log(); len(launches) > 0 {
+		t.Errorf("launched %v after the stop", launches)
+	}
+}

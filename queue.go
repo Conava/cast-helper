@@ -361,6 +361,9 @@ func (m *mediaSession) run() (code string, err error) {
 	m.mu.Lock()
 	m.cast = cast
 	m.mu.Unlock()
+	if m.ctx.Err() != nil {
+		return "", nil
+	}
 	var transport, sessionID string
 	undo.add(func() {
 		if sessionID != "" {
