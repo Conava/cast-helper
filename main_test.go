@@ -340,9 +340,33 @@ func TestWhichProtocolMirrors(t *testing.T) {
 		{"chromecast", true, "*main.session"},
 		{"airplay", false, "*main.airplaySession"},
 	} {
-		s := newHelper().mirror(device{Protocols: strings.Fields(c.protocols)}, castOptions{}, c.airplay)
+		s := newHelper().mirror(device{Protocols: strings.Fields(c.protocols)}, castOptions{Protocol: map[bool]string{true: "airplay"}[c.airplay]})
 		if got := fmt.Sprintf("%T", s); got != c.want {
 			t.Errorf("%s, AirPlay asked for: %v: got %s", c.protocols, c.airplay, got)
+		}
+	}
+}
+
+func TestAMovedMirrorKeepsItsOptions(t *testing.T) {
+	both := device{ID: "tv2", Protocols: []string{"airplay", "chromecast"}}
+	for _, protocol := range []string{"", "airplay"} {
+		asked := castOptions{Audio: "both", Width: 2560, Height: 1440, FPS: 60, Kbps: 9000, Codec: "h264", Delay: 300, Protocol: protocol, AirplayPorts: "47840-47849"}
+		for _, from := range []device{{ID: "tv", Protocols: []string{"chromecast"}}, {ID: "tv", Protocols: []string{"airplay"}}} {
+			h := newHelper()
+			var opts castOptions
+			switch s := h.mirror(from, asked).(movable).again()(both).(type) {
+			case *session:
+				if opts = s.opts; protocol == "airplay" {
+					t.Error("moved to Chromecast, though the user chose AirPlay")
+				}
+			case *airplaySession:
+				if opts = s.opts; protocol != "airplay" {
+					t.Error("moved to AirPlay")
+				}
+			}
+			if opts != asked {
+				t.Errorf("from %v: options %+v, want %+v", from.Protocols, opts, asked)
+			}
 		}
 	}
 }

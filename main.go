@@ -308,7 +308,7 @@ func (h *helper) handle(c command, from *client) {
 	case "discover":
 		h.setDiscovery(from, c.On)
 	case "start":
-		h.start(c.Device, from, func(d device) activeSession { return h.mirror(d, c.castOptions, c.Protocol == "airplay") })
+		h.start(c.Device, from, func(d device) activeSession { return h.mirror(d, c.castOptions) })
 	case "pair":
 		h.mu.Lock()
 		a, _ := h.sess.(*airplaySession)
@@ -620,20 +620,20 @@ func (s *session) again() func(device) activeSession {
 	s.mu.Lock()
 	opts := s.opts
 	s.mu.Unlock()
-	return func(d device) activeSession { return s.h.mirror(d, opts, false) }
+	return func(d device) activeSession { return s.h.mirror(d, opts) }
 }
 
 func (a *airplaySession) again() func(device) activeSession {
-	return func(d device) activeSession { return a.h.mirror(d, a.opts, false) }
+	return func(d device) activeSession { return a.h.mirror(d, a.opts) }
 }
 
 // mirror creates a mirroring cast: over Chromecast, unless the device only
 // speaks AirPlay or the user chose that for one with both.
-func (h *helper) mirror(d device, opts castOptions, airplay bool) activeSession {
+func (h *helper) mirror(d device, opts castOptions) activeSession {
 	switch {
 	case d.upnp != nil:
 		return newRefusedMirror(d)
-	case d.has("airplay") && (airplay || !d.has("chromecast")):
+	case d.has("airplay") && (opts.Protocol == "airplay" || !d.has("chromecast")):
 		return newAirplaySession(h, d, opts)
 	}
 	return newSession(h, d, opts)

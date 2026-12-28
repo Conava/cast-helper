@@ -559,7 +559,7 @@ func TestMovingAMirrorToARendererKeepsIt(t *testing.T) {
 		return func(d device) activeSession { return newMediaSession(h, d, asSources(linkA), 0, queueOptions{}) }
 	}
 	mirror := func(h *helper) func(device) activeSession {
-		return func(d device) activeSession { return h.mirror(d, castOptions{}, false) }
+		return func(d device) activeSession { return h.mirror(d, castOptions{}) }
 	}
 	tv := device{ID: "tv", Protocols: []string{"chromecast"}}
 	pending := func(create func(h *helper) func(device) activeSession) func(h *helper) activeSession {
