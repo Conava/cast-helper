@@ -276,7 +276,7 @@ func (h *helper) serveClient(c *client, r io.Reader) {
 }
 
 // version is this release; the release workflow checks the tag against it.
-const version = "0.3.2"
+const version = "0.4.0"
 
 // protocolVersion goes up when commands or events are added. Changes are
 // additive, so a client needs a helper with at least its own number.
@@ -417,23 +417,25 @@ func (e *missingError) Error() string {
 
 // need returns a missingError when a feature's packages aren't installed.
 func need(feature string) error {
-	missing := missingFor(feature)
+	distro := distroFamily()
+	missing := missingFor(distro, feature)
 	if len(missing) == 0 {
 		return nil
 	}
 	rescan()
-	if missing = missingFor(feature); len(missing) == 0 {
+	if slices.ContainsFunc(missing, func(d depState) bool { return d.ID == gpuPackage || d.ID == cpuPackage }) {
+		forgetFailedNVENC() // the cast or conversion tests it again
+	}
+	missing = missingFor(distro, feature)
+	if len(missing) == 0 {
 		return nil
 	}
-	err := &missingError{feature: feature, missing: missing}
-	distro := distroFamily()
-	for _, d := range dependencies {
-		if !slices.Contains(missing, d.ID) {
-			continue
-		}
-		if gap := d.gap(distro); gap != nil {
+	err := &missingError{feature: feature}
+	for _, d := range missing {
+		err.missing = append(err.missing, d.ID)
+		if d.gap != nil {
 			dep := map[string]any{"id": d.ID}
-			gap.addTo(dep)
+			d.gap.addTo(dep)
 			err.deps = append(err.deps, dep)
 		}
 	}

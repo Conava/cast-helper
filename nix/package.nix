@@ -43,6 +43,7 @@ buildGoModule {
 
   # GStreamer is loaded at run time (purego), so the binary needs to find its
   # libraries and plugins, and the tools it calls, without help from the system.
+  # NVIDIA's libraries come with the system's driver, so they are searched last.
   postInstall = ''
     wrapProgram $out/bin/cast-helper \
       --prefix LD_LIBRARY_PATH : ${
@@ -51,6 +52,7 @@ buildGoModule {
           gst.gst-plugins-base
         ]
       } \
+      --suffix LD_LIBRARY_PATH : /run/opengl-driver/lib \
       --prefix GST_PLUGIN_SYSTEM_PATH_1_0 : ${lib.makeSearchPathOutput "lib" "lib/gstreamer-1.0" plugins} \
       --prefix PATH : ${
         lib.makeBinPath (

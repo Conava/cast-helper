@@ -18,8 +18,12 @@ const (
 	rtpHeaderSize = 12 + 7        // RTP header + Cast header
 	maxPayload    = maxPacketSize - rtpHeaderSize
 	maxUnacked    = 100 // frames in flight before deltas get dropped
+	maxInFlight   = 120 // frames in flight before nothing new is sent, as in Open Screen
 	// Only gates the "no receiver feedback" log line, not flow control.
 	feedbackGrace = 3 * time.Second
+	// How long a receiver may acknowledge no video. As long as the control
+	// channel tolerates silence, so a network that comes back in time is fine.
+	stuckAfter    = 20 * time.Second
 	ntpUnixOffset = 2208988800
 )
 
@@ -38,6 +42,12 @@ type sentFrame struct {
 // the in-flight count only grows, so until the first feedback arrives the
 // stream sends every frame, leaves the bitrate alone and retains only the
 // newest maxUnacked frames. Feedback at any time returns it to normal.
+//
+// A receiver that stops acknowledging gets one key frame, which it can skip to,
+// and up to maxInFlight frames in all. It has to acknowledge the key frame before
+// the next one is sent: more of them would only fill a slow network. The limit
+// also keeps frame ids unambiguous, because feedback carries only 8 bits of them.
+// After stuckAfter without progress in the video, stuck is closed.
 type stream struct {
 	name     string
 	conn     *net.UDPConn
@@ -57,7 +67,9 @@ type stream struct {
 	nextID      int64
 	checkpoint  int64
 	frames      map[int64]*sentFrame
-	waitKey     bool
+	waitKey     bool  // deltas are dropped until a key frame is sent
+	keyAsked    bool  // the encoder owes the key frame for that
+	resumeKey   int64 // the last key frame sent for that
 	lastRTP     uint32
 	lastRTPTime time.Time
 	lastSend    time.Time
@@ -69,6 +81,10 @@ type stream struct {
 	firstSent    time.Time // first frame; the grace period starts here
 	heard        bool      // the receiver has sent feedback
 	silentLogged bool
+
+	progress time.Time     // when the checkpoint moved, or the first frame after it was sent
+	stuck    chan struct{} // closed when the receiver no longer takes video
+	isStuck  bool
 }
 
 func newStream(name string, conn *net.UDPConn, ssrc uint32, pt byte, rate int, key, ivMask [16]byte, start time.Time, isVideo bool) *stream {
@@ -78,8 +94,8 @@ func newStream(name string, conn *net.UDPConn, ssrc uint32, pt byte, rate int, k
 	}
 	return &stream{
 		name: name, conn: conn, ssrc: ssrc, pt: pt, rate: rate, block: block, ivMask: ivMask,
-		start: start, isVideo: isVideo, seq: uint16(rand.Uint32()), checkpoint: -1,
-		frames: map[int64]*sentFrame{},
+		start: start, isVideo: isVideo, seq: uint16(rand.Uint32()), checkpoint: -1, resumeKey: -1,
+		frames: map[int64]*sentFrame{}, stuck: make(chan struct{}),
 	}
 }
 
@@ -94,22 +110,11 @@ func (s *stream) enqueue(data []byte, key bool, rtp uint32) {
 	if s.firstSent.IsZero() {
 		s.firstSent = time.Now()
 	}
-	if s.isVideo && s.heard {
-		if s.nextID-1-s.checkpoint > maxUnacked && !key {
-			if !s.waitKey {
-				log.Printf("%s: %d frames unacked, dropping until next key frame", s.name, s.nextID-1-s.checkpoint)
-				if s.keyframe != nil {
-					s.keyframe()
-				}
-			}
-			s.waitKey = true
-		}
-		if s.waitKey && !key {
-			return
-		}
-		if key {
-			s.waitKey = false
-		}
+	if s.heard && !s.admitLocked(key) {
+		return
+	}
+	if s.nextID-1 == s.checkpoint {
+		s.progress = time.Now()
 	}
 
 	id := s.nextID
@@ -159,6 +164,39 @@ func (s *stream) enqueue(data []byte, key bool, rtp uint32) {
 	}
 }
 
+// admitLocked decides whether the next frame is sent to a receiver that sends
+// feedback, and asks for a key frame when the stream needs one to go on.
+func (s *stream) admitLocked(key bool) bool {
+	inFlight := s.nextID - 1 - s.checkpoint
+	if !s.isVideo {
+		return inFlight < maxInFlight // nothing depends on a dropped packet
+	}
+	resuming := s.resumeKey > s.checkpoint
+	if key {
+		s.keyAsked = false
+		if s.waitKey || inFlight > maxUnacked {
+			if resuming {
+				s.waitKey = true
+				return false
+			}
+			s.resumeKey = s.nextID
+		}
+		s.waitKey = false
+		return true
+	}
+	if inFlight > maxInFlight || inFlight > maxUnacked && !resuming {
+		s.waitKey = true
+	}
+	if s.waitKey && !resuming && !s.keyAsked {
+		s.keyAsked = true
+		log.Printf("%s: %d frames unacked, dropping until next key frame", s.name, inFlight)
+		if s.keyframe != nil {
+			s.keyframe()
+		}
+	}
+	return !s.waitKey
+}
+
 // sendPacketLocked sends (or resends) one packet with a fresh sequence number.
 func (s *stream) sendPacketLocked(f *sentFrame, i int) {
 	p := f.packets[i]
@@ -198,6 +236,9 @@ func (s *stream) onFeedback(checkpoint byte, losses [][3]int, received []int64) 
 	defer s.mu.Unlock()
 	s.hearLocked()
 	ck := expandAtMost(checkpoint, s.nextID-1)
+	if s.checkpoint >= 0 && checkpoint == byte(s.checkpoint) {
+		ck = s.checkpoint // repeated, also when ids are more than 8 bits apart
+	}
 	if ck == s.checkpoint && time.Since(s.lastStuckLog) > time.Second && s.nextID-1 > ck {
 		s.lastStuckLog = time.Now()
 		_, have := s.frames[ck+1]
@@ -215,9 +256,11 @@ func (s *stream) onFeedback(checkpoint byte, losses [][3]int, received []int64) 
 			s.acked++
 		}
 	}
-	s.checkpoint = max(s.checkpoint, ck)
-
 	now := time.Now()
+	if ck > s.checkpoint {
+		s.checkpoint, s.progress = ck, now
+	}
+
 	for _, l := range losses {
 		f := s.frames[expandAbove(byte(l[0]), ck)]
 		if f == nil {
@@ -250,6 +293,9 @@ func (s *stream) hearLocked() {
 	if s.silentLogged {
 		log.Printf("%s: receiver feedback arrived, back to normal flow control", s.name)
 		s.silentLogged = false
+	}
+	if !s.heard {
+		s.progress = time.Now() // no progress was known of before
 	}
 	s.heard = true
 }
@@ -298,6 +344,11 @@ func (s *stream) tick(now time.Time, report bool) {
 		}
 	}
 	newest := s.nextID - 1
+	if s.isVideo && s.heard && !s.isStuck && newest > s.checkpoint && now.Sub(s.progress) > stuckAfter {
+		s.isStuck = true
+		log.Printf("%s: no frame acknowledged for %v, the receiver is stuck at %d of %d", s.name, stuckAfter, s.checkpoint, newest)
+		close(s.stuck)
+	}
 	if f := s.frames[newest]; f != nil && newest > s.checkpoint && now.Sub(s.lastSend) > 250*time.Millisecond {
 		s.sendPacketLocked(f, len(f.packets)-1)
 	}

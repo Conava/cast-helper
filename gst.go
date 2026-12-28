@@ -6,6 +6,7 @@ import (
 	"io"
 	"log"
 	"os"
+	"slices"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -51,6 +52,8 @@ var (
 	gstFeatureGetPlugin     func(feature uintptr) uintptr
 	gstPluginGetVersion     func(plugin uintptr) *byte
 	gstElementFactoryMake   func(factory string, name uintptr) uintptr
+	gstElementGetFactory    func(el uintptr) uintptr
+	gstPluginGetName        func(plugin uintptr) *byte
 	gstPadGetTemplateCaps   func(pad uintptr) uintptr
 	gstCapsToString         func(caps uintptr) *byte
 	gstFree                 func(p unsafe.Pointer) // g_free
@@ -114,6 +117,7 @@ var loadGst = loadOnce(func() error {
 			"gst_update_registry":      &gstUpdateRegistry,
 			"gst_element_factory_find": &gstElementFactoryFind, "gst_element_factory_make": &gstElementFactoryMake,
 			"gst_plugin_feature_get_plugin": &gstFeatureGetPlugin, "gst_plugin_get_version": &gstPluginGetVersion,
+			"gst_element_get_factory": &gstElementGetFactory, "gst_plugin_get_name": &gstPluginGetName,
 			"gst_pad_get_pad_template_caps": &gstPadGetTemplateCaps, "gst_caps_to_string": &gstCapsToString,
 			// From glib, a dependency of this library. The Nix package has no path to open glib by name.
 			"g_free": &gstFree, "g_error_free": &gstErrorFree,
@@ -146,6 +150,7 @@ type gstPipeline struct {
 	once            sync.Once
 	unuse           func() // see useGst
 	stopped         atomic.Bool
+	delivered       atomic.Bool // awaitOutput has seen a picture
 	failed          chan string // receives the error message if the pipeline fails
 	watch           *sourceWatch
 	busDone         chan struct{} // closed when the bus goroutine has returned
@@ -205,7 +210,7 @@ func startScreenPipeline(desc string, bounded bool) (*gstPipeline, error) {
 	return startPipeline(desc, true, bounded, nil)
 }
 
-func startPipeline(desc string, screen, bounded bool, reopen func() (int, error)) (*gstPipeline, error) {
+func startPipeline(desc string, noClock, bounded bool, reopen func() (int, error)) (*gstPipeline, error) {
 	if err := loadGst(); err != nil {
 		return nil, fmt.Errorf("loading GStreamer: %w", err)
 	}
@@ -222,21 +227,19 @@ func startPipeline(desc string, screen, bounded bool, reopen func() (int, error)
 		p.release()
 		return nil, fmt.Errorf("pipeline needs elements named enc and out")
 	}
-	if screen {
+	if noClock {
 		gstPipelineUseClock(pipe, 0)
 		if src := gstBinGetByName(pipe, "src"); src != 0 {
 			p.watch = watchSource(src, bounded)
 			p.watch.reopen = reopen
+			p.watch.watchUpload(pipe)
 		}
 	}
 	if gstElementSetState(pipe, gstStatePlaying) == 0 {
-		reason := busErrors(pipe) // going to NULL flushes the bus
+		err := refusedStart(pipe)
 		gstElementSetState(pipe, gstStateNull)
 		p.release()
-		if reason == "" {
-			return nil, fmt.Errorf("pipeline refused to start")
-		}
-		return nil, fmt.Errorf("pipeline refused to start: %s", reason)
+		return nil, err
 	}
 	if p.watch != nil {
 		go p.watchScreen()
@@ -281,6 +284,15 @@ func (p *gstPipeline) watchBus() {
 	p.failed <- reason
 }
 
+// refusedStart is the error of a pipeline that failed to start. It has to be
+// called before the pipeline goes to NULL, which empties the bus.
+func refusedStart(pipe uintptr) error {
+	if reason := busErrors(pipe); reason != "" {
+		return fmt.Errorf("pipeline refused to start: %s", reason)
+	}
+	return errors.New("pipeline refused to start")
+}
+
 // formatForgotten is how pipewiresrc of PipeWire 1.2 to 1.4 fails on every
 // format change after the first: it keeps no list of the formats it accepts.
 const formatForgotten = "unhandled format"
@@ -303,6 +315,11 @@ func (p *gstPipeline) watchScreen() {
 			switch {
 			case p.stopped.Load():
 				return
+			case w.awaitsMemory.Load() && (strings.Contains(reason, formatRefused) || strings.Contains(reason, "not-negotiated")):
+				reason = errLinear.Error() + ", and it offers no shared memory: " + reason
+				log.Printf("pipeline error: %s", reason)
+				p.failed <- reason
+				return
 			case strings.Contains(reason, formatForgotten):
 				w.renegotiate(p)
 			case w.mayBeClosing():
@@ -312,6 +329,12 @@ func (p *gstPipeline) watchScreen() {
 				p.failed <- reason
 				return
 			}
+		}
+		// Before the first picture, awaitOutput gives up on this pipeline instead.
+		if w.refused.Load() && p.delivered.Load() && !w.useSharedMemory(p) {
+			log.Printf("pipeline error: %v", errLinear)
+			p.failed <- errLinear.Error()
+			return
 		}
 		if !w.stale(time.Now()) {
 			continue
@@ -325,7 +348,7 @@ func (p *gstPipeline) watchScreen() {
 	}
 }
 
-// errorMessage is the text of an error message from the bus.
+// errorMessage is the text of an error message from the bus, in one line.
 func errorMessage(msg uintptr) string {
 	var gerr *gError
 	var debug *byte
@@ -334,7 +357,19 @@ func errorMessage(msg uintptr) string {
 	if gerr != nil {
 		defer gstErrorFree(gerr)
 	}
-	return gerrorMessage(gerr)
+	return addReason(gerrorMessage(gerr), goString(debug))
+}
+
+// addReason completes messages like "Internal data stream error." with the
+// reason, which GStreamer only puts into the debug string, after a line that
+// names the place in the code.
+func addReason(message, debug string) string {
+	message = strings.Join(strings.Fields(message), " ")
+	_, reason, _ := strings.Cut(debug, "\n")
+	if reason = strings.Join(strings.Fields(reason), " "); reason == "" {
+		return message
+	}
+	return strings.TrimSuffix(message, ".") + ": " + reason
 }
 
 // busErrors takes the errors waiting on a pipeline's bus, "" when there are none.
@@ -398,8 +433,8 @@ func (p *gstPipeline) Read(b []byte) (int, error) {
 
 // KeyFrame asks the encoder for a key frame with fresh SPS/PPS. The upstream
 // event skips the encoder's stream lock, so it can't block on a full appsink.
-// Where the event isn't enough, setting target-usage (to the value it has)
-// makes the encoder start over with an IDR frame, without blocking either.
+// Where the event isn't enough for a VA-API encoder, setting target-usage (to
+// the value it has) makes it start over with an IDR frame, without blocking either.
 func (p *gstPipeline) KeyFrame() {
 	p.use(p.keyFrame)
 }
@@ -407,13 +442,27 @@ func (p *gstPipeline) KeyFrame() {
 func (p *gstPipeline) keyFrame() {
 	var major, minor, micro, nano uint32
 	gstVersion(&major, &minor, &micro, &nano)
-	if forcesPlainI(major, minor, micro) {
+	if forcesPlainI(major, minor, micro) && fromVA(p.enc) {
 		gstUtilSetObjectArg(p.enc, "target-usage", fmt.Sprint(targetUsage))
 		return
 	}
 	pad := gstElementGetStaticPad(p.enc, "src")
 	defer gstObjectUnref(pad)
 	gstPadSendEvent(pad, gstForceKeyUnit(gstClockNone, true, 0))
+}
+
+// fromVA reports whether the va plugin made this element.
+func fromVA(el uintptr) bool {
+	factory := gstElementGetFactory(el) // not a new reference
+	if factory == 0 {
+		return false
+	}
+	plugin := gstFeatureGetPlugin(factory)
+	if plugin == 0 {
+		return false
+	}
+	defer gstObjectUnref(plugin)
+	return goString(gstPluginGetName(plugin)) == "va"
 }
 
 // forcesPlainI reports whether this GStreamer's VA encoders answer a key frame
@@ -478,6 +527,13 @@ type sourceWatch struct {
 
 	lost     chan struct{}
 	lostOnce sync.Once
+
+	limit *rateLimit // nil passes every frame
+
+	linear       linearCheck
+	refused      atomic.Bool // a buffer was dropped because it would stay black
+	inMemory     bool        // the source was told to send shared memory
+	awaitsMemory atomic.Bool // no picture has come since
 }
 
 const (
@@ -522,30 +578,39 @@ func watchSource(src uintptr, bounded bool) *sourceWatch {
 // it and reports whether to pass it on.
 func (w *sourceWatch) buffer(buf unsafe.Pointer) bool {
 	now := time.Now()
-	// The buffer can be shared. Writing is safe only while vapostproc copies it
-	// before any element that keeps buffers.
+	// The buffer can be shared. Writing is safe only while vapostproc, glupload
+	// or videoconvertscale copies it before any element that keeps buffers.
 	b := (*gstBuffer)(buf)
 	b.pts = uint64(now.Sub(w.started))
 	b.dts = b.pts
-	caps := gstPadGetCurrentCaps(w.pad)
-	pass, release := w.observe(caps, gstBufferPeekMemory(buf, 0), now)
+	caps, mem := gstPadGetCurrentCaps(w.pad), gstBufferPeekMemory(buf, 0)
+	pass, release := w.observe(caps, mem, now)
+	if release != caps && w.linear.upload != 0 {
+		w.linear.tiled = isTiled(caps)
+	}
 	if release != 0 {
 		if release != caps {
 			// vapostproc sizes its surfaces for frames in shared memory by the last
 			// allocation query, and pipewiresrc sends none when the format changes.
+			// The other ways into an encoder take the extra query too.
 			q := gstQueryNewAllocation(caps, true)
 			gstPadPeerQuery(w.pad, q)
 			gstMiniObjectUnref(q)
 		}
 		gstMiniObjectUnref(release)
 	}
-	return pass
+	if w.linear.staysBlack(mem) {
+		w.refused.Store(true)
+		return false
+	}
+	w.awaitsMemory.Store(false)
+	return pass && w.due()
 }
 
 // observe decides whether a buffer with these caps (a ref the watch takes
 // over) and first memory passes. mem is an identity token, never dereferenced:
-// after a pool rebuild a reused address can make one new frame look like a
-// repeat, which only costs that frame. release is a caps ref for the caller to
+// pipewiresrc keeps its last frame for the keepalive, so no new frame can have
+// the same address until a reconnect. release is a caps ref for the caller to
 // drop, or 0.
 func (w *sourceWatch) observe(caps, mem uintptr, now time.Time) (pass bool, release uintptr) {
 	w.mu.Lock()
@@ -608,7 +673,8 @@ func (w *sourceWatch) renegotiate(p *gstPipeline) {
 		return
 	}
 	debugf("the format of the screen cast changed, reconnecting to it")
-	gstElementSetState(w.src, gstStateNull)
+	w.stopSource()
+	w.refused.Store(false)
 	// After an error PipeWire 1.4 leaves unread messages on the connection, and
 	// the next client on it may never get an answer.
 	if w.reopen != nil {
@@ -637,7 +703,15 @@ func (w *sourceWatch) reconnectSource(stopped *atomic.Bool) bool {
 		return false
 	}
 	log.Printf("no new video frame since a format change, reconnecting to the screen cast")
-	gstElementSetState(w.src, gstStateNull)
+	w.stopSource()
+	// This freed the frame that the keepalive repeats. The next frame often gets
+	// its address, and a window that stands still sends only that one.
+	w.mu.Lock()
+	w.mem = 0
+	w.mu.Unlock()
+	if w.linear.upload != 0 {
+		gstElementSyncState(w.linear.upload)
+	}
 	gstElementSyncState(w.src)
 	return true
 }
@@ -657,6 +731,9 @@ func (w *sourceWatch) close() {
 	sources.Delete(w.id)
 	gstObjectUnref(w.pad)
 	gstObjectUnref(w.src)
+	if w.linear.upload != 0 {
+		gstObjectUnref(w.linear.upload)
+	}
 	w.mu.Lock()
 	if w.caps != 0 {
 		gstMiniObjectUnref(w.caps)
@@ -724,7 +801,10 @@ func useGst() (release func()) {
 var rescan = rescanRegistry // tests replace it
 
 // A plugin that crashed while GStreamer probed it is listed under its file name.
-var vaPlugins = []string{"va", "libgstva.so"}
+var (
+	vaPlugins = []string{"va", "libgstva.so"}
+	nvPlugins = []string{"nvcodec", "libgstnvcodec.so"}
+)
 
 var rescanMu sync.Mutex
 
@@ -732,7 +812,9 @@ var rescanMu sync.Mutex
 // started. It skips plugins it already knows, so a va plugin without an encoder
 // is removed first. One with an encoder stays, because a driver crash during a
 // new probe would blacklist it in the registry all GStreamer apps share. A
-// loaded one stays too: its types can't be registered a second time.
+// loaded one stays too: its types can't be registered a second time. The same
+// goes for nvcodec, which also stays while VA-API has an encoder and on a
+// GStreamer too old for NVENC.
 func rescanRegistry() {
 	// With updates turned off, a removed plugin would not come back.
 	if os.Getenv("GST_REGISTRY_UPDATE") == "no" || os.Getenv("GST_REGISTRY_DISABLE") == "yes" || loadGst() != nil {
@@ -740,22 +822,28 @@ func rescanRegistry() {
 	}
 	rescanMu.Lock()
 	defer rescanMu.Unlock()
-	encoder := vaEncoder() // takes registryMu itself
+	var stale []string
+	if !vaEncoder() { // takes registryMu itself, like nvEncoders
+		stale = vaPlugins
+		if _, minor, _ := gstRelease(); minor >= nvencMinor && len(nvEncoders()) == 0 {
+			stale = slices.Concat(vaPlugins, nvPlugins)
+		}
+	}
 	registryMu.Lock()
 	defer registryMu.Unlock()
 	if gstUsers.Load() > 0 {
 		return
 	}
 	registry := gstRegistryGet()
-	for _, name := range vaPlugins {
-		va := gstRegistryFindPlugin(registry, name)
-		if va == 0 {
+	for _, name := range stale {
+		plugin := gstRegistryFindPlugin(registry, name)
+		if plugin == 0 {
 			continue
 		}
-		if !encoder && !gstPluginIsLoaded(va) {
-			gstRegistryRemovePlugin(registry, va)
+		if !gstPluginIsLoaded(plugin) {
+			gstRegistryRemovePlugin(registry, plugin)
 		}
-		gstObjectUnref(va)
+		gstObjectUnref(plugin)
 	}
 	gstUpdateRegistry()
 }
@@ -791,7 +879,7 @@ func hasElement(name string) bool {
 
 // pipewireVersion is the version of the installed PipeWire, taken from its
 // GStreamer plugin, "" when unknown.
-func pipewireVersion() string {
+var pipewireVersion = func() string {
 	if loadGst() != nil {
 		return ""
 	}

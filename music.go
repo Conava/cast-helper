@@ -85,7 +85,7 @@ func probeSong(file string) songInfo {
 			return ""
 		}
 		defer gFree(unsafe.Pointer(p))
-		return cString(p)
+		return goString(p)
 	}
 	s.title, s.artist, s.album = str("title"), str("artist"), str("album")
 	for _, tag := range []string{"image", "preview-image"} {
@@ -99,7 +99,7 @@ func probeSong(file string) songInfo {
 			gstBufferExtract(buf, 0, unsafe.Pointer(&s.cover[0]), n)
 			s.coverType = "image/jpeg"
 			if caps := gstSampleGetCaps(sample); caps != 0 {
-				if t := cString(gstStructureGetName(gstCapsGetStructure(caps, 0))); strings.HasPrefix(t, "image/") {
+				if t := goString(gstStructureGetName(gstCapsGetStructure(caps, 0))); strings.HasPrefix(t, "image/") {
 					s.coverType = t
 				}
 			}

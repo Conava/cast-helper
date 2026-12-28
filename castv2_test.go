@@ -85,10 +85,11 @@ func TestSilentReceiverEndsTheCastAsLost(t *testing.T) {
 	}
 	defer cast.Close()
 
+	ended, reason := newSession(newHelper(), device{}, castOptions{}).watchReceiver(cast, "s1")
 	select {
-	case code := <-newSession(newHelper(), device{}, castOptions{}).watchReceiver(cast, "s1"):
-		if code != "deviceLost" {
-			t.Errorf("code %q, want deviceLost", code)
+	case <-ended:
+		if *reason != "deviceLost" {
+			t.Errorf("code %q, want deviceLost", *reason)
 		}
 	case <-time.After(3 * time.Second):
 		t.Error("the channel of a silent receiver stayed open")

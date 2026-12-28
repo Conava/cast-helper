@@ -67,10 +67,21 @@ func (s *session) fitToScreen(srcW, srcH int, sourceType uint32) {
 	if srcW <= 0 || srcH <= 0 || isWindowOrRegion(sourceType) {
 		return
 	}
-	s.encW, s.encH = fitSize(s.opts.Width, s.opts.Height, srcW, srcH)
+	s.resize(fitSize(s.encW, s.encH, srcW, srcH))
 	s.fitted = true
+}
+
+// limitForCPU shrinks the box to what the CPU encodes.
+func (s *session) limitForCPU() {
+	if s.encW > cpuMaxWidth || s.encH > cpuMaxHeight {
+		s.resize(fitSize(cpuMaxWidth, cpuMaxHeight, s.encW, s.encH))
+	}
+}
+
+func (s *session) resize(w, h int) {
+	s.encW, s.encH = w, h
 	if s.opts.Kbps == 0 {
-		s.kbps = autoKbps(s.encW, s.encH, s.opts.FPS)
+		s.kbps = autoKbps(w, h, s.opts.FPS)
 	}
 }
 
@@ -103,10 +114,12 @@ type session struct {
 	opts castOptions
 
 	// What is actually encoded: opts.Width x Height shrunk to the screen's
-	// aspect ratio, and opts.Kbps or, when the client left it at 0, a rate that
-	// follows the size.
+	// aspect ratio, on the CPU to 1080p at most, and opts.Kbps or, when the
+	// client left it at 0, a rate that follows the size.
 	encW, encH, kbps int
 	fitted           bool // encW x encH match the screen's aspect ratio
+
+	encoders map[string]videoEncoder // by codec, for each one offered to the TV
 
 	ctx    context.Context
 	cancel context.CancelFunc
@@ -197,7 +210,7 @@ func (s *session) run() (code string, err error) {
 	}
 
 	if err := need("mirroring"); err != nil {
-		return "missingDependency", err
+		return stopped("missingDependency", err)
 	}
 	if s.opts.Audio == "tv" {
 		// Without pw-metadata the cast sink can't become the default output,
@@ -209,9 +222,9 @@ func (s *session) run() (code string, err error) {
 			s.opts.Audio = "both"
 		}
 	}
-	codecs, err := s.videoCodecs()
+	codecs, err := s.videoCodecs(s.ctx)
 	if err != nil {
-		return "encoderMissing", err
+		return stopped("encoderMissing", err)
 	}
 
 	// The portal picker comes first, so the TV prompt doesn't time out behind it.
@@ -288,13 +301,28 @@ func (s *session) run() (code string, err error) {
 		undo.add(stopWatch)
 	}
 
-	vpipe, code, err := s.startVideo(portal, video.codec)
+	receiverEnded, reason := s.watchReceiver(cast, sessionID)
+	closedByReceiver := func() (string, error) {
+		return stopped(*reason, errors.New("the receiver ended the session"))
+	}
+	starting, started := untilClosed(s.ctx, portal.closed, windowClosed, receiverEnded)
+	vpipe, code, err := s.startScreen(starting, portal, video.codec)
+	cancelled := starting.Err() != nil
+	started()
+	if err != nil && cancelled {
+		select {
+		case <-receiverEnded:
+			return closedByReceiver()
+		default:
+			return "", nil // the share ended
+		}
+	}
 	if err != nil {
 		return stopped(code, err)
 	}
 	undo.add(vpipe.Stop)
 	video.keyframe = vpipe.KeyFrame
-	video.bitrate = newBitrate(s.kbps, max(1000, s.kbps/4), vpipe.SetBitrate)
+	video.bitrate = s.bitrateFor(video.codec, vpipe)
 	videoEnded := make(chan error, 1)
 	go func() {
 		first := true
@@ -317,7 +345,7 @@ func (s *session) run() (code string, err error) {
 	var apipe *gstPipeline
 	audioFailed := make(chan string)
 	if audio != nil {
-		apipe, err = startGstPipeline(audioPipelineFor(s.opts.Audio))
+		apipe, err = startSound(s.opts.Audio)
 		if err != nil {
 			return stopped("pipelineFailed", err)
 		}
@@ -326,64 +354,106 @@ func (s *session) run() (code string, err error) {
 			undo.add(holdDefault())
 		}
 		audioFailed = apipe.failed
-		go func() {
-			var rtp uint32
-			for first := true; ; first = false {
-				p, err := apipe.Pull()
-				if err != nil {
-					return
-				}
-				if first {
-					rtp = audio.rtpNow(time.Now())
-				}
-				audio.enqueue(p, true, rtp)
-				rtp += 480 // 10 ms at 48 kHz, matches frame-size
-			}
-		}()
+		go sendSound(apipe.Pull, audio.rtpNow, func(packet []byte, rtp uint32) { audio.enqueue(packet, true, rtp) })
 	}
 
 	stopMpris := startMirrorMpris(s.dev.Name, s.Stop)
 	undo.add(stopMpris)
 
-	ended := s.watchReceiver(cast, sessionID)
+	// The driver can break after its test passed, by a suspend for example, so
+	// the next cast has to test it again.
+	videoFailed := func(err error) (string, error) {
+		if s.encoders[video.codec].kind != kindVAAPI && s.ctx.Err() == nil {
+			forgetTests()
+		}
+		return stopped("pipelineFailed", err)
+	}
 	select {
 	case <-s.ctx.Done():
 		return "", nil
-	case reason := <-ended:
-		return stopped(reason, errors.New("the receiver ended the session"))
+	case <-receiverEnded:
+		return closedByReceiver()
 	case <-portal.closed:
 		debugf("the portal closed the screen cast session")
 		return "", nil
 	case <-windowClosed:
 		return "", nil
+	case <-video.stuck:
+		return stopped("deviceLost", errors.New("the receiver stopped acknowledging video"))
 	case <-vpipe.Lost():
 		return "", nil
 	case msg := <-vpipe.failed:
-		return stopped("pipelineFailed", videoError(errors.New(msg), pipewireVersion()))
+		return videoFailed(videoError(errors.New(msg), pipewireVersion()))
 	case msg := <-audioFailed:
 		return stopped("pipelineFailed", errors.New(msg))
 	case err := <-videoEnded:
-		return stopped("pipelineFailed", videoError(fmt.Errorf("video ended: %v", err), pipewireVersion()))
+		return videoFailed(videoError(fmt.Errorf("video ended: %v", err), pipewireVersion()))
 	}
 }
 
 // videoCodecs lists the codecs to offer, in Chrome's order of preference,
-// limited to the encoders this machine has.
-func (s *session) videoCodecs() ([]string, error) {
+// limited to those this machine can encode. Where VA-API encodes one of them,
+// it is the only one used. Other encoders have to pass a test first, because the
+// codec is fixed once the TV has picked one. The CPU encodes only when no GPU
+// does.
+func (s *session) videoCodecs(ctx context.Context) ([]string, error) {
 	want := []string{"hevc", "h264"}
 	if s.opts.Codec != "auto" {
 		want = []string{s.opts.Codec}
 	}
-	var have []string
-	for _, c := range want {
-		if _, _, ok := vaElements(c); ok {
-			have = append(have, c)
+	picked, gpu, vaapi := pickForAll(want)
+	if !gpu {
+		rescan() // finds a driver installed since GStreamer started
+		picked, _, vaapi = pickForAll(want)
+	}
+	var have, failed []string
+	s.encoders = map[string]videoEncoder{}
+	for _, onCPU := range []bool{false, true} {
+		for _, c := range want {
+			for _, e := range picked[c] {
+				if (e.kind == kindCPU) != onCPU || vaapi && e.kind != kindVAAPI {
+					continue
+				}
+				if e.kind != kindVAAPI {
+					if err := encoderWorks(ctx, e); err != nil {
+						if ctx.Err() != nil {
+							return nil, ctx.Err()
+						}
+						failed = append(failed, err.Error())
+						continue
+					}
+				}
+				s.encoders[c] = e
+				have = append(have, c)
+				break
+			}
+		}
+		if len(have) > 0 {
+			if onCPU {
+				s.limitForCPU()
+			}
+			return have, nil
 		}
 	}
-	if len(have) == 0 {
-		return nil, fmt.Errorf("no VA-API encoder for %s", strings.Join(want, " or "))
+	reason := "no working encoder for " + strings.Join(want, " or ")
+	if len(failed) > 0 {
+		reason += ": " + strings.Join(failed, "; ")
 	}
-	return have, nil
+	return nil, errors.New(reason)
+}
+
+// pickForAll lists the encoders for each codec, and whether any of them runs on
+// a GPU and on VA-API.
+func pickForAll(codecs []string) (picked map[string][]videoEncoder, gpu, vaapi bool) {
+	picked = map[string][]videoEncoder{}
+	for _, c := range codecs {
+		picked[c] = pickEncoders(c)
+		for _, e := range picked[c] {
+			gpu = gpu || e.kind != kindCPU
+			vaapi = vaapi || e.kind == kindVAAPI
+		}
+	}
+	return picked, gpu, vaapi
 }
 
 // vaElements names the VA-API postproc and encoder for codec, both on the
@@ -499,10 +569,14 @@ func (s *session) updateVolume(st receiverStatus) {
 }
 
 // watchReceiver follows the control channel after setup: volume changes, and
-// the TV closing our app or the connection.
-func (s *session) watchReceiver(cast *castConn, sessionID string) <-chan string {
-	ended := make(chan string, 1)
+// the TV closing our app or the connection. reason is the error code for that
+// and may be read once ended is closed.
+func (s *session) watchReceiver(cast *castConn, sessionID string) (ended <-chan struct{}, reason *string) {
+	done := make(chan struct{})
+	reason = new(string)
+	*reason = "deviceLost"
 	go func() {
+		defer close(done)
 		for m := range cast.msgs {
 			switch {
 			case m.ns == nsReceiver && typeOf(m.payload) == "RECEIVER_STATUS":
@@ -513,17 +587,16 @@ func (s *session) watchReceiver(cast *castConn, sessionID string) <-chan string 
 					running = running || a.SessionID == sessionID
 				}
 				if !running {
-					ended <- "receiverStopped"
+					*reason = "receiverStopped"
 					return
 				}
 			case m.ns == nsConnection && typeOf(m.payload) == "CLOSE":
-				ended <- "receiverStopped"
+				*reason = "receiverStopped"
 				return
 			}
 		}
-		ended <- "deviceLost"
 	}()
-	return ended
+	return done, reason
 }
 
 type keys struct{ key, iv [16]byte }
@@ -627,14 +700,71 @@ func (s *session) videoOffer(codec string, index, payloadType int, ssrc uint32, 
 	}
 }
 
-// startVideo starts the screen pipeline. Intel's iHD driver leaves BGRx out of
-// the surface formats it lists, so vapostproc refuses BGRx DMA-BUFs, and niri
-// up to 26.04 shares a monitor as nothing else. When the format negotiation
-// fails on such a driver, a second pipeline passes the frames on as BGRA, which
-// has the same layout. code is the error code that goes with err.
-func (s *session) startVideo(portal *portalSession, codec string) (p *gstPipeline, code string, err error) {
-	desc, bounded := s.videoPipeline(portal, codec), reconnectsBounded(portal.sourceType)
-	reopen := func() (int, error) {
+// startScreenCast starts a screen pipeline, see startPipeline. Tests replace it.
+var startScreenCast = func(desc string, bounded bool, reopen func() (int, error)) (*gstPipeline, error) {
+	return startPipeline(desc, true, bounded, reopen)
+}
+
+// untilClosed is ctx, cancelled as soon as the portal session, the window or
+// the receiver's app is gone. The watch ends with the returned function.
+func untilClosed(ctx context.Context, portal, window, receiver <-chan struct{}) (context.Context, context.CancelFunc) {
+	ctx, cancel := context.WithCancel(ctx)
+	go func() {
+		defer cancel()
+		select {
+		case <-portal:
+		case <-window:
+		case <-receiver:
+		case <-ctx.Done():
+		}
+	}()
+	return ctx, cancel
+}
+
+// startScreen starts encoding the shared screen with the encoder videoCodecs
+// chose. VA-API has no second way to the encoder, see startVideo for the one
+// thing it retries. code is the error code that goes with err.
+func (s *session) startScreen(ctx context.Context, portal *portalSession, codec string) (p *gstPipeline, code string, err error) {
+	e, bounded := s.encoders[codec], reconnectsBounded(portal.sourceType)
+	major, minor, micro := gstRelease()
+	log.Printf("encoder: %s (%s), GStreamer %d.%d.%d", e.element, e.kind, major, minor, micro)
+	if e.kind == kindVAAPI {
+		return s.startVideo(ctx, portal, codec)
+	}
+	start := func(way captureWay) (*gstPipeline, error) {
+		p, err := startScreenCast(screenPipeline(e, way, portal.fd.Fd(), portal.node,
+			screenFormat{s.encW, s.encH, s.opts.FPS, s.kbps}), bounded, s.reopenRemote(portal))
+		if err == nil {
+			p.watch.limitRate(s.opts.FPS)
+		}
+		return p, err
+	}
+	reconnect := func(ctx context.Context) error {
+		ctx, cancel := context.WithTimeout(ctx, 5*time.Second)
+		defer cancel()
+		return portal.openRemote(ctx)
+	}
+	p, err = startWays(ctx, captureWays(), firstPictureLimit, start, reconnect)
+	if err != nil {
+		if ctx.Err() == nil {
+			forgetTests()
+			err = videoError(err, pipewireVersion())
+		}
+		return nil, "pipelineFailed", err
+	}
+	return p, "", nil
+}
+
+// bitrateFor adapts the bitrate of p, which encodes codec, to the receiver.
+func (s *session) bitrateFor(codec string, p *gstPipeline) *bitrateControl {
+	scale := s.encoders[codec].bitrateScale
+	return newBitrate(s.kbps, max(1000, s.kbps/4), func(kbps int) { p.SetBitrate(kbps * scale) })
+}
+
+// reopenRemote gives a running pipeline a new connection to PipeWire, see
+// sourceWatch.renegotiate. It outlives the start, so it takes the cast's context.
+func (s *session) reopenRemote(portal *portalSession) func() (int, error) {
+	return func() (int, error) {
 		ctx, cancel := context.WithTimeout(s.ctx, 5*time.Second)
 		defer cancel()
 		if err := portal.openRemote(ctx); err != nil {
@@ -642,11 +772,20 @@ func (s *session) startVideo(portal *portalSession, codec string) (p *gstPipelin
 		}
 		return int(portal.fd.Fd()), nil
 	}
-	start := func(desc string) (*gstPipeline, error) { return startPipeline(desc, true, bounded, reopen) }
+}
+
+// startVideo starts the screen pipeline. Intel's iHD driver leaves BGRx out of
+// the surface formats it lists, so vapostproc refuses BGRx DMA-BUFs, and niri
+// up to 26.04 shares a monitor as nothing else. When the format negotiation
+// fails on such a driver, a second pipeline passes the frames on as BGRA, which
+// has the same layout. code is the error code that goes with err.
+func (s *session) startVideo(ctx context.Context, portal *portalSession, codec string) (p *gstPipeline, code string, err error) {
+	desc, bounded := s.videoPipeline(portal, codec), reconnectsBounded(portal.sourceType)
+	start := func(desc string) (*gstPipeline, error) { return startScreenCast(desc, bounded, s.reopenRemote(portal)) }
 	if p, err = start(desc); err == nil {
 		return p, "", nil
 	}
-	if s.ctx.Err() != nil {
+	if ctx.Err() != nil {
 		return nil, "pipelineFailed", err
 	}
 	postproc, _, _ := vaElements(codec)
