@@ -65,7 +65,8 @@ const (
 	// Whoever answers a search picks the host and path that are read next, so
 	// the reads of new addresses are counted in each round. The first two of a
 	// host have their own limit, which every host of a usual home network fits
-	// in: answers for made up hosts can't use up those of a real device.
+	// in: answers for made up hosts can't use up those of a real device. Answers
+	// in the name of the device itself can, until it has been read once.
 	maxEarlyReads = 512
 	maxLateReads  = 128
 	maxHostReads  = maxPerHost + 8
@@ -479,6 +480,7 @@ type foundDevice struct {
 	read   int // the last one its description was read in, usable or not
 	tries  int // to read it in this round
 	fails  int // to read it since it last worked
+	empty  int // of those, how many descriptions were unusable
 	asking bool
 	copyOf string // the address on the same server that already stands for this device
 }
@@ -502,7 +504,7 @@ func (e *foundDevice) due(round int) bool {
 		return false
 	}
 	wait := rereadAfter
-	if e.dev == nil && e.fails == 1 || e.dev != nil && e.dev.sonos {
+	if e.dev == nil && e.empty == 1 || e.dev != nil && e.dev.sonos {
 		wait = 1
 	}
 	return e.read == 0 || round-e.read >= wait || e.groupUnknown()
@@ -596,6 +598,7 @@ func (f *foundDevices) described(a searchAnswer, round int) (check []*foundDevic
 	}
 	if a.unusable {
 		e.read = round
+		e.empty++
 	}
 	if a.err != nil {
 		debugf("renderers: %s: %.*v", a.location, maxLogged, a.err)
@@ -615,10 +618,15 @@ func (f *foundDevices) described(a searchAnswer, round int) (check []*foundDevic
 		for _, o := range f.at {
 			e.order = max(e.order, o.order+1)
 		}
+		for _, o := range f.at {
+			if o.copyOf == e.location { // of the device that was here before
+				o.copyOf, o.read = "", 0
+			}
+		}
 		e.dev = a.dev
 		check = slices.DeleteFunc(f.others(e), func(o *foundDevice) bool { return o.dev == nil })
 	}
-	e.dev, e.group, e.read, e.fails = a.dev, a.group, round, 0
+	e.dev, e.group, e.read, e.fails, e.empty = a.dev, a.group, round, 0, 0
 	return check
 }
 
@@ -644,7 +652,8 @@ func (f *foundDevices) others(e *foundDevice) (others []*foundDevice) {
 	return others
 }
 
-// remove forgets an entry. Another address on its server takes its place.
+// remove forgets an entry. Another address on its server takes its place, and
+// is read with its next answer, as more may have changed than the address.
 func (f *foundDevices) remove(e *foundDevice) {
 	delete(f.at, e.location)
 	var next *foundDevice
@@ -662,7 +671,7 @@ func (f *foundDevices) remove(e *foundDevice) {
 		}
 	}
 	next.copyOf = ""
-	next.dev, next.group, next.order, next.read, next.fails = e.dev, e.group, e.order, e.read, 0
+	next.dev, next.group, next.order, next.read, next.fails = e.dev, e.group, e.order, 0, 0
 }
 
 // endRound forgets what hasn't answered for a while, and returns the entries

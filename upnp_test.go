@@ -1063,6 +1063,18 @@ func TestAServerDescribesADeviceOnce(t *testing.T) {
 		t.Errorf("listed %v after the first address fell silent", got)
 	}
 
+	if e := f.at[first+"?1"]; !e.due(21) {
+		t.Error("the address that took over isn't read, though more may have changed")
+	}
+
+	// Another device answers at the address that stood for the first one.
+	f.answered(first+"?2", 21)
+	read(first+"?1", "c", 21)
+	if e := f.at[first+"?2"]; e == nil || e.copyOf != "" || !e.due(21) {
+		t.Errorf("the other address of the first device: %+v", e)
+	}
+	read(first+"?1", "a", 21)
+
 	// Another server on the same host is another matter: it could have restarted.
 	if check := read("http://192.168.1.9:1500/desc.xml", "a", 21); len(check) != 1 {
 		t.Errorf("checks %v", check)
@@ -1195,7 +1207,7 @@ func TestAnErrorOfADeviceIsShortInTheLog(t *testing.T) {
 	debug.Store(true)
 	t.Cleanup(func() { log.SetOutput(os.Stderr); debug.Store(false) })
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		io.WriteString(w, "<"+strings.Repeat("A", 200<<10)+"/>")
+		io.WriteString(w, "<"+strings.Repeat("A", 60<<10)+"/>")
 	}))
 	defer srv.Close()
 	answerSearches(t, &fakeRenderer{Server: srv})
