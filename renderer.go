@@ -59,49 +59,6 @@ func (r *refusedMirror) Stop()              {}
 func (r *refusedMirror) Wait(time.Duration) {}
 func (r *refusedMirror) SetVolume(float64)  {}
 
-// setFound replaces the devices one kind of discovery found, until ctx ends.
-func (h *helper) setFound(ctx context.Context, how string, devs []device, noCast []string) {
-	h.mu.Lock()
-	if ctx.Err() != nil {
-		h.mu.Unlock()
-		return
-	}
-	if how == "mdns" {
-		h.noCast = noCast
-	}
-	if h.found == nil {
-		h.found = map[string][]device{}
-	}
-	h.found[how] = devs
-	h.mergeFoundLocked()
-	h.mu.Unlock()
-	h.emitState()
-}
-
-// mergeFoundLocked lists what the searches found, and always the device that
-// is cast to.
-func (h *helper) mergeFoundLocked() {
-	was := h.devices
-	h.devices = map[string]device{}
-	chromecasts := map[string]bool{}
-	for _, d := range h.found["mdns"] {
-		h.devices[d.ID] = d
-		chromecasts[d.Host] = chromecasts[d.Host] || d.has("chromecast")
-	}
-	for _, d := range h.found["upnp"] {
-		// A TV with both plays everything over Chromecast.
-		if d.Protocol == "sonos" || !chromecasts[d.Host] {
-			h.devices[d.ID] = d
-		}
-	}
-	if h.sess != nil {
-		id := h.sess.deviceID()
-		if d, ok := was[id]; ok && h.devices[id].ID == "" {
-			h.devices[id] = d
-		}
-	}
-}
-
 // newServer starts the file server for the device.
 func (m *mediaSession) newServer(ip string) (*server, error) {
 	var header http.Header
