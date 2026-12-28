@@ -91,7 +91,10 @@ func TestThePositionWhileTheNextItemIsPrepared(t *testing.T) {
 	}
 	// The end of the old one doesn't pass over the new one.
 	c.tv.finish()
-	c.wait(t, "end of the old item", func() bool { return c.status()["playerState"] == "IDLE" })
+	c.wait(t, "end of the old item", func() bool { c.mu.Lock(); defer c.mu.Unlock(); return c.st.PlayerState == "IDLE" })
+	if st := c.status(); st["playerState"] != "BUFFERING" {
+		t.Errorf("the state is that of the old item: %v", st)
+	}
 	c.control(command{Cmd: "repeat", Repeat: "item"})
 	c.wait(t, "repeat", func() bool { return c.status()["repeat"] == "item" })
 	if st := c.status(); st["index"] != 1 || st["phase"] != "converting" {
@@ -219,14 +222,34 @@ func TestTheStateOfAnItemThatIsPrepared(t *testing.T) {
 		t.Errorf("clients would count on from the start of time: %v", st)
 	}
 	c.control(command{Cmd: "pause"})
-	c.wait(t, "pause", func() bool { return c.status()["playerState"] == "PAUSED" })
-	c.wait(t, "event", func() bool {
-		c.events.mu.Lock()
-		defer c.events.mu.Unlock()
-		return strings.Contains(c.events.b.String(), `"playerState":"PAUSED"`)
-	})
+	c.wait(t, "pause", func() bool { c.mu.Lock(); defer c.mu.Unlock(); return c.st.PlayerState == "PAUSED" })
+	if st := c.status(); st["playerState"] != "BUFFERING" || st["paused"] != true {
+		t.Errorf("the state is that of the old item: %v", st)
+	}
 	release()
 	c.waitLoads(t, 2)
+	c.wait(t, "the pause of the new item", func() bool { st := c.status(); return st["playerState"] == "PAUSED" && st["paused"] == true })
+	c.events.mu.Lock()
+	defer c.events.mu.Unlock()
+	// Nothing but BUFFERING until the new one is there.
+	_, since, _ := strings.Cut(c.events.b.String(), `"phase":"converting"`)
+	since, _, _ = strings.Cut(since, `"playerState":"PLAYING"`)
+	for _, state := range []string{"", "IDLE", "PAUSED"} {
+		if strings.Contains(since, `"playerState":"`+state+`"`) {
+			t.Errorf("shown as %q in between: %s", state, since)
+		}
+	}
+}
+
+func TestTheStateOfAFailedItemAfterAPhoto(t *testing.T) {
+	isolate(t)
+	c := startCast(t, queueOptions{}, 0, photoA, "/nonexistent/b.mp4")
+	c.playing(t)
+	c.control(command{Cmd: "next"})
+	c.waitError(t, "unsupportedFile")
+	if st := c.status(); st["playerState"] != "IDLE" {
+		t.Errorf("clients would wait for it: %v", st)
+	}
 }
 
 func TestTheDeviceNeedsntFetchWhileTheNextVideoIsPrepared(t *testing.T) {

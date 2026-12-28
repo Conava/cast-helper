@@ -197,7 +197,12 @@ func (m *mediaSession) status() map[string]any {
 	cur, st := m.items[m.index], m.st
 	if cur != m.loaded { // the device may still play the one before
 		st = playerStatus{PlayerState: st.PlayerState, CurrentTime: m.startOf(cur)}
-		if st.PlayerState == "PLAYING" { // clients would count its position on
+		switch {
+		case m.dev.upnp != nil: // says it already
+		case m.phase == "starting" || m.phase == "authorizing":
+		case cur.status == "failed":
+			st.PlayerState = "IDLE"
+		default:
 			st.PlayerState = "BUFFERING"
 		}
 	}
@@ -569,7 +574,7 @@ func (m *mediaSession) run() (code string, err error) {
 		m.loaded = m.video
 		yt, _ := parseYouTube(m.video.source)
 		yt.start = max(yt.start, int(m.startOf(m.video)))
-		m.st, m.startItem = playerStatus{follow: true, CurrentTime: float64(yt.start)}, nil
+		m.st, m.startItem = playerStatus{follow: true, PlayerState: "BUFFERING", CurrentTime: float64(yt.start)}, nil
 		m.seeking = 0
 		m.mu.Unlock()
 		if err := playOnYouTube(m.ctx, cast, transport, yt); err != nil {
@@ -1037,7 +1042,7 @@ func (m *mediaSession) load(it *queueItem) {
 	id := m.requestID
 	m.loadReq = id
 	start := m.startOf(it)
-	m.st, m.loaded, m.startItem, m.seeking = playerStatus{CurrentTime: start}, it, nil, 0
+	m.st, m.loaded, m.startItem, m.seeking = playerStatus{PlayerState: "BUFFERING", CurrentTime: start}, it, nil, 0
 	if !m.holds(it, "EDIT_TRACKS_INFO") {
 		m.subsOn = it.media.subURL != ""
 	}
