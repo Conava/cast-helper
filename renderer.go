@@ -746,6 +746,7 @@ func (l *rendererLoop) show(i int) {
 	debugf("showing %d of %d: %q (%s)", i+1, len(m.items), title, status)
 	switch status {
 	case "ready":
+		m.h.emitState() // the device can take half a minute
 		l.load(it)
 	case "failed":
 		if m.allFailed() {
@@ -1281,6 +1282,11 @@ func (l *rendererLoop) follow(r report) {
 
 	if r.hasAt && settled && !l.checked && !moving {
 		l.checked = true
+		if r.length == 0 && was.Duration > 0 { // that of the song before
+			m.mu.Lock()
+			m.st.Duration, changed = 0, true
+			m.mu.Unlock()
+		}
 		// LinkPlay devices start a song where the last seek went.
 		astray := l.sought > 2*endSlack && math.Abs(r.at-expected-l.sought) < endSlack
 		l.sought = 0

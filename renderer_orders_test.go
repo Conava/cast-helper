@@ -327,6 +327,34 @@ func TestADeviceThatIsLockedForAMoment(t *testing.T) {
 	}
 }
 
+func TestAStreamAfterASongHasNoLength(t *testing.T) {
+	f := newFakeRenderer(t, "Study", false)
+	cast := castTo(t, f, queueOptions{}, 0, song(t, "a.mp3"), song(t, "b.mp3"))
+	cast.playing(t, 0)
+	cast.prepared(t, 1)
+	setLate := 0
+	f.set(func() {
+		f.duration = 0
+		f.old = func() (float64, float64) {
+			if count(f.calls, "Play") == 2 {
+				setLate++
+			}
+			if setLate < 3 {
+				return 90, 50
+			}
+			return 0, f.pos
+		}
+	})
+	cast.control(command{Cmd: "next"})
+	cast.playing(t, 1)
+	cast.wait(t, "no length", func(st map[string]any) bool {
+		return st["duration"] == 0.0 && f.has(func() bool { return setLate > 5 })
+	})
+	if e := cast.lastEvent(); !strings.Contains(e, `"duration":0,`) {
+		t.Errorf("clients were told %s", e)
+	}
+}
+
 func TestAnotherAppAfterTheLastItemFailed(t *testing.T) {
 	f := newFakeRenderer(t, "Study", false)
 	cast := castTo(t, f, queueOptions{}, 0, song(t, "a.mp3"), song(t, "b.mp3"))
@@ -385,6 +413,22 @@ func TestAPhotoWhoseOrderIsntAnsweredIsShown(t *testing.T) {
 	if n := count(f.did(), "Play"); n != 1 {
 		t.Errorf("did %v", f.did())
 	}
+}
+
+func TestClientsHearOfASkipBeforeTheDeviceFollows(t *testing.T) {
+	f := newFakeRenderer(t, "TV", false)
+	cast := castTo(t, f, queueOptions{}, 0, song(t, "a.mp3"), song(t, "b.mp3"))
+	cast.playing(t, 0)
+	cast.prepared(t, 1)
+	cast.nextKnown(t)
+	answer := make(chan struct{})
+	f.set(func() { f.late["Play"] = answer })
+	cast.control(command{Cmd: "next"})
+	cast.did(t, "Play", 2)
+	if e := cast.lastEvent(); !strings.Contains(e, `"index":1`) || !strings.Contains(e, `"playerState":"BUFFERING"`) {
+		t.Errorf("clients were told %s", e)
+	}
+	close(answer)
 }
 
 func TestTheDeviceNeedsntFetchWhileTheNextItemIsPrepared(t *testing.T) {
