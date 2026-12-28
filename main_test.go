@@ -403,7 +403,7 @@ func TestAMovedCastThatWaitsShowsItsQueue(t *testing.T) {
 				if name, known := st["name"]; known != (c.name != "") || known && name != c.name {
 					t.Errorf("waits under the name %v, want %q", name, c.name)
 				}
-				if st["device"] != c.to || st["phase"] != "starting" || st["kind"] != c.kind {
+				if st["device"] != c.to || st["phase"] != "starting" || st["kind"] != c.kind || st["since"] != time.Now().Unix() {
 					t.Errorf("waits as %v", st)
 				}
 				if c.kind == "media" {

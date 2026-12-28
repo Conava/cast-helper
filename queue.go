@@ -37,6 +37,7 @@ type mediaSession struct {
 	dev  device
 	opts queueOptions
 
+	since  time.Time
 	ctx    context.Context
 	cancel context.CancelFunc
 	told   atomic.Bool // to stop
@@ -172,7 +173,7 @@ func newQueueItem(src queueSource) *queueItem {
 
 func newMediaSession(h *helper, d device, sources []queueSource, index int, opts queueOptions) *mediaSession {
 	ctx, cancel := context.WithCancel(context.Background())
-	m := &mediaSession{h: h, dev: d, opts: opts, ctx: ctx, cancel: cancel, done: make(chan struct{}),
+	m := &mediaSession{h: h, dev: d, opts: opts, since: time.Now(), ctx: ctx, cancel: cancel, done: make(chan struct{}),
 		orders: newOrders(), ready: make(chan *queueItem, 8), phase: "starting", index: index}
 	for _, s := range sources {
 		m.items = append(m.items, newQueueItem(s))
@@ -236,7 +237,7 @@ func (m *mediaSession) status() map[string]any {
 	if m.paused {
 		interval = 0
 	}
-	return map[string]any{"kind": "media", "device": m.dev.ID, "name": m.dev.Name, "phase": m.phase,
+	return map[string]any{"kind": "media", "device": m.dev.ID, "name": m.dev.Name, "phase": m.phase, "since": m.since.Unix(),
 		"title": title, "progress": cur.progress, "playerState": st.PlayerState, "position": st.CurrentTime,
 		"positionAt": at, "duration": st.Duration, "rate": max(st.Rate, 1),
 		"subtitles": cur.media.subURL != "", "subtitlesOn": m.subsOn, "volume": m.volume, "canVolume": m.canVolume,
