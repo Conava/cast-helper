@@ -544,6 +544,7 @@ func TestASongInAnotherFormatIsConverted(t *testing.T) {
 	})
 	cast.Stop()
 	cast.waitEnd(t)
+	cast.Wait(30 * time.Second)
 	if left, _ := filepath.Glob(filepath.Join(os.Getenv("XDG_CACHE_HOME"), "dms", "cast", "*.flac")); len(left) > 0 {
 		t.Errorf("left %v", left)
 	}
