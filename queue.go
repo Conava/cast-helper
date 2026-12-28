@@ -906,6 +906,9 @@ func (m *mediaSession) run() (code string, err error) {
 				cur := m.items[m.index]
 				title, photo := cur.title, cur.photo()
 				passedOver := cur.status == "failed" && cur != m.loaded
+				if s := m.st.PlayerState; cur == m.loaded && !photo && (s == "PLAYING" || s == "PAUSED") && !m.holds(cur, "PAUSE") {
+					m.paused = s == "PAUSED" // somebody can do that on the device
+				}
 				m.mu.Unlock()
 				if passedOver { // the item before had not answered its LOAD yet
 					m.silence()

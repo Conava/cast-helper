@@ -327,6 +327,27 @@ func TestAPauseWhileAFailedItemIsShown(t *testing.T) {
 	}
 }
 
+func TestAPauseWhileAnItemLoadsStays(t *testing.T) {
+	isolate(t)
+	tv := newFakeTV(t)
+	tv.silent = true
+	c := startCastOn(t, tv, queueOptions{}, 0, linkA)
+	c.waitLoads(t, 1)
+	c.control(command{Cmd: "pause"})
+	c.wait(t, "pause", func() bool { return c.status()["paused"] == true })
+	tv.mu.Lock()
+	answer := tv.answer
+	tv.mu.Unlock()
+	answer()
+	c.wait(t, "pause on the TV", func() bool { return c.status()["playerState"] == "PAUSED" })
+	paused := false
+	for _, s := range c.events.told() {
+		if paused = paused || s["paused"] == true; paused && s["paused"] != true {
+			t.Errorf("clients were told in between that it isn't paused, %v", s["playerState"])
+		}
+	}
+}
+
 func TestAPauseDuringAFailedItemIsOverWithASkip(t *testing.T) {
 	isolate(t)
 	c := startCast(t, queueOptions{}, 0, "/nonexistent/a.mp4", linkB)
@@ -356,4 +377,24 @@ func TestAnItemThatStillLoadedWhenAFailedOneIsShown(t *testing.T) {
 	if st := c.status(); st["playerState"] != "IDLE" {
 		t.Errorf("state %v", st)
 	}
+}
+
+func TestAPauseAndAResumeOnTheTV(t *testing.T) {
+	isolate(t)
+	c := startCast(t, queueOptions{}, 0, linkA)
+	c.playing(t)
+	c.tv.mu.Lock()
+	send := c.tv.send
+	c.tv.mu.Unlock()
+	for _, state := range []string{"PAUSED", "PLAYING"} {
+		send(map[string]any{"playerState": state})
+		c.wait(t, state, func() bool {
+			st := c.status()
+			return st["playerState"] == state && st["paused"] == (state == "PAUSED")
+		})
+	}
+	c.control(command{Cmd: "pause"})
+	c.wait(t, "pause", func() bool { return c.status()["playerState"] == "PAUSED" })
+	send(map[string]any{"playerState": "PLAYING"})
+	c.wait(t, "resume there", func() bool { return c.status()["paused"] == false }) // or a media key would resume it again
 }
