@@ -13,6 +13,7 @@ import (
 	"os"
 	"path"
 	"path/filepath"
+	"strconv"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -75,37 +76,146 @@ func TestDetailedLogsOfAChromecastHaveNoLinks(t *testing.T) {
 	}
 }
 
+const elsewhere = "http://10.0.0.7/b.mp4" // a link the TV opens itself
+
+// startRealCast casts to the fake TV as to one that isn't on this computer.
+func startRealCast(t *testing.T, opts queueOptions, items ...queueSource) *testCast {
+	t.Helper()
+	isolate(t)
+	was := emulated
+	emulated = func(string) bool { return false }
+	t.Cleanup(func() { emulated = was })
+	tv, h := newFakeTV(t), newHelper()
+	c := &testCast{tv: tv, events: &testEvents{}, ended: make(chan struct{})}
+	h.clients[newClient(c.events, nil)] = true
+	c.mediaSession = newMediaSession(h, device{ID: "tv", Host: "127.0.0.1", Port: tv.port, Protocols: []string{"chromecast"}}, items, 0, opts)
+	h.sess = c.mediaSession
+	go func() {
+		defer close(c.ended)
+		c.code, _ = c.run()
+	}()
+	t.Cleanup(func() { c.Stop(); c.Wait(5 * time.Second) })
+	return c
+}
+
+func (c *testCast) media(i int) mediaInfo {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	return c.items[i].media
+}
+
 // A player can serve its streams on this computer only.
 func TestALinkOnThisComputerReachesAChromecast(t *testing.T) {
 	local := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		w.Header().Set("Content-Type", "audio/mp4")
-		w.Write([]byte("sound"))
+		http.ServeContent(w, r, "", time.Unix(1e9, 0), strings.NewReader("streamed sound"))
 	}))
 	defer local.Close()
-	tv := device{ID: "tv", Host: "10.0.0.5", Protocols: []string{"chromecast"}}
-	m := newMediaSession(newHelper(), tv, asSources(local.URL+"/token/id.m4a", "http://10.0.0.7/b.mp4"), 0, queueOptions{})
-	srv, err := newServer("127.0.0.1:0", "", nil)
-	if err != nil {
-		t.Fatal(err)
+	c := startRealCast(t, queueOptions{}, asSources(local.URL+"/token/id.m4a", elsewhere)...)
+	c.playing(t)
+	c.wait(t, "second item", func() bool { return c.media(1).url != "" })
+	if got := c.media(1).url; got != elsewhere {
+		t.Errorf("a link the TV can open became %s", got)
 	}
-	defer srv.close()
-	m.srv = srv
-	for _, it := range m.items {
-		if err := m.prepare(t.Context(), it); err != nil {
+	link := c.media(0)
+	if !strings.Contains(link.url, c.srv.prefix) || link.contentType != "audio/mp4" || strings.Contains(link.url, "token") {
+		t.Errorf("the TV was told %+v", link)
+	}
+	for _, ask := range []struct {
+		method, part, body string
+		status             int
+		length             int64
+	}{{"GET", "", "streamed sound", 200, 14}, {"HEAD", "", "", 200, 14}, {"GET", "bytes=9-", "sound", 206, 5}, {"GET", "bytes=0-3", "stre", 206, 4}, {"GET", "bytes=99-", "", 416, -2}} {
+		req, _ := http.NewRequest(ask.method, link.url, nil)
+		if ask.part != "" {
+			req.Header.Set("Range", ask.part)
+		}
+		resp, err := http.DefaultClient.Do(req)
+		if err != nil {
 			t.Fatal(err)
 		}
+		b, _ := io.ReadAll(resp.Body)
+		resp.Body.Close()
+		if resp.StatusCode != ask.status || ask.length > 0 && (string(b) != ask.body || resp.ContentLength != ask.length) {
+			t.Errorf("%s %s: %s, %d bytes, %q", ask.method, ask.part, resp.Status, resp.ContentLength, b)
+		}
 	}
-	resp, err := http.Get(m.items[0].media.url)
+}
+
+func TestALinkForACoverOnly(t *testing.T) {
+	local := typedServer(t, "cover")
+	c := startRealCast(t, queueOptions{}, queueSource{Source: elsewhere, Art: local + "/art?ct=image/png"})
+	c.playing(t)
+	resp, err := http.Get(c.media(0).coverURL)
 	if err != nil {
 		t.Fatal(err)
 	}
 	defer resp.Body.Close()
-	b, _ := io.ReadAll(resp.Body)
-	if !strings.Contains(m.items[0].media.url, srv.prefix) || string(b) != "sound" || m.items[0].media.contentType != "audio/mp4" {
-		t.Errorf("the TV was told %+v and gets %q", m.items[0].media, b)
+	if b, _ := io.ReadAll(resp.Body); string(b) != "cover" || c.media(0).url != elsewhere {
+		t.Errorf("the TV gets %q, told %+v", b, c.media(0))
 	}
-	if got := m.items[1].media.url; got != "http://10.0.0.7/b.mp4" {
-		t.Errorf("a link the TV can open became %s", got)
+}
+
+func TestACastDoesntFailForACover(t *testing.T) {
+	taken, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer taken.Close()
+	port := taken.Addr().(*net.TCPAddr).Port
+	for name, art := range map[string]string{"a link": "http://127.0.0.1:1/cover", "a file": mediaFile(t, "a.jpg")} {
+		t.Run(name, func(t *testing.T) {
+			c := startRealCast(t, queueOptions{Port: port}, queueSource{Source: elsewhere, Art: art})
+			c.playing(t)
+			if got := c.media(0).coverURL; got != "" {
+				t.Errorf("the TV was told of the cover %s", got)
+			}
+			// What needs the file server still says why it can't be played.
+			c.control(command{Cmd: "edit", sources: asSources(mediaFile(t, "b.mp4"))})
+			c.wait(t, "error", func() bool { return len(c.events.errors()) > 0 })
+			if got := c.events.errors(); got[0] != "portInUse" {
+				t.Errorf("errors %v", got)
+			}
+		})
+	}
+}
+
+func TestTheUsualPortIsTriedFirst(t *testing.T) {
+	usual := net.JoinHostPort("127.0.0.1", strconv.Itoa(filePort))
+	free, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	named := free.Addr().(*net.TCPAddr).Port
+	free.Close()
+	serve := func(port int) (addr, code string) {
+		m := newMediaSession(newHelper(), device{Host: "127.0.0.1"}, asSources("/a.mp3"), 0, queueOptions{Port: port})
+		code, err := m.serveFiles(m.sources())
+		if (err != nil) != (code != "") {
+			t.Errorf("port %d: %q %v", port, code, err)
+		}
+		if m.srv == nil {
+			return "", code
+		}
+		defer m.srv.close()
+		return m.srv.ln.Addr().String(), code
+	}
+	if addr, _ := serve(0); addr != usual {
+		t.Errorf("free: %s", addr)
+	}
+	if addr, _ := serve(named); addr != net.JoinHostPort("127.0.0.1", strconv.Itoa(named)) {
+		t.Errorf("another one named: %s", addr)
+	}
+	taken, err := net.Listen("tcp", usual)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer taken.Close()
+	if addr, code := serve(0); addr == "" || addr == usual || code != "" {
+		t.Errorf("taken: %q %s", addr, code)
+	}
+	if addr, code := serve(filePort); addr != "" || code != "portInUse" {
+		t.Errorf("taken and named: %q %s", addr, code)
 	}
 }
 

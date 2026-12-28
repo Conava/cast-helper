@@ -781,15 +781,28 @@ func markYouTube(items []*queueItem, playing *queueItem) {
 }
 
 // serveFiles starts the file server once the queue has something to serve: a
-// file, or a local cover.
+// file, a link that has to go through it, or a cover of either kind. A cover is
+// no reason to fail.
 func (m *mediaSession) serveFiles(srcs []queueSource) (code string, err error) {
-	needed := slices.ContainsFunc(srcs, func(s queueSource) bool {
-		it := newQueueItem(s)
-		return it.kind != "link" && it.kind != "youtube" || filepath.IsAbs(it.art) || m.relays(s.Source) || m.relays(s.Art)
-	})
-	if !needed || m.srv != nil {
+	if m.srv != nil {
 		return "", nil
 	}
+	items := slices.ContainsFunc(srcs, func(s queueSource) bool {
+		return !isLink(s.Source) || m.relays(s.Source) && newQueueItem(s).kind == "link"
+	})
+	covers := slices.ContainsFunc(srcs, func(s queueSource) bool { return filepath.IsAbs(s.Art) || m.relays(s.Art) })
+	if !items && !covers {
+		return "", nil
+	}
+	code, err = m.startServer()
+	if err != nil && !items {
+		log.Printf("casting without covers: %v", err)
+		return "", nil
+	}
+	return code, err
+}
+
+func (m *mediaSession) startServer() (code string, err error) {
 	ip, err := sourceIP(m.dev.Host)
 	if err != nil {
 		return "deviceLost", err
@@ -943,17 +956,20 @@ func (it *queueItem) removeFiles() {
 	it.files = nil
 }
 
-// artURL is where the device fetches an item's cover from the client: a link
-// as it is, a local file over the file server.
+// artURL is where the device fetches an item's cover from the client: a file,
+// and a link it can't open itself, over the file server.
 func (m *mediaSession) artURL(it *queueItem) string {
+	srv := m.server()
 	switch {
-	case isLink(it.art) && m.relays(it.art):
-		return m.server().relay(fmt.Sprintf("%p-art", it), it.art, "", &it.artFrom)
+	case m.relays(it.art):
+		if srv != nil {
+			return srv.relay(fmt.Sprintf("%p-art", it), it.art, "", &it.artFrom)
+		}
 	case isLink(it.art):
 		return it.art
-	case filepath.IsAbs(it.art) && m.server() != nil:
+	case filepath.IsAbs(it.art) && srv != nil:
 		if _, err := os.Stat(it.art); err == nil {
-			return m.server().add(fmt.Sprintf("%p-art%s", it, path.Ext(it.art)), it.art, typeByExt(it.art))
+			return srv.add(fmt.Sprintf("%p-art%s", it, path.Ext(it.art)), it.art, typeByExt(it.art))
 		}
 	}
 	return ""
