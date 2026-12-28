@@ -399,6 +399,34 @@ func TestAPauseAndAResumeOnTheTV(t *testing.T) {
 	c.wait(t, "resume there", func() bool { return c.status()["paused"] == false }) // or a media key would resume it again
 }
 
+func TestSubtitlesOfAnItemWithoutAny(t *testing.T) {
+	isolate(t)
+	c := startCast(t, queueOptions{}, 0, linkA, linkB)
+	c.playing(t)
+	on := command{Cmd: "subtitles", On: true}
+	c.control(on)
+	c.control(command{Cmd: "pause"})
+	c.wait(t, "pause", func() bool { return c.status()["playerState"] == "PAUSED" })
+	if c.status()["subtitlesOn"] == true {
+		t.Error("on, though the item that plays has none")
+	}
+	c.wait(t, "second item", func() bool { return c.status()["queue"].([]map[string]any)[1]["status"] == "ready" })
+	release := c.holdBack(1)
+	c.control(command{Cmd: "next"})
+	c.converting(t, 1)
+	c.control(on)
+	c.wait(t, "wish", func() bool { return c.status()["subtitlesOn"] == true })
+	was := c.tv.edited()
+	release()
+	c.waitLoads(t, 2)
+	c.playing(t)
+	c.control(command{Cmd: "pause"})
+	c.wait(t, "pause", func() bool { return c.status()["playerState"] == "PAUSED" })
+	if c.status()["subtitlesOn"] == true || c.tv.edited() != was {
+		t.Error("on, though the item that was prepared has none")
+	}
+}
+
 func TestASkipGivesAChromecastTimeToFetch(t *testing.T) {
 	isolate(t)
 	setFor(t, &unreachableAfter, 1200*time.Millisecond)

@@ -889,7 +889,8 @@ func (m *mediaSession) run() (code string, err error) {
 					ids = []int{1}
 				}
 				m.mu.Lock()
-				m.subsOn = c.On
+				cur := m.items[m.index]
+				m.subsOn = c.On && (cur != m.loaded || cur.media.subURL != "")
 				m.mu.Unlock()
 				m.send("EDIT_TRACKS_INFO", map[string]any{"activeTrackIds": ids})
 				m.h.emitState()
@@ -1102,8 +1103,11 @@ func (m *mediaSession) load(it *queueItem) {
 	m.loadReq = id
 	start := m.startOf(it)
 	m.st, m.loaded, m.startItem, m.seeking = playerStatus{PlayerState: "BUFFERING", CurrentTime: start}, it, nil, 0
-	if !m.holds(it, "EDIT_TRACKS_INFO") {
-		m.subsOn = it.media.subURL != ""
+	if it.media.subURL == "" {
+		m.early = slices.DeleteFunc(m.early, func(r request) bool { return r.typ == "EDIT_TRACKS_INFO" })
+		m.subsOn = false
+	} else if !m.holds(it, "EDIT_TRACKS_INFO") {
+		m.subsOn = true
 	}
 	if !it.photo() && !m.holds(it, "PAUSE") {
 		m.paused = false // a video or song plays as soon as it is loaded
