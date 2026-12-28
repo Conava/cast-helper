@@ -34,8 +34,7 @@ const (
 	upnpTimeout  = 5 * time.Second
 	maxUPnPBody  = 256 << 10
 	maxRenderers = 64
-	maxUnread    = 64 // devices that answered, but whose description isn't read
-	maxPerHost   = 16 // of both, so that one can't take all of them, but a bridge fits
+	maxPerHost   = 16 // so that one can't take all of them, but a bridge fits
 	maxUPnPName  = 100
 	maxUPnPLink  = 2 << 10
 
@@ -61,6 +60,15 @@ const (
 	networkCheck = time.Second // how often the networks are compared
 	rereadAfter  = 6           // rounds, for a description that rarely changes
 	forgetAfter  = 3           // rounds without an answer
+
+	// Whoever answers a search picks the host and path that are read next, so
+	// the reads of new addresses are counted in each round. The first two of a
+	// host have their own limit, which every host of a usual home network fits
+	// in: answers for made up hosts can't use up those of a real device.
+	maxEarlyReads = 512
+	maxLateReads  = 128
+	maxHostReads  = maxPerHost + 8
+	maxUnread     = 2 * (maxEarlyReads + maxLateReads) // some reads last into the next round
 )
 
 // Newer devices should answer a search for an older version, but not all do.
@@ -425,9 +433,9 @@ func networksOf(flags net.Flags, addrs []net.Addr) (networks []netip.Prefix) {
 func onLAN(a netip.Addr) bool { return a.IsPrivate() || a.IsLinkLocalUnicast() || a.IsLoopback() }
 
 // parseSearchAnswer returns where the device that sent an answer describes
-// itself. It has to be on that device, and the device on the network that was
-// searched, since the sender of a UDP packet can be made up. Many answers aren't proper HTTP, so only
-// the two lines that count are read.
+// itself. The sender can be made up, so the address has to be on it and in the
+// network that was searched. Many answers aren't proper HTTP, so only two lines
+// are read.
 func parseSearchAnswer(data []byte, from netip.Addr, network netip.Prefix) (location string, ok bool) {
 	first, headers, _ := strings.Cut(string(data), "\n")
 	if status := strings.Fields(first); len(status) < 2 || !strings.HasPrefix(status[0], "HTTP/") || status[1] != "200" || !onLAN(from) || !network.Contains(from) {
@@ -460,36 +468,79 @@ func (a searchAnswer) groupUnknown() bool {
 
 type foundDevice struct {
 	searchAnswer
+	host   string
 	order  int // when it was first read with this id
 	round  int // the last one it answered in
 	read   int // the last one its description was read in, usable or not
 	tries  int // to read it in this round
 	fails  int // to read it since it last worked
 	asking bool
+	copyOf string // the address on the same server that already stands for this device
+}
+
+// foundDevices are the devices that answered.
+type foundDevices struct {
+	at          map[string]*foundDevice // by the address of the description
+	reads       map[string]int          // of new addresses in this round, by host
+	early, late int                     // the same over all hosts
+}
+
+func newFoundDevices() *foundDevices {
+	return &foundDevices{at: map[string]*foundDevice{}, reads: map[string]int{}}
 }
 
 // due says whether the description is to be read after an answer. Sonos groups
-// change often, the rest hardly ever.
+// change often, the rest hardly ever. A device that is still starting may not
+// describe its player yet, so an unusable description gets a second look soon.
 func (e *foundDevice) due(round int) bool {
-	if e.asking || e.tries >= 3 {
+	if e.copyOf != "" {
 		return false
 	}
-	return e.read == 0 || round-e.read >= rereadAfter || e.dev != nil && e.dev.sonos && e.read != round || e.groupUnknown()
+	wait := rereadAfter
+	if e.dev == nil && e.fails == 1 || e.dev != nil && e.dev.sonos {
+		wait = 1
+	}
+	return e.read == 0 || round-e.read >= wait || e.groupUnknown()
 }
 
-type foundDevices map[string]*foundDevice // by the address of the description
+// hasReads says whether a new address on a host may be read in this round.
+func (f *foundDevices) hasReads(host string) bool {
+	if n := f.reads[host]; n >= 2 {
+		return n < maxHostReads && f.late < maxLateReads
+	}
+	return f.early < maxEarlyReads
+}
+
+// ask notes that an entry is about to be read, unless it can't be now.
+func (f *foundDevices) ask(e *foundDevice) bool {
+	if e.asking || e.tries >= 3 || e.dev == nil && !f.hasReads(e.host) {
+		return false
+	}
+	if e.dev == nil {
+		if f.reads[e.host] < 2 {
+			f.early++
+		} else {
+			f.late++
+		}
+		f.reads[e.host]++
+	}
+	e.asking = true
+	e.tries++
+	return true
+}
 
 // answered notes that a device answered in a round, nil when there is no room.
-// Answers can be made up, so those that led nowhere make room for new ones.
-func (f foundDevices) answered(location string, round int) *foundDevice {
-	e := f[location]
+func (f *foundDevices) answered(location string, round int) *foundDevice {
+	e := f.at[location]
 	if e == nil {
-		unread, onHost := 0, 0
-		failed, failedOnHost := "", ""
 		host := hostOf(location)
-		for l, o := range f {
-			same := hostOf(l) == host
-			if same {
+		if !f.hasReads(host) {
+			return nil
+		}
+		unread, onHost := 0, 0
+		var failed, failedOnHost *foundDevice
+		for _, o := range f.at {
+			if o.host == host {
 				onHost++
 			}
 			if o.dev != nil {
@@ -497,9 +548,9 @@ func (f foundDevices) answered(location string, round int) *foundDevice {
 			}
 			unread++
 			if !o.asking {
-				failed = l
-				if same {
-					failedOnHost = l
+				failed = o
+				if o.host == host {
+					failedOnHost = o
 				}
 			}
 		}
@@ -507,18 +558,16 @@ func (f foundDevices) answered(location string, round int) *foundDevice {
 		if onHost >= maxPerHost {
 			full, replace = true, failedOnHost
 		}
-		if full && replace == "" {
+		if full && replace == nil {
 			return nil
 		}
 		if full {
-			delete(f, replace)
+			delete(f.at, replace.location)
 		}
-		e = &foundDevice{searchAnswer: searchAnswer{location: location}}
-		f[location] = e
+		e = &foundDevice{searchAnswer: searchAnswer{location: location}, host: host}
+		f.at[location] = e
 	}
-	if e.round != round {
-		e.round, e.tries = round, 0
-	}
+	e.round = round
 	return e
 }
 
@@ -526,14 +575,19 @@ func (f foundDevices) answered(location string, round int) *foundDevice {
 // read again because of it: a device can come back at another address, and a
 // broken one can have the id of another. The one found first counts for as long
 // as it still answers.
-func (f foundDevices) described(a searchAnswer, round int) (check []*foundDevice) {
-	e := f[a.location]
+func (f *foundDevices) described(a searchAnswer, round int) (check []*foundDevice) {
+	e := f.at[a.location]
 	if e == nil {
 		return nil // gone meanwhile
 	}
 	e.asking = false
-	if a.err == nil && e.dev == nil && len(f.listed()) >= maxRenderers {
-		a.err, a.unusable = errors.New("too many devices"), true
+	if a.err == nil && e.dev == nil {
+		if o := f.sameServer(e, a.dev.id); o != nil {
+			e.copyOf = o.location
+			a.err, a.unusable = fmt.Errorf("the same device as %s", o.location), true
+		} else if len(f.listed()) >= maxRenderers {
+			a.err, a.unusable = errors.New("too many devices"), true
+		}
 	}
 	if a.unusable {
 		e.read = round
@@ -546,55 +600,131 @@ func (f foundDevices) described(a searchAnswer, round int) (check []*foundDevice
 		}
 		var op *net.OpError
 		if e.fails > 1 || errors.As(a.err, &op) && op.Op == "dial" {
-			delete(f, a.location)
+			f.remove(e)
 			return nil
 		}
 		return []*foundDevice{e}
 	}
 	if e.dev == nil || e.dev.id != a.dev.id {
 		e.order = 0
-		for _, o := range f {
+		for _, o := range f.at {
 			e.order = max(e.order, o.order+1)
 		}
 		e.dev = a.dev
-		check = f.others(e)
+		check = slices.DeleteFunc(f.others(e), func(o *foundDevice) bool { return o.dev == nil })
 	}
 	e.dev, e.group, e.read, e.fails = a.dev, a.group, round, 0
 	return check
 }
 
+// sameServer finds the entry of a device that one server describes at several
+// addresses. A made up answer only has to add something to a real address, so
+// such a device takes a single place.
+func (f *foundDevices) sameServer(e *foundDevice, id string) *foundDevice {
+	for _, o := range f.at {
+		if o != e && o.host == e.host && o.dev != nil && o.dev.id == id && serverOf(o.location) == serverOf(e.location) {
+			return o
+		}
+	}
+	return nil
+}
+
 // others are the entries with the same id at other addresses.
-func (f foundDevices) others(e *foundDevice) (others []*foundDevice) {
-	for _, o := range f {
-		if o != e && e.dev != nil && o.dev != nil && o.dev.id == e.dev.id {
+func (f *foundDevices) others(e *foundDevice) (others []*foundDevice) {
+	for _, o := range f.at {
+		if o != e && e.dev != nil && (o.copyOf == e.location || o.dev != nil && o.dev.id == e.dev.id) {
 			others = append(others, o)
 		}
 	}
 	return others
 }
 
+// remove forgets an entry. Another address on its server takes its place.
+func (f *foundDevices) remove(e *foundDevice) {
+	delete(f.at, e.location)
+	var next *foundDevice
+	for _, o := range f.at {
+		if o.copyOf == e.location && (next == nil || o.round > next.round) {
+			next = o
+		}
+	}
+	if next == nil {
+		return
+	}
+	for _, o := range f.at {
+		if o.copyOf == e.location {
+			o.copyOf = next.location
+		}
+	}
+	next.copyOf = ""
+	next.dev, next.group, next.order, next.read, next.fails = e.dev, e.group, e.order, e.read, 0
+}
+
 // endRound forgets what hasn't answered for a while, and returns the entries
 // that were silent while another address of theirs answered.
-func (f foundDevices) endRound(round int) (check []*foundDevice) {
-	for l, e := range f {
+func (f *foundDevices) endRound(round int) (check []*foundDevice) {
+	for _, e := range slices.Collect(maps.Values(f.at)) {
 		if round-e.round >= forgetAfter {
-			delete(f, l)
+			f.remove(e)
 		} else if e.round != round && slices.ContainsFunc(f.others(e), func(o *foundDevice) bool { return o.round == round }) {
 			check = append(check, e)
 		}
 	}
+	f.allowReads()
 	return check
 }
 
+// allowReads starts counting them anew.
+func (f *foundDevices) allowReads() {
+	clear(f.reads)
+	f.early, f.late = 0, 0
+	for _, e := range f.at {
+		e.tries = 0
+	}
+}
+
+// retry is for a start that waits for its device, which may have just come up.
+// The reads of new addresses still count towards the same round.
+func (f *foundDevices) retry() {
+	for _, e := range f.at {
+		e.tries = 0
+		if e.dev == nil {
+			e.read = 0
+		}
+	}
+}
+
+// moved forgets the devices of networks this computer has left. Without any
+// network it may only be between two access points.
+func (f *foundDevices) moved(networks []netip.Prefix) {
+	f.allowReads()
+	if len(networks) == 0 {
+		return
+	}
+	maps.DeleteFunc(f.at, func(_ string, e *foundDevice) bool {
+		host, err := netip.ParseAddr(e.host)
+		return err != nil || !slices.ContainsFunc(networks, func(n netip.Prefix) bool { return n.Contains(host) })
+	})
+}
+
 // listed are the entries with a description, the one found first at the front.
-func (f foundDevices) listed() (known []searchAnswer) {
-	entries := slices.SortedFunc(maps.Values(f), func(a, b *foundDevice) int { return cmp.Compare(a.order, b.order) })
+func (f *foundDevices) listed() (known []searchAnswer) {
+	entries := slices.SortedFunc(maps.Values(f.at), func(a, b *foundDevice) int { return cmp.Compare(a.order, b.order) })
 	for _, e := range entries {
 		if e.dev != nil {
 			known = append(known, e.searchAnswer)
 		}
 	}
 	return known
+}
+
+// serverOf is the host and port of an http address.
+func serverOf(link string) string {
+	u, err := url.Parse(link)
+	if err != nil {
+		return ""
+	}
+	return u.Hostname() + ":" + cmp.Or(u.Port(), "80")
 }
 
 func hostOf(link string) string {
@@ -608,7 +738,7 @@ func hostOf(link string) string {
 // searchRenderers reports the renderers and speakers on the network on every
 // change until ctx ends. again starts a new round at once.
 func searchRenderers(ctx context.Context, s searchSettings, again <-chan struct{}, onChange func([]device)) {
-	found := foundDevices{}
+	found := newFoundDevices()
 	answers := make(chan searchAnswer, maxRenderers)
 	last := []device{}
 	report := func() {
@@ -621,11 +751,9 @@ func searchRenderers(ctx context.Context, s searchSettings, again <-chan struct{
 	defer reading.Wait()
 	read := func(entries ...*foundDevice) {
 		for _, e := range entries {
-			if e.asking {
+			if !found.ask(e) {
 				continue
 			}
-			e.asking = true
-			e.tries++
 			was := e.searchAnswer
 			reading.Go(func() {
 				a := describe(ctx, was)
@@ -641,14 +769,19 @@ func searchRenderers(ctx context.Context, s searchSettings, again <-chan struct{
 		roundCtx, cancel := context.WithTimeout(ctx, s.every)
 		wait := search(roundCtx, s, from, answers)
 		check := time.NewTicker(networkCheck)
-		cut := false
+		cut := false // a round that is too short to tell who is gone
 		for roundCtx.Err() == nil && !cut {
 			select {
 			case <-roundCtx.Done():
 			case <-again:
 				cut = true
+				found.retry()
 			case <-check.C:
-				cut = !slices.Equal(s.from(), from)
+				if now := s.from(); !slices.Equal(now, from) {
+					cut = true
+					found.moved(now)
+					report()
+				}
 			case a := <-answers:
 				if a.dev == nil && a.err == nil {
 					if e := found.answered(a.location, round); e != nil && e.due(round) {
@@ -663,10 +796,7 @@ func searchRenderers(ctx context.Context, s searchSettings, again <-chan struct{
 		check.Stop()
 		cancel()
 		wait()
-		if cut { // too short to tell who is gone
-			for _, e := range found {
-				e.tries = 0
-			}
+		if cut {
 			continue
 		}
 		read(found.endRound(round)...)
@@ -766,8 +896,8 @@ func renderers(found []searchAnswer) []device {
 		seen[d.ID] = true
 		if f.dev.sonos {
 			switch g := f.group; {
-			case f.groupUnknown(), g != nil && g.coordinator != f.dev.id: // or part of another one
-				continue
+			case f.groupUnknown(), g != nil && g.coordinator != f.dev.id:
+				continue // its group isn't known yet, or it follows another speaker
 			case g != nil:
 				d.Name, d.Speakers = g.name, g.speakers
 			}

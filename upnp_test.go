@@ -727,10 +727,10 @@ func TestTheFirstOfTwoDevicesWithOneIdCounts(t *testing.T) {
 func TestWhichAddressOfADeviceStays(t *testing.T) {
 	dev := func(id string) *upnpDevice { return &upnpDevice{id: id} }
 	at := func(l string) string { return "http://192.168.1.9:" + l + "/" }
-	read := func(f foundDevices, l, id string, round int) []*foundDevice {
+	read := func(f *foundDevices, l, id string, round int) []*foundDevice {
 		return f.described(searchAnswer{location: at(l), dev: dev(id)}, round)
 	}
-	order := func(f foundDevices) (l []string) {
+	order := func(f *foundDevices) (l []string) {
 		for _, a := range f.listed() {
 			l = append(l, a.location)
 		}
@@ -738,7 +738,7 @@ func TestWhichAddressOfADeviceStays(t *testing.T) {
 	}
 	broken := searchAnswer{location: at("2"), err: errors.New("HTTP 404")}
 
-	f := foundDevices{}
+	f := newFoundDevices()
 	for _, l := range []string{"2", "1"} {
 		f.answered(at(l), 1)
 	}
@@ -756,7 +756,7 @@ func TestWhichAddressOfADeviceStays(t *testing.T) {
 	if check := f.endRound(2); len(check) != 1 || check[0].location != at("2") {
 		t.Errorf("checks %v after its silence", check)
 	}
-	if check := f.described(broken, 3); len(check) != 1 || len(f) != 2 {
+	if check := f.described(broken, 3); len(check) != 1 || len(f.at) != 2 {
 		t.Errorf("checks %v, keeps %v after one failure", check, order(f))
 	}
 	if f.described(broken, 3); !slices.Equal(order(f), []string{at("1")}) {
@@ -766,15 +766,15 @@ func TestWhichAddressOfADeviceStays(t *testing.T) {
 	for range 5 {
 		f.described(searchAnswer{location: at("1"), err: broken.err}, 3)
 	}
-	if f.endRound(4); len(f) != 1 {
+	if f.endRound(4); len(f.at) != 1 {
 		t.Error("gone after failures, though it answers searches")
 	}
-	if f.endRound(5); len(f) != 0 {
+	if f.endRound(5); len(f.at) != 0 {
 		t.Error("kept though it is silent")
 	}
 
 	// Nobody at the old address: gone at once.
-	f = foundDevices{}
+	f = newFoundDevices()
 	for _, l := range []string{"1", "2"} {
 		f.answered(at(l), 1)
 		read(f, l, "a", 1)
@@ -785,7 +785,7 @@ func TestWhichAddressOfADeviceStays(t *testing.T) {
 	}
 
 	// Taking over an id later doesn't give a device its place.
-	f = foundDevices{}
+	f = newFoundDevices()
 	for _, l := range []string{"1", "2"} {
 		f.answered(at(l), 1)
 	}
@@ -814,7 +814,10 @@ func TestADeviceIsRenamed(t *testing.T) {
 
 // Media servers and routers answer too, and are of no use here.
 func TestDescriptionsAreNotReadInEveryRound(t *testing.T) {
-	for _, services := range []string{"", service("AVTransport", "/av")} {
+	for services, want := range map[string]int32{
+		service("AVTransport", "/av"): 1,
+		"":                            2, // it may have been starting
+	} {
 		var reads, atFive atomic.Int32
 		f := &fakeRenderer{Server: httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 			reads.Add(1)
@@ -831,8 +834,8 @@ func TestDescriptionsAreNotReadInEveryRound(t *testing.T) {
 		ssdp.every = 100 * time.Millisecond
 		startSearch(t)
 		eventually(t, "five rounds", func() bool { return atFive.Load() > 0 })
-		if n := atFive.Load(); n != 1 {
-			t.Errorf("read %d times in 4 rounds", n)
+		if n := atFive.Load(); n != want {
+			t.Errorf("read %d times in 4 rounds, want %d", n, want)
 		}
 	}
 }
@@ -874,11 +877,221 @@ func crowd(t *testing.T, hosts, each int, handler http.Handler) (answer func(to 
 }
 
 func TestMadeUpAnswersDontKeepADeviceOut(t *testing.T) {
-	f := newFakeRenderer(t, "Study", false)
-	s := answerSearches(t, f)
-	s.also(crowd(t, maxUnread/maxPerHost+2, maxPerHost, nil))
+	for name, handler := range map[string]http.Handler{
+		"nobody is there": nil,
+		"no answer comes": http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) { <-r.Context().Done() }),
+	} {
+		t.Run(name, func(t *testing.T) {
+			f := newFakeRenderer(t, "Study", false)
+			s := answerSearches(t, f)
+			s.also(crowd(t, 100, 3, handler))
+			ssdp.every = time.Minute // in the first round, not when they have given up
+			lists, _ := startSearch(t)
+			eventually(t, "the device", func() bool { return lists.get() != "" })
+		})
+	}
+}
+
+// The sender of an answer picks the host and the path that are read.
+func TestAFloodOfAnswersCausesFewRequests(t *testing.T) {
+	var hits atomic.Int32
+	victim := http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) { hits.Add(1); http.NotFound(w, r) })
+	last := newFakeRenderer(t, "Study", false)
+	s := answerSearches(t, last)
+	s.also(crowd(t, 1, 300, victim))
+	ssdp.every = time.Hour
+	lists, again := startSearch(t)
+	eventually(t, "a device after the flood", func() bool { return lists.get() != "" })
+	for range 5 { // starts that wait for a device are still the same round
+		n := s.rounds()
+		again <- struct{}{}
+		eventually(t, "another search", func() bool { return s.rounds() > n })
+	}
+	eventually(t, "the requests are over", func() bool { n := hits.Load(); time.Sleep(50 * time.Millisecond); return n == hits.Load() })
+	if n := hits.Load(); n < 2 || n > maxHostReads {
+		t.Errorf("%d requests to one host, want at most %d", n, maxHostReads)
+	}
+}
+
+// Descriptions that swap their ids look like devices that move all the time.
+func TestSwappedIdsDontCauseEndlessRequests(t *testing.T) {
+	var hits atomic.Int32
+	var mu sync.Mutex
+	reads := map[string]int{}
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		hits.Add(1)
+		mu.Lock()
+		n := reads[r.URL.Path]
+		reads[r.URL.Path]++
+		mu.Unlock()
+		id := r.URL.Path[1:]
+		if n > 0 {
+			id = map[string]string{"a": "23", "b": "32", "c": "23"}[id][n%2 : n%2+1]
+		}
+		io.WriteString(w, describeDevice("A"+id, "uuid:"+id, service("AVTransport", "/av")))
+	}))
+	defer srv.Close()
+	s := answerSearches(t)
+	conn, err := net.ListenPacket("udp4", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer conn.Close()
+	s.also(func(to net.Addr) {
+		for _, p := range []string{"/a", "/b", "/c"} {
+			conn.WriteTo(foundAt(srv.URL+p), to)
+		}
+	})
+	lists, _ := startSearch(t)
+	eventually(t, "some rounds", func() bool { return s.rounds() >= 8 })
+	n, rounds := int(hits.Load()), s.rounds()
+	if limit := 3 * 3 * (rounds + 1); n > limit || len(lists.all()) > limit {
+		t.Errorf("%d requests and %d lists in %d rounds, want at most %d", n, len(lists.all()), rounds, limit)
+	}
+}
+
+func TestReadsOfNewAddressesAreCounted(t *testing.T) {
+	f := newFoundDevices()
+	asked := map[string]int{}
+	total := 0
+	flood := func(round int) {
+		for path := range 40 {
+			for host := range 1000 {
+				ip := fmt.Sprintf("10.0.%d.%d", host/250, host%250+1)
+				if e := f.answered(fmt.Sprintf("http://%s/%d?%d", ip, path, round), round); e != nil && e.due(round) && f.ask(e) {
+					asked[ip]++
+					total++
+					f.described(searchAnswer{location: e.location, err: errors.New("HTTP 404")}, round)
+				}
+			}
+		}
+	}
+	const each = maxEarlyReads + maxLateReads
+	for round := 1; round <= 5; round++ {
+		clear(asked)
+		total = 0
+		flood(round)
+		for ip, n := range asked {
+			if n > maxHostReads {
+				t.Errorf("round %d: %s asked %d times", round, ip, n)
+			}
+		}
+		if total < maxEarlyReads || total > each {
+			t.Errorf("%d reads in round %d, want at most %d", total, round, each)
+		}
+		if len(f.at) > maxUnread {
+			t.Errorf("%d addresses kept", len(f.at))
+		}
+		f.endRound(round)
+	}
+
+	// A home network has 254 hosts. Each is read twice whatever the others do.
+	f = newFoundDevices()
+	for path := range 40 {
+		for host := range 253 {
+			if e := f.answered(fmt.Sprintf("http://192.168.1.%d/%d", host+2, path), 1); e != nil {
+				f.ask(e)
+			}
+		}
+	}
+	for path := range 2 {
+		if e := f.answered(fmt.Sprintf("http://192.168.1.1/%d", path), 1); e == nil || !f.ask(e) {
+			t.Error("no read left for another host")
+		}
+	}
+}
+
+// Anything can follow the address of a real device, which then gives the same
+// description.
+func TestAServerDescribesADeviceOnce(t *testing.T) {
+	const server = "http://192.168.1.9:1400"
+	f := newFoundDevices()
+	read := func(link, id string, round int) []*foundDevice {
+		f.answered(link, round)
+		return f.described(searchAnswer{location: link, dev: &upnpDevice{id: id}}, round)
+	}
+	listed := func() (l []string) {
+		for _, a := range f.listed() {
+			l = append(l, a.location+" "+a.dev.id)
+		}
+		return l
+	}
+	first := server + "/desc.xml"
+	if check := read(first, "a", 1); check != nil {
+		t.Errorf("checks %v", check)
+	}
+	for i := range 10 {
+		if check := read(fmt.Sprintf("%s?%d", first, i), "a", 1); check != nil {
+			t.Errorf("checks %v", check)
+		}
+	}
+	read(server+"/other.xml", "b", 1)
+	want := []string{first + " a", server + "/other.xml b"}
+	if got := listed(); !slices.Equal(got, want) {
+		t.Errorf("listed %v", got)
+	}
+	if e := f.answered(first+"?1", 20); e.due(20) {
+		t.Error("the copy is read again")
+	}
+
+	// The device now describes itself at another address of the same server.
+	f.answered(server+"/other.xml", 20)
+	f.endRound(20)
+	if got := listed(); !slices.Equal(got, []string{first + "?1 a", server + "/other.xml b"}) {
+		t.Errorf("listed %v after the first address fell silent", got)
+	}
+
+	// Another server on the same host is another matter: it could have restarted.
+	if check := read("http://192.168.1.9:1500/desc.xml", "a", 21); len(check) != 1 {
+		t.Errorf("checks %v", check)
+	}
+}
+
+func TestADeviceThatIsStillStarting(t *testing.T) {
+	var reads atomic.Int32
+	f := &fakeRenderer{Server: httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if reads.Add(1) == 1 {
+			io.WriteString(w, describeDevice("A", "uuid:1", ""))
+			return
+		}
+		io.WriteString(w, describeDevice("A", "uuid:1", service("AVTransport", "/av")))
+	}))}
+	defer f.Close()
+	answerSearches(t, f)
+	ssdp.every = time.Hour
+	lists, again := startSearch(t)
+	eventually(t, "the device in the round of a start that waits for it", func() bool {
+		select {
+		case again <- struct{}{}:
+		default:
+		}
+		return lists.get() != ""
+	})
+}
+
+func TestDevicesOfANetworkThatWasLeftAreForgotten(t *testing.T) {
+	answerSearches(t, newFakeRenderer(t, "Study", false))
+	ssdp.every = time.Hour
+	var networks atomic.Value
+	networks.Store([]netip.Prefix{loopback})
+	asked := make(chan int, 100)
+	ssdp.from = func() []netip.Prefix {
+		n := networks.Load().([]netip.Prefix)
+		asked <- len(n)
+		return n
+	}
 	lists, _ := startSearch(t)
 	eventually(t, "the device", func() bool { return lists.get() != "" })
+	networks.Store([]netip.Prefix{}) // as between two access points
+	for range 3 {
+		for <-asked != 0 {
+		}
+	}
+	if lists.get() == "" {
+		t.Error("forgotten without another network")
+	}
+	networks.Store([]netip.Prefix{netip.MustParsePrefix("127.9.0.1/16")})
+	eventually(t, "an empty list", func() bool { return lists.get() == "" })
 }
 
 func TestTheSearchHasALimit(t *testing.T) {
@@ -897,39 +1110,23 @@ func TestTheSearchHasALimit(t *testing.T) {
 	}
 }
 
-// One host that answers for many devices must not keep the others out, nor
-// answers in its name keep out its own.
+// One host that answers for many devices must not keep the others out, and has
+// room for a new address once another one failed.
 func TestAHostCantFillTheSearch(t *testing.T) {
-	found := foundDevices{}
-	answer := func(host string, n int) *foundDevice {
-		e := found.answered(fmt.Sprintf("http://%s/%d", host, n), 1)
-		if e != nil {
-			e.asking = true
-		}
-		return e
+	f := newFoundDevices()
+	answer := func(n int) bool {
+		e := f.answered(fmt.Sprintf("http://192.168.1.66/%d", n), 1)
+		return e != nil && f.ask(e)
 	}
 	for i := range 200 {
-		answer("192.168.1.66", i)
+		answer(i)
 	}
-	if len(found) != maxPerHost {
-		t.Errorf("%d descriptions kept", len(found))
+	if len(f.at) != maxPerHost {
+		t.Errorf("%d descriptions kept", len(f.at))
 	}
-	if answer("192.168.1.9", 0) == nil {
-		t.Error("no room for another host")
-	}
-	for i := range 200 {
-		answer(fmt.Sprintf("192.168.2.%d", i), 0)
-	}
-	if len(found) != maxUnread || answer("192.168.1.10", 0) != nil {
-		t.Errorf("%d descriptions waiting", len(found))
-	}
-	found.described(searchAnswer{location: "http://192.168.1.66/3", err: errors.New("HTTP 404")}, 1)
-	if answer("192.168.1.66", 300) == nil || found["http://192.168.1.66/3"] != nil || len(found) != maxUnread {
+	f.described(searchAnswer{location: "http://192.168.1.66/3", err: errors.New("HTTP 404")}, 1)
+	if !answer(300) || f.at["http://192.168.1.66/3"] != nil || len(f.at) != maxPerHost {
 		t.Error("the one that failed keeps its place")
-	}
-	found.described(searchAnswer{location: "http://192.168.2.5/0", err: errors.New("HTTP 404")}, 1)
-	if answer("192.168.1.66", 301) != nil || answer("192.168.1.10", 0) == nil {
-		t.Error("the place of the one that failed goes to a host with many instead of a new one")
 	}
 }
 
@@ -947,6 +1144,20 @@ func TestAnErrorOfADeviceIsShortInTheLog(t *testing.T) {
 	eventually(t, "a line in the log", func() bool { return strings.Contains(logged.String(), srv.URL) })
 	if n := len(logged.String()); n > 4*maxLogged {
 		t.Errorf("%d KB logged", n>>10)
+	}
+
+	// An answer that isn't HTTP is quoted in the error.
+	before := len(logged.String())
+	junk := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if conn, _, err := w.(http.Hijacker).Hijack(); err == nil {
+			io.WriteString(conn, strings.Repeat("A", 60<<10)+"\r\n\r\n")
+			conn.Close()
+		}
+	}))
+	defer junk.Close()
+	readGroup(t.Context(), &upnpDevice{services: map[string]upnpService{svcTopology: {typ: "x", control: junk.URL}}}, nil)
+	if n := len(logged.String()) - before; n < 100 || n > 2*maxLogged {
+		t.Errorf("%d bytes logged", n)
 	}
 }
 
