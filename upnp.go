@@ -33,6 +33,7 @@ import (
 const (
 	upnpTimeout  = 5 * time.Second
 	maxUPnPBody  = 256 << 10
+	maxDescBody  = 64 << 10 // smaller, as many descriptions are read at once
 	maxRenderers = 64
 	maxPerHost   = 16 // so that one can't take all of them, but a bridge fits
 	maxUPnPName  = 100
@@ -105,15 +106,15 @@ var upnpClient = &http.Client{
 	},
 }
 
-func upnpDo(req *http.Request) (status int, body []byte, err error) {
+func upnpDo(req *http.Request, limit int64) (status int, body []byte, err error) {
 	resp, err := upnpClient.Do(req)
 	if err != nil {
 		return 0, nil, err
 	}
 	defer resp.Body.Close()
-	body, err = io.ReadAll(io.LimitReader(resp.Body, maxUPnPBody+1))
-	if len(body) > maxUPnPBody {
-		return 0, nil, fmt.Errorf("%s answered with more than %d KB", req.URL.Host, maxUPnPBody>>10)
+	body, err = io.ReadAll(io.LimitReader(resp.Body, limit+1))
+	if int64(len(body)) > limit {
+		return 0, nil, fmt.Errorf("%s answered with more than %d KB", req.URL.Host, limit>>10)
 	}
 	// Some promise a longer answer than they send, so a complete one counts.
 	if err != nil && decodeXML(body, &struct{}{}) != nil {
@@ -123,11 +124,15 @@ func upnpDo(req *http.Request) (status int, body []byte, err error) {
 }
 
 func upnpGet(ctx context.Context, link string) ([]byte, error) {
+	return upnpRead(ctx, link, maxUPnPBody)
+}
+
+func upnpRead(ctx context.Context, link string, limit int64) ([]byte, error) {
 	req, err := http.NewRequestWithContext(ctx, http.MethodGet, link, nil)
 	if err != nil {
 		return nil, err
 	}
-	status, body, err := upnpDo(req)
+	status, body, err := upnpDo(req, limit)
 	if err != nil {
 		return nil, err
 	}
@@ -362,7 +367,7 @@ func (s upnpService) call(ctx context.Context, action string, args ...string) (m
 	}
 	req.Header.Set("Content-Type", `text/xml; charset="utf-8"`)
 	req.Header["SOAPACTION"] = []string{`"` + s.typ + "#" + action + `"`} // some devices match its case
-	status, body, err := upnpDo(req)
+	status, body, err := upnpDo(req, maxUPnPBody)
 	if err != nil {
 		return nil, fmt.Errorf("%s: %w", action, err)
 	}
@@ -809,7 +814,7 @@ func searchRenderers(ctx context.Context, s searchSettings, again <-chan struct{
 // describe reads what was found at an address, again when it is known already.
 func describe(ctx context.Context, was searchAnswer) searchAnswer {
 	a := searchAnswer{location: was.location}
-	data, err := upnpGet(ctx, a.location)
+	data, err := upnpRead(ctx, a.location, maxDescBody)
 	if err != nil {
 		a.err = err
 		return a

@@ -355,6 +355,8 @@ func TestDeviceAnswersAreLimited(t *testing.T) {
 		switch r.URL.Path {
 		case "/huge":
 			io.Copy(w, io.LimitReader(zeros{}, 10<<20))
+		case "/large": // too large for one of many descriptions
+			io.WriteString(w, describeDevice(strings.Repeat("A", maxDescBody), "uuid:1", service("AVTransport", "/av")))
 		case "/compressed":
 			w.Header().Set("Content-Encoding", "gzip")
 			z := gzip.NewWriter(w)
@@ -387,6 +389,12 @@ func TestDeviceAnswersAreLimited(t *testing.T) {
 		})
 	}
 	asking.Wait()
+	if _, err := upnpGet(ctx, srv.URL+"/large"); err != nil {
+		t.Error(err)
+	}
+	if a := describe(ctx, searchAnswer{location: srv.URL + "/large"}); a.err == nil || a.unusable {
+		t.Errorf("read a description of more than %d KB: %v", maxDescBody>>10, a.err)
+	}
 }
 
 type zeros struct{}
