@@ -72,7 +72,7 @@ type fakeRenderer struct {
 	loads      func(uri string) (code string) // refuses to take some addresses
 
 	// What real devices do.
-	goesOnWithOld  bool // gmrender-resurrect: a new address doesn't replace what plays or is paused
+	goesOnWithOld  bool // gmrender-resurrect: a new address doesn't replace the song that plays or is paused
 	forgetsPlay    int  // Samsung: orders to play it takes and doesn't follow
 	playsByItself  bool // starts with the address and refuses the order to play
 	emptyNextStops bool // Denon HEOS: an empty next address stops the song
@@ -285,7 +285,7 @@ func (f *fakeRenderer) act(action string, args map[string]string) (out map[strin
 		if f.refusesMeta && args["CurrentURIMetaData"] != "" {
 			return nil, "402"
 		}
-		if f.goesOnWithOld && (f.state == "PLAYING" || f.state == "PAUSED_PLAYBACK") {
+		if f.goesOnWithOld && !strings.HasSuffix(f.uri, ".jpg") && (f.state == "PLAYING" || f.state == "PAUSED_PLAYBACK") {
 			break
 		}
 		defer func() {

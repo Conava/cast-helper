@@ -23,7 +23,7 @@ func newFakeTVRenderer(t *testing.T) *fakeRenderer {
 	return f
 }
 
-// hold keeps an item from getting ready, as while it is converted, until the
+// holdBack keeps an item from getting ready, as while it is converted, until the
 // returned function runs.
 func (c *rendererCast) holdBack(index int) (release func()) {
 	c.mu.Lock()
