@@ -416,7 +416,11 @@ func helperWithAStuckCast(t *testing.T, cast func(*helper) activeSession, devs .
 	h.stopDiscover, h.listShown = func() {}, true
 	h.setFound(t.Context(), "mdns", devs, nil)
 	s := cast(h)
-	h.sess, h.running = s, &runningCast{s, owner{}, make(chan struct{})}
+	last := s
+	if _, waits := s.(*pendingSession); waits {
+		last = newSession(h, device{ID: "last"}, castOptions{})
+	}
+	h.sess, h.running = s, &runningCast{last, owner{}, make(chan struct{})}
 	t.Cleanup(func() {
 		h.stop()
 		time.Sleep(stopWait + time.Second) // what waits gives up by then
@@ -656,4 +660,70 @@ func TestAnEditBeforeTheCastBeginsPlays(t *testing.T) {
 		_, loads := tv.log()
 		return loads[len(loads)-1] == "b.mp4"
 	})
+}
+
+// A TV that only its DLNA half is known of may have AirPlay, so moving a mirror
+// there waits for the search. What the user does meanwhile counts more.
+func TestAMoveThatWaitsForAirPlayCanBeOvertaken(t *testing.T) {
+	mirror := func(h *helper) activeSession { return newSession(h, device{ID: "tv"}, castOptions{}) }
+	pending := func(h *helper) activeSession {
+		return h.reserveLocked("tv", func(d device) activeSession { return h.mirror(d, castOptions{}) })
+	}
+	move := func(to string) command { return command{Cmd: "move", Device: to} }
+	start := command{Cmd: "start", Device: "b"}
+	for name, c := range map[string]struct {
+		cast  func(h *helper) activeSession
+		then  []command
+		found bool
+		want  string
+		codes []string
+	}{
+		"not overtaken":              {mirror, nil, true, "airplay:x", nil},
+		"not overtaken, not found":   {mirror, nil, false, "tv", []string{"launchRefused"}},
+		"of one that only starts":    {pending, nil, true, "airplay:x", nil},
+		"by a move":                  {mirror, []command{move("b")}, true, "b", nil},
+		"by a move, not found":       {mirror, []command{move("b")}, false, "b", nil},
+		"by a move that waits too":   {mirror, []command{move("dlna:y"), move("dlna:x")}, true, "airplay:x", nil},
+		"by staying":                 {mirror, []command{move("tv")}, true, "tv", nil},
+		"by a stop":                  {pending, []command{{Cmd: "stop"}}, false, "", nil},
+		"by a stop of one that runs": {mirror, []command{{Cmd: "stop"}}, false, "tv", nil}, // it still ends
+		"by a stop and a start":      {pending, []command{{Cmd: "stop"}, start}, true, "b", nil},
+		"by its end":                 {mirror, []command{{Cmd: "ended"}}, false, "", nil},
+		"by its end and a start":     {mirror, []command{{Cmd: "ended"}, start}, true, "b", nil},
+	} {
+		t.Run(name, func(t *testing.T) {
+			synctest.Test(t, func(t *testing.T) {
+				known := device{ID: "b", Protocols: []string{"chromecast"}}
+				set(t, &stopWait, time.Hour) // only the wait for the search is meant
+				h := helperWithAStuckCast(t, c.cast, known)
+				events := &testEvents{}
+				client := newClient(events, nil)
+				h.clients[client] = true
+				h.handle(move("dlna:x"), client)
+				synctest.Wait()
+				for _, then := range c.then {
+					if then.Cmd == "ended" { // by itself
+						h.mu.Lock()
+						h.sess = nil
+						h.mu.Unlock()
+						continue
+					}
+					h.handle(then, client)
+					synctest.Wait()
+				}
+				if c.found {
+					h.setFound(t.Context(), "mdns", []device{known, {ID: "airplay:x", Host: "10.0.0.5", AirplayPort: 7000, Protocol: "airplay", Protocols: []string{"airplay"}}}, nil)
+					h.setFound(t.Context(), "upnp", []device{{ID: "dlna:x", Host: "10.0.0.5", Protocol: "dlna", Protocols: []string{"dlna"}, upnp: &upnpDevice{}}}, nil)
+				}
+				time.Sleep(10 * time.Second)
+				got := ""
+				if s := h.current(); s != nil {
+					got = s.deviceID()
+				}
+				if got != c.want || !slices.Equal(events.errors(), c.codes) {
+					t.Errorf("casts to %q with the errors %v, want %q and %v", got, events.errors(), c.want, c.codes)
+				}
+			})
+		})
+	}
 }

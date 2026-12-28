@@ -206,6 +206,7 @@ type helper struct {
 	owner        owner        // the client that started sess
 	running      *runningCast // the only one that may use a device, a port or doubletake
 	quitting     bool
+	turn         int // counts starts, moves and stops, so that a move that waited sees a later one
 }
 
 // owner names the client that started a session, so every client can say
@@ -681,6 +682,7 @@ func (h *helper) start(id string, from *client, create func(device) activeSessio
 		from.send(errorEvent("busy", busy))
 		return
 	}
+	h.turn++
 	if from != nil {
 		h.owner = from.owner
 	}
@@ -769,6 +771,7 @@ func (h *helper) endSession(s activeSession, code string, err error) {
 func (h *helper) stop() {
 	// Under the lock, so that a move can't replace the cast in between.
 	h.mu.Lock()
+	h.turn++
 	p, waiting := h.sess.(*pendingSession)
 	if waiting {
 		h.sess = nil
@@ -784,6 +787,11 @@ func (h *helper) stop() {
 // move ends what is casting and starts the same on another device.
 func (h *helper) move(id string, from *client) {
 	h.mu.Lock()
+	h.turn++
+	h.moveAndUnlock(id, from)
+}
+
+func (h *helper) moveAndUnlock(id string, from *client) {
 	s := h.sess
 	to, known := byID(h.devices, id)
 	if known {
@@ -803,9 +811,10 @@ func (h *helper) move(id string, from *client) {
 	create := m.again()
 	moved := create(to)
 	if _, refused := moved.(*refusedMirror); refused {
+		turn := h.turn
 		h.mu.Unlock()
 		if !known && renderer || to.twin != "" {
-			go h.moveOverAirplay(id, from, create)
+			go h.moveOverAirplay(id, from, create, turn)
 			return
 		}
 		h.emitError("launchRefused", errNoMirror) // keep the running one
@@ -827,12 +836,18 @@ func (h *helper) move(id string, from *client) {
 
 // moveOverAirplay moves a mirroring cast to a renderer that may have AirPlay,
 // which no search has found yet. The cast goes on until then.
-func (h *helper) moveOverAirplay(id string, from *client, create func(device) activeSession) {
-	if d, ok := h.lookup(id, suited(create)); ok && d.has("airplay") {
-		h.move(d.ID, from)
-		return
+func (h *helper) moveOverAirplay(id string, from *client, create func(device) activeSession, turn int) {
+	d, found := h.lookup(id, suited(create))
+	h.mu.Lock()
+	switch {
+	case h.turn != turn || h.sess == nil: // it no longer counts
+		h.mu.Unlock()
+	case found && d.has("airplay"):
+		h.moveAndUnlock(d.ID, from)
+	default:
+		h.mu.Unlock()
+		h.emitError("launchRefused", errNoMirror)
 	}
-	h.emitError("launchRefused", errNoMirror)
 }
 
 func (h *helper) shutdown() {
