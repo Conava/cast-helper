@@ -295,11 +295,17 @@ func TestAMirrorRightAfterAStopWaitsForTheLastOne(t *testing.T) {
 	h.shutdown()
 }
 
-// A mirroring cast that the TV refuses, up to the end of its cleanup.
+// refusedCast is one that the TV refuses.
 func refusedCast(t *testing.T, opts castOptions, portalToken string) (*mirrorTV, *session, func() string) {
 	tv := startMirrorTV(t)
 	tv.refuses.Store(true)
-	h, _ := castEvents(t, tv)
+	s, run := mirrorOn(t, tv.port, opts, portalToken)
+	return tv, s, run
+}
+
+// mirrorOn is a mirroring cast to a TV, up to the end of its cleanup.
+func mirrorOn(t *testing.T, port int, opts castOptions, portalToken string) (*session, func() string) {
+	h, _ := castEvents(t, &mirrorTV{port: port})
 	fakeEncoders(t, "", "nvh264enc")
 	null, err := os.Open(os.DevNull)
 	if err != nil {
@@ -312,8 +318,8 @@ func refusedCast(t *testing.T, opts castOptions, portalToken string) (*mirrorTV,
 	}
 	t.Setenv("DBUS_SESSION_BUS_ADDRESS", portal.address)
 	opts.Audio, opts.Codec = "local", "h264"
-	s := newSession(h, device{ID: "tv", Host: "127.0.0.1", Port: tv.port}, opts)
-	return tv, s, func() string { code, _ := s.run(); return code }
+	s := newSession(h, device{ID: "tv", Host: "127.0.0.1", Port: port}, opts)
+	return s, func() string { code, _ := s.run(); return code }
 }
 
 // The next start waits for the cleanup of a cast that is over, so it has to
@@ -347,4 +353,20 @@ func TestAMovedMirrorRestoresItsOwnShare(t *testing.T) {
 			}
 		})
 	}
+}
+
+func TestAMirrorStoppedWhileTheAppStarts(t *testing.T) {
+	tv := newFakeTV(t)
+	tv.mu.Lock()
+	tv.delay = 300 * time.Millisecond
+	tv.mu.Unlock()
+	s, run := mirrorOn(t, tv.port, castOptions{}, "")
+	ended := make(chan string, 1)
+	go func() { ended <- run() }()
+	eventually(t, "the launch", func() bool { l, _ := tv.log(); return len(l) == 1 })
+	s.Stop()
+	if code := <-ended; code != "" {
+		t.Errorf("ended with %q", code)
+	}
+	eventually(t, "the app is closed", func() bool { tv.mu.Lock(); defer tv.mu.Unlock(); return slices.Equal(tv.stops, []string{"s1"}) })
 }

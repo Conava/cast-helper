@@ -260,13 +260,16 @@ func (s *session) run() (code string, err error) {
 	}
 
 	transport, sessionID, code, err := s.launch(cast)
-	if err != nil {
-		return stopped(code, err)
-	}
 	undo.add(func() {
+		if sessionID == "" {
+			return
+		}
 		cast.send(platformID, nsReceiver, map[string]any{"type": "STOP", "sessionId": sessionID, "requestId": 3})
 		time.Sleep(200 * time.Millisecond)
 	})
+	if err != nil {
+		return stopped(code, err)
+	}
 
 	audio, video, conn, err := s.negotiate(cast, transport, codecs)
 	if err != nil {
@@ -499,7 +502,7 @@ func pickVAElements(codec string, nodes []string, has func(string) bool) (postpr
 func (s *session) launch(cast *castConn) (transport, sessionID, code string, err error) {
 	transport, sessionID, st, code, err := launchApp(s.ctx, cast, mirroringAppID, func() { s.setPhase("authorizing") })
 	if err != nil {
-		return "", "", code, err
+		return "", sessionID, code, err
 	}
 	s.updateVolume(st)
 	s.setPhase("starting")
@@ -507,7 +510,8 @@ func (s *session) launch(cast *castConn) (transport, sessionID, code string, err
 }
 
 // launchApp starts a receiver app and connects to it, waiting while the TV
-// asks the viewer to allow the cast.
+// asks the viewer to allow the cast. With an error, a session id means that the
+// app started after all and has to be closed.
 func launchApp(ctx context.Context, cast *castConn, appID string, onPending func()) (transport, sessionID string, st receiverStatus, code string, err error) {
 	cast.send(platformID, nsConnection, map[string]string{"type": "CONNECT"})
 	cast.send(platformID, nsReceiver, map[string]any{"type": "LAUNCH", "appId": appID, "requestId": 1})
@@ -524,6 +528,14 @@ func launchApp(ctx context.Context, cast *castConn, appID string, onPending func
 	if err != nil {
 		if strings.Contains(err.Error(), "timed out") {
 			return "", "", st, "authorizationTimeout", err
+		}
+		// The TV may still start it after a stop.
+		if ctx.Err() != nil {
+			started := func(p []byte) bool { return appSession(p, appID) != "" }
+			if raw, late := cast.await(context.Background(), nsReceiver, 2*time.Second, started); late == nil {
+				sessionID = appSession(raw, appID)
+			}
+			return "", sessionID, st, "", err
 		}
 		return "", "", st, "deviceLost", err
 	}

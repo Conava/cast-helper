@@ -415,16 +415,11 @@ func (m *mediaSession) run() (code string, err error) {
 			app = youtubeAppID
 		}
 		tr, sid, st, code, err := launchApp(m.ctx, cast, app, func() { m.setPhase("authorizing") })
+		sessionID = cmp.Or(sid, sessionID) // also with an error
 		if err != nil {
-			// The device may start the app after a stop; wait for it, so it can be closed.
-			if m.ctx.Err() != nil {
-				if raw, err := cast.await(context.Background(), nsReceiver, 2*time.Second, func(p []byte) bool { return appSession(p, app) != "" }); err == nil {
-					sessionID = appSession(raw, app)
-				}
-			}
 			return code, err
 		}
-		transport, sessionID = tr, sid
+		transport = tr
 		m.updateVolume(st)
 		m.mu.Lock()
 		m.transport = tr
