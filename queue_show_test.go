@@ -4,6 +4,7 @@ import (
 	"os"
 	"path/filepath"
 	"slices"
+	"strings"
 	"testing"
 	"time"
 )
@@ -168,4 +169,26 @@ func TestTheFileOfWhatPlaysStays(t *testing.T) {
 	release()
 	c.waitLoads(t, 2)
 	c.wait(t, "cleanup", func() bool { _, err := os.Stat(file); return err != nil })
+}
+
+func TestTheStateOfAnItemThatIsPrepared(t *testing.T) {
+	isolate(t)
+	c := startCast(t, queueOptions{}, 0, linkA, linkB)
+	c.playing(t)
+	c.wait(t, "second item", func() bool { return c.status()["queue"].([]map[string]any)[1]["status"] == "ready" })
+	release := c.holdBack(1)
+	c.control(command{Cmd: "next"})
+	c.converting(t, 1)
+	if st := c.status(); st["playerState"] != "BUFFERING" {
+		t.Errorf("clients would count on from the start of time: %v", st)
+	}
+	c.control(command{Cmd: "pause"})
+	c.wait(t, "pause", func() bool { return c.status()["playerState"] == "PAUSED" })
+	c.wait(t, "event", func() bool {
+		c.events.mu.Lock()
+		defer c.events.mu.Unlock()
+		return strings.Contains(c.events.b.String(), `"playerState":"PAUSED"`)
+	})
+	release()
+	c.waitLoads(t, 2)
 }

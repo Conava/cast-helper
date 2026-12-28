@@ -326,7 +326,8 @@ func (p *Player) update(m *mediaSession) {
 	}
 	st := m.status()
 	m.mu.Lock()
-	photo := m.items[m.index].photo()
+	it := m.items[m.index]
+	photo, loading := it.photo(), it.status != "failed" && (st["playerState"] == "BUFFERING" || st["playerState"] == "")
 	load, sessionID, several := m.loadReq, m.st.SessionID, len(m.items) > 1
 	m.mu.Unlock()
 	status := "Playing"
@@ -334,7 +335,8 @@ func (p *Player) update(m *mediaSession) {
 	case photo && st["paused"] == true:
 		status = "Paused"
 	case photo && several && st["interval"] != 0:
-	case st["playerState"] == "PAUSED" || st["interval"] == 0 && st["playerState"] != "PLAYING" && several:
+	case loading && st["paused"] != true:
+	case loading, st["playerState"] == "PAUSED", st["interval"] == 0 && st["playerState"] != "PLAYING" && several:
 		status = "Paused"
 	}
 	p.set("PlaybackStatus", status)

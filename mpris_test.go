@@ -116,6 +116,28 @@ func TestMprisPlaysAndPausesAPhotoShow(t *testing.T) {
 	status("Playing")
 }
 
+func TestMprisPlaysWhileASongLoads(t *testing.T) {
+	_, player := privateBus(t)
+	c := startCast(t, queueOptions{}, 0, linkA, linkB)
+	c.playing(t)
+	for _, s := range []struct {
+		state, item, want string
+		paused            bool
+	}{
+		{"BUFFERING", "ready", "Playing", false}, {"BUFFERING", "ready", "Paused", true},
+		{"", "ready", "Playing", false}, {"", "failed", "Paused", false},
+		{"PLAYING", "ready", "Playing", false}, {"IDLE", "ready", "Paused", false},
+	} {
+		c.mu.Lock()
+		c.st.PlayerState, c.paused, c.items[0].status = s.state, s.paused, s.item
+		c.mu.Unlock()
+		c.player.update(c.mediaSession)
+		if got := property(player, "PlaybackStatus"); got != s.want {
+			t.Errorf("%q, %s, paused %v: %v, want %s", s.state, s.item, s.paused, got, s.want)
+		}
+	}
+}
+
 func TestMprisButtonsFollowAnEdit(t *testing.T) {
 	_, player := privateBus(t)
 	c := startCast(t, queueOptions{}, 0, linkA)

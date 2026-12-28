@@ -194,6 +194,9 @@ func (m *mediaSession) status() map[string]any {
 	cur, st := m.items[m.index], m.st
 	if cur != m.loaded { // the device may still play the one before
 		st = playerStatus{PlayerState: st.PlayerState, CurrentTime: m.startOf(cur)}
+		if st.PlayerState == "PLAYING" { // clients would count its position on
+			st.PlayerState = "BUFFERING"
+		}
 	}
 	title := cur.title
 	if st.Title != "" && !cur.named && (cur.kind == "youtube" || cur.kind == "link") {
@@ -839,6 +842,7 @@ func (m *mediaSession) run() (code string, err error) {
 				m.sendEarly()
 				m.player.update(m)
 				if pending != nil && idle != "CANCELLED" {
+					m.h.emitState()
 					continue // the one before may go on or end meanwhile
 				}
 				if err != nil {
