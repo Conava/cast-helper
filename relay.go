@@ -1,7 +1,9 @@
 package main
 
 import (
+	"cmp"
 	"context"
+	"crypto/tls"
 	"errors"
 	"fmt"
 	"io"
@@ -10,7 +12,9 @@ import (
 	"net/netip"
 	"net/url"
 	"regexp"
+	"slices"
 	"strings"
+	"sync"
 	"syscall"
 	"time"
 )
@@ -21,12 +25,19 @@ import (
 // those on this computer that no other device can reach.
 
 func (m *mediaSession) relays(link string) bool {
-	return isLink(link) && (m.dev.upnp != nil || onThisComputer(hostOf(link)) && !onThisComputer(m.dev.Host))
+	return isLink(link) && (m.dev.upnp != nil || onThisComputer(hostOf(link)) && !emulated(m.dev.Host))
 }
 
+// emulated says whether a device runs on this computer, where it can open every
+// link itself. Tests replace it.
+var emulated = func(host string) bool { return net.ParseIP(host).IsLoopback() }
+
+// onThisComputer recognizes the names and addresses of this computer that no
+// other device can reach.
 func onThisComputer(host string) bool {
+	host = strings.TrimSuffix(strings.ToLower(host), ".")
 	ip := net.ParseIP(host)
-	return host == "localhost" || ip != nil && ip.IsLoopback()
+	return host == "localhost" || strings.HasSuffix(host, ".localhost") || ip.IsLoopback() || ip.IsUnspecified()
 }
 
 // reach is how far inside the network an address is.
@@ -38,109 +49,265 @@ const (
 	thisComputer
 )
 
-var carrierNAT = netip.MustParsePrefix("100.64.0.0/10") // Tailscale uses it
+var (
+	homeNets = []netip.Prefix{
+		netip.MustParsePrefix("100.64.0.0/10"), // carrier NAT, also Tailscale
+		netip.MustParsePrefix("0.0.0.0/8"),
+		netip.MustParsePrefix("fec0::/10"), // private in old IPv6 networks
+		homeNAT64,
+	}
+	nat64     = netip.MustParsePrefix("64:ff9b::/96")
+	homeNAT64 = netip.MustParsePrefix("64:ff9b:1::/48")
+	sixToFour = netip.MustParsePrefix("2002::/16")
+	oldMapped = netip.MustParsePrefix("::/96")
+)
+
+// embedded is the IPv4 address a gateway takes out of an IPv6 address and
+// connects to. A private one leads into the home network.
+func embedded(ip netip.Addr) (v4 netip.Addr, ok bool) {
+	b := ip.As16()
+	switch {
+	case !ip.Is6():
+		return v4, false
+	case nat64.Contains(ip), oldMapped.Contains(ip), homeNAT64.Contains(ip):
+		return netip.AddrFrom4([4]byte(b[12:])), true
+	case sixToFour.Contains(ip):
+		return netip.AddrFrom4([4]byte(b[2:6])), true
+	}
+	return v4, false
+}
 
 var reachOf = func(ip netip.Addr) reach {
 	ip = ip.Unmap().WithZone("")
-	r := internet
-	if ip.IsPrivate() || ip.IsLinkLocalUnicast() || carrierNAT.Contains(ip) {
-		r = home
-	}
-	addrs, _ := net.InterfaceAddrs()
-	for _, a := range addrs {
-		p, err := netip.ParsePrefix(a.String())
-		switch {
-		case err != nil:
-		case p.Addr() == ip:
-			return thisComputer
-		case p.Contains(ip): // a home network with public IPv6 addresses
-			r = home
-		}
-	}
-	if ip.IsLoopback() || ip.IsUnspecified() {
-		return thisComputer
+	r := nearness(ip)
+	if v4, ok := embedded(ip); ok {
+		r = max(r, nearness(v4))
 	}
 	return r
 }
 
-// trail follows one link through its redirects. None may lead further inside
+func nearness(ip netip.Addr) reach {
+	if ip.IsLoopback() || ip.IsUnspecified() {
+		return thisComputer
+	}
+	r := internet
+	if ip.IsPrivate() || ip.IsLinkLocalUnicast() || slices.ContainsFunc(homeNets, func(p netip.Prefix) bool { return p.Contains(ip) }) {
+		r = home
+	}
+	addrs, _ := net.InterfaceAddrs()
+	for _, a := range addrs {
+		if p, err := netip.ParsePrefix(a.String()); err == nil {
+			r = max(r, beside(p, ip))
+		}
+	}
+	return r
+}
+
+// beside compares an address with one of this computer. A home network can have
+// public IPv6 addresses. It has 64 bits of them, also when the address is set
+// alone, as /128.
+func beside(own netip.Prefix, ip netip.Addr) reach {
+	if own.Addr() == ip {
+		return thisComputer
+	}
+	if own.Addr().Is6() {
+		own = netip.PrefixFrom(own.Addr(), min(own.Bits(), 64))
+	}
+	if own.Contains(ip) {
+		return home
+	}
+	return internet
+}
+
+// linkProblem is an error whose text never holds a link.
+type linkProblem string
+
+func (p linkProblem) Error() string { return string(p) }
+
+const (
+	errFurtherIn = linkProblem("the link now leads to an address on this computer or in the home network")
+	errRedirects = linkProblem("too many redirects")
+	errNoAddress = linkProblem("the link isn't a valid address")
+	errUnclear   = linkProblem("the server of the link sent something that can't be read")
+)
+
+// linkError keeps links out of an error. net/http puts the link itself into its
+// errors, or an address its server sent, with a login or a signature.
+func linkError(err error) error {
+	var problem linkProblem
+	var network *net.OpError
+	var name *net.DNSError
+	var certificate *tls.CertificateVerificationError
+	switch {
+	case err == nil:
+		return nil
+	case errors.As(err, &problem):
+		return problem
+	case errors.As(err, &network):
+		return network
+	case errors.As(err, &name):
+		return name
+	case errors.As(err, &certificate):
+		return certificate
+	}
+	for _, known := range []error{context.Canceled, context.DeadlineExceeded, io.ErrUnexpectedEOF, io.EOF, http.ErrSchemeMismatch} {
+		if errors.Is(err, known) {
+			return known
+		}
+	}
+	var timeout net.Error
+	if errors.As(err, &timeout) && timeout.Timeout() {
+		return context.DeadlineExceeded
+	}
+	return errUnclear
+}
+
+// origin remembers how far inside a link's own server was when it first
+// answered. Its name must not lead further in later on.
+type origin struct {
+	mu    sync.Mutex
+	known bool
+	at    reach
+}
+
+// answered notes where the link's server was. Of several first requests at the
+// same time, those that came further in than another are refused.
+func (o *origin) answered(at reach) error {
+	o.mu.Lock()
+	defer o.mu.Unlock()
+	if o.known && at > o.at {
+		return errFurtherIn
+	}
+	if !o.known {
+		o.known, o.at = true, at
+	}
+	return nil
+}
+
+func (o *origin) trail() *trail {
+	o.mu.Lock()
+	defer o.mu.Unlock()
+	return &trail{at: o.at, held: o.known}
+}
+
+// trail follows one request through its redirects. None may lead further inside
 // than the server that sent it, or a server on the internet could have the
-// relay open pages of this computer and the home network. Nor may the link's
-// own name, once its first server is known.
+// relay open pages of this computer and the home network.
 type trail struct {
 	first, at  reach // of the link's own server and the last one
-	known      bool  // at is the first server of an earlier request
+	held       bool  // it may not go further in than at
 	redirected bool
 	proxied    bool // the connection goes to a proxy, which looks up the server
 }
 
 type trailKey struct{}
 
+func (t *trail) allows(to reach) error {
+	if t.held && to > t.at {
+		return errFurtherIn
+	}
+	return nil
+}
+
+func (t *trail) reached(at reach) {
+	t.at = at
+	if !t.redirected {
+		t.first = at
+	}
+}
+
 // dialLink checks the address that is connected to, since a name can stand for any.
 func dialLink(ctx context.Context, network, addr string) (net.Conn, error) {
 	t := ctx.Value(trailKey{}).(*trail)
 	d := net.Dialer{Timeout: 30 * time.Second}
-	if from := t.at; (t.known || t.redirected) && !t.proxied {
-		d.Control = func(_, address string, _ syscall.RawConn) error {
-			to, err := netip.ParseAddrPort(address)
-			if err == nil && reachOf(to.Addr()) > from {
-				err = errors.New("the link now leads to an address on this computer or in the home network")
-			}
+	if t.proxied {
+		return d.DialContext(ctx, network, addr)
+	}
+	// Not every resolver knows the names below localhost.
+	if host, port, err := net.SplitHostPort(addr); err == nil && net.ParseIP(host) == nil && onThisComputer(host) {
+		addr = net.JoinHostPort("localhost", port)
+	}
+	d.Control = func(_, address string, _ syscall.RawConn) error {
+		to, err := netip.ParseAddrPort(address)
+		if err != nil {
 			return err
 		}
+		return t.allows(reachOf(to.Addr()))
 	}
 	c, err := d.DialContext(ctx, network, addr)
 	if err != nil {
 		return nil, err
 	}
-	t.at = internet
-	if !t.proxied {
-		t.at = reachOf(c.RemoteAddr().(*net.TCPAddr).AddrPort().Addr())
-	}
-	if !t.redirected {
-		t.first = t.at
-	}
+	t.reached(reachOf(c.RemoteAddr().(*net.TCPAddr).AddrPort().Addr()))
 	return c, nil
+}
+
+var (
+	proxyFor   = http.ProxyFromEnvironment // tests replace both
+	lookUpHost = func(ctx context.Context, host string) ([]netip.Addr, error) {
+		ctx, cancel := context.WithTimeout(ctx, 5*time.Second)
+		defer cancel()
+		return net.DefaultResolver.LookupNetIP(ctx, "ip", host)
+	}
+)
+
+// shortIP matches the odd ways to write an IPv4 address, such as 127.1. Go
+// doesn't take them, but a proxy can.
+var shortIP = regexp.MustCompile(`(^|\.)([0-9]+|0[xX][0-9a-fA-F]*)\.?$`)
+
+// reachThroughProxy is how far inside the server is that a proxy will connect to.
+// The proxy looks up names itself, so one that isn't known here is up to it.
+func reachThroughProxy(ctx context.Context, host string) reach {
+	if ip, err := netip.ParseAddr(host); err == nil {
+		return reachOf(ip)
+	}
+	if onThisComputer(host) || shortIP.MatchString(host) {
+		return thisComputer
+	}
+	r := internet
+	ips, _ := lookUpHost(ctx, host)
+	for _, ip := range ips {
+		r = max(r, reachOf(ip))
+	}
+	return r
 }
 
 var relayClient = func() *http.Client {
 	t := http.DefaultTransport.(*http.Transport).Clone()
-	t.ResponseHeaderTimeout = 15 * time.Second
 	t.DisableCompression = true // the device needs the size of what it gets
 	t.DisableKeepAlives = true  // a kept connection would skip dialLink
 	t.DialContext = dialLink
+	t.ResponseHeaderTimeout = 15 * time.Second
 	t.Proxy = func(req *http.Request) (*url.URL, error) {
-		proxy, err := http.ProxyFromEnvironment(req)
-		req.Context().Value(trailKey{}).(*trail).proxied = proxy != nil
-		return proxy, err
+		proxy, err := proxyFor(req)
+		t := req.Context().Value(trailKey{}).(*trail)
+		t.proxied = proxy != nil
+		if err != nil || proxy == nil {
+			return nil, err
+		}
+		to := reachThroughProxy(req.Context(), req.URL.Hostname())
+		if err := t.allows(to); err != nil {
+			return nil, err
+		}
+		t.reached(to)
+		return proxy, nil
 	}
 	return &http.Client{Transport: t, CheckRedirect: func(req *http.Request, via []*http.Request) error {
-		req.Context().Value(trailKey{}).(*trail).redirected = true
-		return checkRedirect(req, via)
+		t := req.Context().Value(trailKey{}).(*trail)
+		t.redirected, t.held = true, true
+		req.Header.Del("Referer") // has the link
+		if len(via) >= 10 {
+			return errRedirects
+		}
+		return nil
 	}}
 }()
 
-func checkRedirect(req *http.Request, via []*http.Request) error {
-	req.Header.Del("Referer") // has the link
-	if len(via) >= 10 {
-		return errors.New("too many redirects")
-	}
-	return nil
-}
-
-// withoutLink drops the address that net/http puts into its errors.
-func withoutLink(err error) error {
-	var u *url.Error
-	if errors.As(err, &u) {
-		return u.Err
-	}
-	return err
-}
-
-func openLink(ctx context.Context, link string, ask http.Header, t *trail) (*http.Response, error) {
-	req, err := http.NewRequestWithContext(context.WithValue(ctx, trailKey{}, t), http.MethodGet, link, nil)
-	if err != nil {
-		return nil, withoutLink(err)
+func openLink(ctx context.Context, method, link string, ask http.Header, o *origin) (*http.Response, error) {
+	t := o.trail()
+	req, err := http.NewRequestWithContext(context.WithValue(ctx, trailKey{}, t), method, link, nil)
+	if err != nil || req.URL.Host == "" {
+		return nil, errNoAddress
 	}
 	for _, k := range []string{"Range", "If-Range"} {
 		if v := ask.Get(k); v != "" {
@@ -148,7 +315,14 @@ func openLink(ctx context.Context, link string, ask http.Header, t *trail) (*htt
 		}
 	}
 	resp, err := relayClient.Do(req)
-	return resp, withoutLink(err)
+	if err != nil {
+		return nil, linkError(err)
+	}
+	if err := o.answered(t.first); err != nil {
+		resp.Body.Close()
+		return nil, err
+	}
+	return resp, nil
 }
 
 // upstream notes a stream that ends before its end.
@@ -165,14 +339,13 @@ func (u *upstream) Read(p []byte) (int, error) {
 	return n, err
 }
 
-// relay serves a link under name, with the server's own content type when
-// contentType is empty.
-func (s *server) relay(name, link, contentType string, start trail) string {
+// relay serves a link under name. Without a contentType it is a cover, which has
+// to be an image.
+func (s *server) relay(name, link, contentType string, o *origin) string {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	s.routes[s.prefix+name] = func(w http.ResponseWriter, r *http.Request) {
-		t := start
-		resp, err := openLink(r.Context(), link, r.Header, &t)
+		resp, err := openLink(r.Context(), http.MethodGet, link, r.Header, o)
 		if err != nil {
 			if r.Context().Err() == nil {
 				debugf("relay %s: %v", name, err)
@@ -188,8 +361,12 @@ func (s *server) relay(name, link, contentType string, start trail) string {
 				hd.Set(k, v)
 			}
 		}
-		if contentType != "" {
-			hd.Set("Content-Type", contentType)
+		contentType := cmp.Or(contentType, imageType(link, resp.Header))
+		hd.Set("Content-Type", contentType)
+		if contentType == "" {
+			debugf("relay %s: not an image", name)
+			http.Error(w, "not an image", http.StatusBadGateway)
+			return
 		}
 		switch resp.StatusCode {
 		case http.StatusOK, http.StatusPartialContent, http.StatusRequestedRangeNotSatisfiable:
@@ -201,7 +378,7 @@ func (s *server) relay(name, link, contentType string, start trail) string {
 			body := &upstream{Reader: resp.Body}
 			io.Copy(w, body)
 			if body.err != nil && r.Context().Err() == nil {
-				debugf("relay %s: %v", name, withoutLink(body.err))
+				debugf("relay %s: %v", name, linkError(body.err))
 				s.note(name, true)
 				panic(http.ErrAbortHandler) // so that the device doesn't take it for the end
 			}
@@ -217,32 +394,56 @@ func (s *server) relay(name, link, contentType string, start trail) string {
 	return s.url(name)
 }
 
+func sentType(h http.Header) string {
+	ct, _, _ := strings.Cut(h.Get("Content-Type"), ";")
+	return strings.ToLower(strings.TrimSpace(ct))
+}
+
+// untyped is what storage servers send when they don't know a file's type.
+func untyped(ct string) bool {
+	return ct == "" || ct == "application/octet-stream" || ct == "binary/octet-stream"
+}
+
+func pathType(link string) string {
+	u, err := url.Parse(link)
+	if err != nil {
+		return ""
+	}
+	return typeByExt(u.Path)
+}
+
+// imageType is the type of a cover, "" when its server sends something else.
+func imageType(link string, h http.Header) string {
+	ct := sentType(h)
+	if untyped(ct) {
+		ct = pathType(link)
+	}
+	if !strings.HasPrefix(ct, "image/") {
+		return ""
+	}
+	return ct
+}
+
 // linkType asks the server of a link for its media type, since a stream
-// address rarely ends in one. Later requests for the link start with next.
-func linkType(ctx context.Context, link string, start trail) (ct string, next trail, err error) {
+// address rarely ends in one.
+func linkType(ctx context.Context, link string, o *origin) (ct string, err error) {
 	ctx, cancel := context.WithTimeout(ctx, 15*time.Second)
 	defer cancel()
-	t := start
-	resp, err := openLink(ctx, link, http.Header{"Range": {"bytes=0-0"}}, &t)
+	resp, err := openLink(ctx, http.MethodGet, link, http.Header{"Range": {"bytes=0-0"}}, o)
 	if err != nil {
-		return "", start, err
+		return "", err
 	}
 	resp.Body.Close()
-	next = trail{at: t.first, known: true}
 	if resp.StatusCode != http.StatusOK && resp.StatusCode != http.StatusPartialContent {
-		return "", next, fmt.Errorf("the server of the link answered HTTP %d", resp.StatusCode)
+		return "", fmt.Errorf("the server of the link answered HTTP %d", resp.StatusCode)
 	}
-	ct, _, _ = strings.Cut(resp.Header.Get("Content-Type"), ";")
-	ct = strings.ToLower(strings.TrimSpace(ct))
-	if isMediaType(ct) {
-		return ct, next, nil
+	if ct = sentType(resp.Header); isMediaType(ct) {
+		return ct, nil
 	}
-	if u, err := url.Parse(link); err == nil {
-		if byExt := typeByExt(u.Path); byExt != "" {
-			return byExt, next, nil
-		}
+	if byExt := pathType(link); byExt != "" {
+		return byExt, nil
 	}
-	return "", next, fmt.Errorf("the server of the link sends %q", cleanText(ct))
+	return "", fmt.Errorf("the server of the link sends %q", cleanText(ct))
 }
 
 var mediaType = regexp.MustCompile(`^(audio|video|image|application)/[a-z0-9][a-z0-9.+-]*$`)

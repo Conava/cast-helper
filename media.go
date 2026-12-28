@@ -12,7 +12,6 @@ import (
 	"maps"
 	"net"
 	"net/http"
-	"net/url"
 	"os"
 	"path"
 	"path/filepath"
@@ -33,20 +32,16 @@ func isLink(s string) bool {
 
 // remoteType names a link's media type from its extension, else from the
 // server's answer; the receiver needs it to pick a player.
-func remoteType(ctx context.Context, link string) string {
-	if u, err := url.Parse(link); err == nil {
-		if t := typeByExt(u.Path); t != "" {
-			return t
-		}
+func remoteType(ctx context.Context, link string, o *origin) string {
+	if t := pathType(link); t != "" {
+		return t
 	}
 	ctx, cancel := context.WithTimeout(ctx, 5*time.Second)
 	defer cancel()
-	if req, err := http.NewRequestWithContext(ctx, http.MethodHead, link, nil); err == nil {
-		if resp, err := (&http.Client{CheckRedirect: checkRedirect}).Do(req); err == nil {
-			resp.Body.Close()
-			if t, _, _ := strings.Cut(resp.Header.Get("Content-Type"), ";"); t != "" && t != "application/octet-stream" {
-				return t
-			}
+	if resp, err := openLink(ctx, http.MethodHead, link, nil, o); err == nil {
+		resp.Body.Close()
+		if t := sentType(resp.Header); !untyped(t) {
+			return t
 		}
 	}
 	return "video/mp4"

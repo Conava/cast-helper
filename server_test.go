@@ -54,7 +54,7 @@ func TestNothingIsServedAfterTheCast(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	file, stream := s.addBytes("a.mp3", []byte("sound"), "audio/mpeg"), s.relay("b.mp3", endless.URL, "audio/mpeg", trail{})
+	file, stream := s.addBytes("a.mp3", []byte("sound"), "audio/mpeg"), s.relay("b.mp3", endless.URL, "audio/mpeg", &origin{})
 
 	kept := dialFrom(t, "127.0.0.1", s.ln.Addr().String())
 	keptReader := bufio.NewReader(kept)

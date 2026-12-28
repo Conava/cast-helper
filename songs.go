@@ -119,10 +119,10 @@ func (m *mediaSession) convertSong(it *queueItem, file string) (out, name string
 }
 
 // download fetches a song that has to be converted.
-func (m *mediaSession) download(link string, start trail) (file string, err error) {
+func (m *mediaSession) download(link string, o *origin) (file string, err error) {
 	ctx, cancel := context.WithTimeout(m.ctx, downloading)
 	defer cancel()
-	resp, err := openLink(ctx, link, nil, &start)
+	resp, err := openLink(ctx, http.MethodGet, link, nil, o)
 	if err != nil {
 		return "", err
 	}
@@ -153,7 +153,7 @@ func (m *mediaSession) download(link string, start trail) (file string, err erro
 		return "", err
 	}
 	n, err := io.Copy(f, io.LimitReader(resp.Body, limit+1))
-	err = errors.Join(withoutLink(err), f.Close())
+	err = errors.Join(linkError(err), f.Close())
 	if err == nil && n > limit {
 		err = tooLarge
 	}

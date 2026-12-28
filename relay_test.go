@@ -1,13 +1,18 @@
 package main
 
 import (
+	"context"
+	"errors"
 	"io"
 	"log"
 	"net"
 	"net/http"
 	"net/http/httptest"
 	"net/netip"
+	"net/url"
+	"path"
 	"strings"
+	"sync"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -28,13 +33,13 @@ func TestARedirectDoesntPassTheLinkOn(t *testing.T) {
 		http.Redirect(w, r, target.URL, http.StatusFound)
 	}))
 	defer server.Close()
-	if ct, _, err := linkType(t.Context(), server.URL+"/stream?t=secret", trail{}); err != nil || ct != "audio/mpeg" {
+	if ct, err := linkType(t.Context(), server.URL+"/stream?t=secret", &origin{}); err != nil || ct != "audio/mpeg" {
 		t.Fatalf("%q %v", ct, err)
 	}
 	if referer != "" {
 		t.Errorf("the next server got %q", referer)
 	}
-	if _, _, err := linkType(t.Context(), server.URL+"/loop", trail{}); err == nil {
+	if _, err := linkType(t.Context(), server.URL+"/loop", &origin{}); err == nil {
 		t.Error("followed a loop to an answer")
 	}
 }
@@ -49,7 +54,7 @@ func TestARedirectDoesntPassAChromecastsLinkOn(t *testing.T) {
 	defer target.Close()
 	server := httptest.NewServer(http.RedirectHandler(target.URL, http.StatusFound))
 	defer server.Close()
-	if ct := remoteType(t.Context(), server.URL+"/stream?t=secret"); ct != "audio/mpeg" || referer != "" {
+	if ct := remoteType(t.Context(), server.URL+"/stream?t=secret", &origin{}); ct != "audio/mpeg" || referer != "" {
 		t.Errorf("type %q, the next server got %q", ct, referer)
 	}
 }
@@ -117,17 +122,7 @@ func serveOn(t *testing.T, ip string, h http.HandlerFunc) string {
 // A server can't make this computer open its own pages, or those of the home
 // network from outside, and pass them on to the device.
 func TestALinkIsntRedirectedFurtherIn(t *testing.T) {
-	was := reachOf
-	t.Cleanup(func() { reachOf = was })
-	reachOf = func(ip netip.Addr) reach {
-		switch ip.String() {
-		case "127.0.0.2", "127.0.0.3":
-			return internet
-		case "127.0.0.4", "127.0.0.5":
-			return home
-		}
-		return was(ip)
-	}
+	fakeReach(t, map[string]reach{"127.0.0.2": internet, "127.0.0.3": internet, "127.0.0.4": home, "127.0.0.5": home})
 	hop := func(w http.ResponseWriter, r *http.Request) {
 		if next := r.URL.Query()["to"]; len(next) > 0 {
 			u := next[0] + "/?x"
@@ -161,10 +156,10 @@ func TestALinkIsntRedirectedFurtherIn(t *testing.T) {
 	} {
 		t.Run(name, func(t *testing.T) {
 			// A connection from before must not serve as a way around.
-			if _, _, err := linkType(t.Context(), here, trail{}); err != nil {
+			if _, err := linkType(t.Context(), here, &origin{}); err != nil {
 				t.Fatal(err)
 			}
-			_, _, err := linkType(t.Context(), c.hops[0]+"/?to="+strings.Join(c.hops[1:], "&to="), trail{})
+			_, err := linkType(t.Context(), c.hops[0]+"/?to="+strings.Join(c.hops[1:], "&to="), &origin{})
 			if (err == nil) != c.ok {
 				t.Errorf("got %v", err)
 			}
@@ -184,12 +179,13 @@ func TestALinksNameDoesntMoveFurtherIn(t *testing.T) {
 		return was(ip)
 	}
 	local := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		w.Header().Set("Content-Type", "audio/mp4")
+		w.Header().Set("Content-Type", map[bool]string{true: "image/png", false: "audio/mp4"}[r.URL.Path == "/art"])
 		io.WriteString(w, "page")
 	}))
 	defer local.Close()
 	link := strings.Replace(local.URL, "127.0.0.1", "localhost", 1) + "/song"
-	m := newMediaSession(newHelper(), device{ID: "tv", Host: "10.0.0.5", Protocols: []string{"chromecast"}}, asSources(link), 0, queueOptions{})
+	art := strings.TrimSuffix(link, "/song") + "/art"
+	m := newMediaSession(newHelper(), device{ID: "tv", Host: "10.0.0.5", Protocols: []string{"chromecast"}}, []queueSource{{Source: link, Art: art}}, 0, queueOptions{})
 	srv, err := newServer("127.0.0.1:0", "", nil)
 	if err != nil {
 		t.Fatal(err)
@@ -197,8 +193,8 @@ func TestALinksNameDoesntMoveFurtherIn(t *testing.T) {
 	defer srv.close()
 	m.srv = srv
 	it := m.items[0]
-	fetch := func() string {
-		resp, err := http.Get(it.media.url)
+	fetch := func(link string) string {
+		resp, err := http.Get(link)
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -210,14 +206,18 @@ func TestALinksNameDoesntMoveFurtherIn(t *testing.T) {
 	if err := m.prepare(it); err != nil {
 		t.Fatal(err)
 	}
-	if got := fetch(); got != "page" {
-		t.Errorf("the server that stayed outside sent %q", got)
+	for _, link := range []string{it.media.url, it.media.coverURL} {
+		if got := fetch(link); got != "page" {
+			t.Errorf("the server that stayed outside sent %q", got)
+		}
 	}
 	outside.Store(false)
-	if got := fetch(); got == "page" {
-		t.Error("the device got a page of this computer")
+	for _, link := range []string{it.media.url, it.media.coverURL, m.artURL(it)} {
+		if got := fetch(link); got == "page" {
+			t.Errorf("the device got a page of this computer from %s", path.Base(link))
+		}
 	}
-	if _, err := m.download(link, it.trail); err == nil {
+	if _, err := m.download(link, &it.origin); err == nil {
 		t.Error("downloaded a page of this computer")
 	}
 	if err := m.prepare(it); err == nil {
@@ -232,6 +232,11 @@ func TestReachOfAnAddress(t *testing.T) {
 		"10.255.254.253":   home, "192.168.254.253": home, "169.254.169.254": home, "fe80::1234": home, "fd12::1": home, "100.100.1.1": home,
 		"::ffff:10.255.254.253": home,
 		"1.1.1.1":               internet, "2606:4700::1111": internet, "100.128.0.1": internet,
+		"0.1.2.3": home, "fec0::1": home,
+		// What a gateway for IPv4 would connect to.
+		"64:ff9b::7f00:1": thisComputer, "64:ff9b::c0a8:101": home, "64:ff9b::808:808": internet,
+		"64:ff9b:1::7f00:1": thisComputer, "64:ff9b:1::808:808": home,
+		"2002:7f00:1::1": thisComputer, "2002:c0a8:101::1": home, "2002:808:808::1": internet, "::127.0.0.1": thisComputer, "::192.168.1.1": home,
 	} {
 		if got := reachOf(netip.MustParseAddr(ip)); got != want {
 			t.Errorf("%s: %d, want %d", ip, got, want)
@@ -241,6 +246,167 @@ func TestReachOfAnAddress(t *testing.T) {
 	for _, a := range addrs {
 		if ip, _ := netip.ParsePrefix(a.String()); ip.IsValid() && reachOf(ip.Addr()) != thisComputer {
 			t.Errorf("an address of this computer is %d", reachOf(ip.Addr()))
+		}
+	}
+}
+
+func TestAnIPv6NeighbourIsAtHome(t *testing.T) {
+	for own, want := range map[string]reach{"2001:db8:1::5/128": home, "2001:db8:1::5/64": home, "2001:db8:1::5/48": home, "2001:db8:2::5/128": internet, "2001:db8:1::7/128": thisComputer} {
+		if got := beside(netip.MustParsePrefix(own), netip.MustParseAddr("2001:db8:1::7")); got != want {
+			t.Errorf("with %s: %d, want %d", own, got, want)
+		}
+	}
+	if got := beside(netip.MustParsePrefix("198.51.100.5/32"), netip.MustParseAddr("198.51.100.7")); got != internet {
+		t.Errorf("an IPv4 address next to a single one: %d", got)
+	}
+}
+
+// Of requests at the same time, one can find the name elsewhere than the rest.
+func TestAnOriginKeepsItsFirstPlace(t *testing.T) {
+	var o origin
+	for _, c := range []struct {
+		at reach
+		ok bool
+	}{{home, true}, {thisComputer, false}, {internet, true}, {home, true}} {
+		if err := o.answered(c.at); (err == nil) != c.ok {
+			t.Errorf("an answer from %d: %v", c.at, err)
+		}
+	}
+}
+
+func fakeReach(t *testing.T, at map[string]reach) {
+	was := reachOf
+	t.Cleanup(func() { reachOf = was })
+	reachOf = func(ip netip.Addr) reach {
+		if r, ok := at[ip.String()]; ok {
+			return r
+		}
+		return was(ip)
+	}
+}
+
+func TestACoverHasToBeAnImage(t *testing.T) {
+	up := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", r.URL.Query().Get("ct"))
+		io.WriteString(w, "content")
+	}))
+	defer up.Close()
+	s, err := newServer("127.0.0.1:0", "", nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer s.close()
+	for path, want := range map[string]string{
+		"/art?ct=image/webp":                           "image/webp",
+		"/art?ct=Image/JPEG%3Bq=1":                     "image/jpeg",
+		"/art.jpg?ct=binary/octet-stream":              "image/jpeg",
+		"/art.png?ct=application/octet-stream":         "image/png",
+		"/art?ct=text/html":                            "",
+		"/art.jpg?ct=text/html":                        "",
+		"/art?ct=binary/octet-stream":                  "",
+		"/a.mp3?ct=audio/mpeg":                         "",
+		"/art?ct=application/vnd.apple.mpegurl&x=.jpg": "",
+	} {
+		resp, err := http.Get(s.relay("art", up.URL+path, "", &origin{}))
+		if err != nil {
+			t.Fatal(err)
+		}
+		b, _ := io.ReadAll(resp.Body)
+		resp.Body.Close()
+		if ok := resp.StatusCode == http.StatusOK && string(b) == "content"; ok != (want != "") || ok && resp.Header.Get("Content-Type") != want {
+			t.Errorf("%s: %s, %s, %q", path, resp.Status, resp.Header.Get("Content-Type"), b)
+		}
+	}
+}
+
+// Asking for a type follows redirects like the relay does.
+func TestAskingForATypeDoesntOpenPagesOfThisComputer(t *testing.T) {
+	fakeReach(t, map[string]reach{"127.0.0.2": internet})
+	var asked atomic.Int32
+	here := serveOn(t, "127.0.0.1", func(w http.ResponseWriter, r *http.Request) { asked.Add(1) })
+	out := serveOn(t, "127.0.0.2", func(w http.ResponseWriter, r *http.Request) {
+		http.Redirect(w, r, here+"/admin?reboot=1", http.StatusFound)
+	})
+	if ct := remoteType(t.Context(), out+"/stream", &origin{}); ct != "video/mp4" || asked.Load() > 0 {
+		t.Errorf("type %s, %d requests to this computer", ct, asked.Load())
+	}
+}
+
+// A proxy looks up the servers itself, and can be in the home network too.
+func TestRedirectsThroughAProxy(t *testing.T) {
+	var mu sync.Mutex
+	var asked []string
+	proxy := serveOn(t, "127.0.0.1", func(w http.ResponseWriter, r *http.Request) {
+		mu.Lock()
+		asked = append(asked, r.URL.Host)
+		mu.Unlock()
+		if to := r.URL.Query().Get("to"); to != "" {
+			http.Redirect(w, r, to, http.StatusFound)
+			return
+		}
+		w.Header().Set("Content-Type", "audio/mpeg")
+	})
+	atHome := serveOn(t, "127.0.0.4", func(w http.ResponseWriter, r *http.Request) { w.Header().Set("Content-Type", "audio/mpeg") })
+	fakeReach(t, map[string]reach{"127.0.0.4": home})
+	wasProxy, wasLookUp := proxyFor, lookUpHost
+	t.Cleanup(func() { proxyFor, lookUpHost = wasProxy, wasLookUp })
+	proxyFor = func(r *http.Request) (*url.URL, error) {
+		if r.URL.Hostname() == "127.0.0.4" { // as a link with https and a proxy for http only
+			return nil, nil
+		}
+		return url.Parse(proxy)
+	}
+	lookUpHost = func(_ context.Context, host string) ([]netip.Addr, error) {
+		if ip, ok := map[string]string{"music.example": "198.51.100.1", "cdn.example": "198.51.100.2", "nas.example": "192.168.1.5"}[host]; ok {
+			return []netip.Addr{netip.MustParseAddr(ip), netip.MustParseAddr("198.51.100.3")}, nil
+		}
+		return nil, errors.New("no such host")
+	}
+	for name, c := range map[string]struct {
+		from, to string
+		ok       bool
+	}{
+		"to another server":                      {"music.example", "http://cdn.example/a", true},
+		"to a server only the proxy knows":       {"music.example", "http://hidden.example/a", true},
+		"to an address at home":                  {"music.example", "http://192.168.1.1/admin", false},
+		"to a name at home":                      {"music.example", "http://nas.example/admin", false},
+		"to the proxy's own computer":            {"music.example", "http://0.0.0.0:631/admin", false},
+		"in another spelling":                    {"music.example", "http://127.1:631/admin", false},
+		"in hexadecimal":                         {"music.example", "http://0x7f000001/admin", false},
+		"in a home server":                       {"nas.example", "http://192.168.1.5/a", true},
+		"from a home server to it without proxy": {"nas.example", atHome + "/a", true},
+		"out of the proxy to the home":           {"music.example", atHome + "/a", false},
+	} {
+		t.Run(name, func(t *testing.T) {
+			asked = nil
+			_, err := linkType(t.Context(), "http://"+c.from+"/?to="+url.QueryEscape(c.to), &origin{})
+			if (err == nil) != c.ok {
+				t.Errorf("got %v", err)
+			}
+			if !c.ok && len(asked) != 1 {
+				t.Errorf("the proxy was asked for %v", asked)
+			}
+		})
+	}
+}
+
+func TestLinksThatNeedTheRelay(t *testing.T) {
+	tv := &mediaSession{dev: device{Host: "10.0.0.5"}}
+	for link, want := range map[string]bool{
+		"http://localhost:1/a": true, "http://LOCALHOST:1/a": true, "http://localhost.:1/a": true, "http://player.localhost:1/a": true,
+		"http://127.0.0.1:1/a": true, "http://127.0.1.1:1/a": true, "http://0.0.0.0:1/a": true, "http://[::1]:1/a": true, "http://[::]:1/a": true,
+		"http://10.0.0.7/a": false, "http://notlocalhost/a": false, "http://localhost.example/a": false, "/a": false,
+	} {
+		if got := tv.relays(link); got != want {
+			t.Errorf("%s: %v", link, got)
+		}
+	}
+	here := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) { w.Header().Set("Content-Type", "audio/mpeg") }))
+	defer here.Close()
+	for _, name := range []string{"0.0.0.0", "LocalHost.", "player.localhost"} {
+		link := strings.Replace(here.URL, "127.0.0.1", name, 1)
+		if ct, err := linkType(t.Context(), link, &origin{}); ct != "audio/mpeg" {
+			t.Errorf("%s: %q %v", name, ct, err)
 		}
 	}
 }
