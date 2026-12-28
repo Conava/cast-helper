@@ -219,7 +219,9 @@ func (s *session) run() (code string, err error) {
 			var m *missingError
 			errors.As(err, &m)
 			s.h.emit(map[string]any{"event": "warning", "code": "soundOnBoth", "feature": m.feature, "missing": m.missing})
+			s.mu.Lock() // a move reads the options
 			s.opts.Audio = "both"
+			s.mu.Unlock()
 		}
 	}
 	codecs, err := s.videoCodecs(s.ctx)

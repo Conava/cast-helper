@@ -94,14 +94,16 @@ func castEvents(t *testing.T, tv *mirrorTV) (*helper, chan map[string]any) {
 		t.Skip(err)
 	}
 	h, events := newHelper(), make(chan map[string]any, 1000)
+	var tvs []device
+	for _, id := range []string{"tv", "tv2"} {
+		tvs = append(tvs, device{ID: id, Name: id, Host: "127.0.0.1", Port: tv.port})
+	}
+	h.setFound(t.Context(), "mdns", tvs, nil)
 	h.clients[newClient(writerFunc(func(p []byte) {
 		var e map[string]any
 		json.Unmarshal(p, &e)
 		events <- e
 	}), nil)] = true
-	for _, id := range []string{"tv", "tv2"} {
-		h.devices[id] = device{ID: id, Name: id, Host: "127.0.0.1", Port: tv.port}
-	}
 	return h, events
 }
 
@@ -149,7 +151,7 @@ func TestSwitchDeviceWhileEncodersAreTested(t *testing.T) {
 
 	h.start("tv", nil, func(d device) activeSession { return newSession(h, d, castOptions{}) })
 	<-testing
-	h.move("tv2")
+	h.move("tv2", nil)
 	codes := awaitState(t, events, func(cast map[string]any) bool { return cast["device"] == "tv2" })
 	<-testing
 	h.handle(command{Cmd: "stop"}, nil)
@@ -249,4 +251,37 @@ func TestHowACastEnds(t *testing.T) {
 	if n := gstUsers.Load(); n != 0 {
 		t.Errorf("%d pipelines still running", n)
 	}
+}
+
+func TestAMirrorRightAfterAStopWaitsForTheLastOne(t *testing.T) {
+	h, events := castEvents(t, &mirrorTV{})
+	fakeEncoders(t, "", "nvh264enc")
+	// A test that ignores the stop holds up the end of its cast.
+	testing := make(chan chan struct{}, 10)
+	set(t, &testEncode, func(context.Context, string, time.Duration) error {
+		finish := make(chan struct{})
+		testing <- finish
+		<-finish
+		return errors.New("no picture")
+	})
+	start := command{Cmd: "start", Device: "tv", castOptions: castOptions{Codec: "h264"}}
+	h.handle(start, nil)
+	first := <-testing
+	for range 2 {
+		h.handle(command{Cmd: "stop"}, nil)
+		h.handle(start, nil)
+	}
+	if early(func() bool { return len(testing) > 0 }) {
+		t.Error("the second cast began while the first one was still stopping")
+	}
+	close(first)
+	eventually(t, "the second cast", func() bool { return len(testing) > 0 })
+	h.handle(command{Cmd: "stop"}, nil)
+	close(<-testing)
+	for len(events) > 0 {
+		if e := <-events; e["event"] == "error" {
+			t.Errorf("%v", e)
+		}
+	}
+	h.shutdown()
 }

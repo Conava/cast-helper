@@ -129,11 +129,14 @@ type activeSession interface {
 	SetVolume(level float64)
 }
 
-// pendingSession holds the slot while the device is looked up.
+// pendingSession holds the slot while the device is looked up and the cast
+// before it still cleans up.
 type pendingSession struct {
-	h     *helper
-	id    string
-	since time.Time
+	h      *helper
+	id     string
+	since  time.Time
+	create func(device) activeSession
+	begun  activeSession // what took the slot over from it
 }
 
 func (p *pendingSession) deviceID() string { return p.id }
@@ -145,12 +148,21 @@ func (p *pendingSession) Wait(time.Duration)   {}
 func (p *pendingSession) SetVolume(float64)    {}
 func (p *pendingSession) Stop() {
 	p.h.mu.Lock()
-	if p.h.sess == p {
-		p.h.sess = nil
-	}
+	begun := p.begun
 	p.h.mu.Unlock()
-	p.h.emitState()
-	p.h.checkIdle()
+	if begun != nil { // since the caller looked who has the slot
+		begun.Stop()
+		return
+	}
+	p.h.endSession(p, "", nil)
+}
+
+// runningCast is a cast from its start until everything it used is free again.
+// That can be after it left the slot, because stopping takes a while.
+type runningCast struct {
+	activeSession
+	owner owner
+	over  chan struct{}
 }
 
 type helper struct {
@@ -173,7 +185,9 @@ type helper struct {
 	listShown    bool          // some client shows the device list
 	lookups      int           // starts waiting for their device
 	sess         activeSession
-	owner        owner // the client that started sess
+	owner        owner        // the client that started sess
+	running      *runningCast // the only one that may use a device, a port or doubletake
+	quitting     bool
 	// The portal's restore tokens are single use: the newest one is kept for
 	// moving a cast, which opens a new portal session.
 	restoreToken string
@@ -296,17 +310,7 @@ func (h *helper) handle(c command, from *client) {
 	case "discover":
 		h.setDiscovery(from, c.On)
 	case "start":
-		// Chromecast unless the device only speaks AirPlay, or the user chose
-		// AirPlay for mirroring it.
-		h.start(c.Device, from, func(d device) activeSession {
-			if d.upnp != nil {
-				return newRefusedMirror(d)
-			}
-			if d.has("airplay") && (c.Protocol == "airplay" || !d.has("chromecast")) {
-				return newAirplaySession(h, d, c.castOptions)
-			}
-			return newSession(h, d, c.castOptions)
-		})
+		h.start(c.Device, from, func(d device) activeSession { return h.mirror(d, c.castOptions, c.Protocol == "airplay") })
 	case "pair":
 		h.mu.Lock()
 		a, _ := h.sess.(*airplaySession)
@@ -336,7 +340,7 @@ func (h *helper) handle(c command, from *client) {
 			ConvertVideos: orTrue(c.ConvertVideos), Port: c.Port}
 		h.start(c.Device, from, func(d device) activeSession { return newMediaSession(h, d, srcs, c.Index, opts) })
 	case "move":
-		go h.move(c.Device)
+		h.move(c.Device, from)
 	case "thumbnail":
 		go h.thumbnail(c.Path, c.Size, from)
 	case "pause", "resume", "seek", "subtitles", "next", "previous", "jump", "slideshow", "edit", "repeat":
@@ -565,66 +569,133 @@ func (h *helper) lookup(id string) (device, bool) {
 	return device{}, false
 }
 
+// stopWait is how long the next cast waits for a stopped one, and quitting too.
+// Connecting to a Chromecast that is gone takes 5 seconds to fail.
+var stopWait = 6 * time.Second
+
 // toldToStop says whether a session is only still cleaning up.
 func toldToStop(s activeSession) bool {
-	switch s := s.(type) {
-	case *mediaSession:
-		return s.ctx.Err() != nil
-	case *session:
-		return s.ctx.Err() != nil
-	case *airplaySession:
-		return s.ctx.Err() != nil
-	}
-	return false
+	e, ok := s.(interface{ ending() bool })
+	return ok && e.ending()
 }
 
-// start casts to a device for a client; a moved cast keeps its owner and has
-// no client.
+func (m *mediaSession) ending() bool   { return m.ctx.Err() != nil }
+func (s *session) ending() bool        { return s.ctx.Err() != nil }
+func (a *airplaySession) ending() bool { return a.ctx.Err() != nil }
+
+// movable is a session that can go on elsewhere: again returns what creates
+// the same cast on another device, playback at the same item and time.
+type movable interface {
+	again() func(device) activeSession
+}
+
+func (p *pendingSession) again() func(device) activeSession { return p.create }
+
+func (m *mediaSession) again() func(device) activeSession {
+	index, at := m.position()
+	m.mu.Lock()
+	opts := m.opts
+	if !m.st.at.IsZero() { // otherwise it still starts, maybe after another move
+		opts.StartAt = at
+	}
+	m.mu.Unlock()
+	srcs := m.sources()
+	return func(d device) activeSession { return newMediaSession(m.h, d, srcs, index, opts) }
+}
+
+func (s *session) again() func(device) activeSession {
+	s.mu.Lock()
+	opts := s.opts
+	s.mu.Unlock()
+	s.h.mu.Lock()
+	opts.RestoreToken = cmp.Or(s.h.restoreToken, opts.RestoreToken)
+	s.h.mu.Unlock()
+	return func(d device) activeSession { return s.h.mirror(d, opts, false) }
+}
+
+func (a *airplaySession) again() func(device) activeSession {
+	return func(d device) activeSession { return a.h.mirror(d, a.opts, false) }
+}
+
+// mirror creates a mirroring cast: over Chromecast, unless the device only
+// speaks AirPlay or the user chose that for one with both.
+func (h *helper) mirror(d device, opts castOptions, airplay bool) activeSession {
+	switch {
+	case d.upnp != nil:
+		return newRefusedMirror(d)
+	case d.has("airplay") && (airplay || !d.has("chromecast")):
+		return newAirplaySession(h, d, opts)
+	}
+	return newSession(h, d, opts)
+}
+
+// start casts to a device for a client.
 func (h *helper) start(id string, from *client, create func(device) activeSession) {
 	h.mu.Lock()
-	by := h.owner
-	if from != nil {
-		by = from.owner
+	var busy error
+	switch {
+	case h.quitting:
+		busy = errors.New("the helper is quitting")
+	case h.sess != nil && !toldToStop(h.sess):
+		busy = fmt.Errorf("already casting to %s", h.sess.deviceID())
 	}
-	last := h.sess
-	if last != nil && !toldToStop(last) {
-		busy := fmt.Errorf("already casting to %s", h.sess.deviceID())
+	if busy != nil {
 		h.mu.Unlock()
 		from.send(errorEvent("busy", busy))
 		return
 	}
-	// Reserve the slot so a second start can't race this one.
-	placeholder := &pendingSession{h: h, id: id, since: time.Now()}
-	h.sess, h.owner = placeholder, by
+	if from != nil {
+		h.owner = from.owner
+	}
+	p := h.reserveLocked(id, create)
 	h.mu.Unlock()
 	h.emitState()
+	go h.begin(p, from)
+}
 
-	go func() {
-		d, ok := h.lookup(id)
-		if last != nil {
-			last.Wait(5 * time.Second)
+// reserveLocked takes the slot, so that no other start can.
+func (h *helper) reserveLocked(id string, create func(device) activeSession) *pendingSession {
+	p := &pendingSession{h: h, id: id, since: time.Now(), create: create}
+	h.sess = p
+	return p
+}
+
+// begin runs the cast that p holds the slot for, once its device is known and
+// the last cast is over.
+func (h *helper) begin(p *pendingSession, from *client) {
+	tooLong := time.After(stopWait)
+	d, found := h.lookup(p.id)
+	h.mu.Lock()
+	last := h.running
+	h.mu.Unlock()
+	if last != nil && found {
+		select {
+		case <-last.over:
+		case <-tooLong:
 		}
-		h.mu.Lock()
-		cancelled := h.sess != placeholder
+	}
+	h.mu.Lock()
+	switch last := h.running; {
+	case h.sess != p || h.quitting: // or stopped, or moved
 		h.mu.Unlock()
-		if cancelled {
-			return
-		}
-		if !ok {
-			h.endSession(placeholder, "deviceNotFound", fmt.Errorf("%s did not show up on the network", id))
-			return
-		}
-		s := create(d)
-		h.mu.Lock()
-		if h.sess != placeholder { // stopped while looking up
-			h.mu.Unlock()
-			return
-		}
-		h.sess = s
+		return
+	case !found:
+		h.sess = nil
 		h.mu.Unlock()
-		code, err := s.run()
-		h.endSession(s, code, err)
-	}()
+		h.endSession(p, "deviceNotFound", fmt.Errorf("%s did not show up on the network", p.id))
+		return
+	case last != nil:
+		h.sess, h.owner = last.activeSession, last.owner
+		h.mu.Unlock()
+		from.send(errorEvent("busy", fmt.Errorf("the cast to %s is still ending", last.deviceID())))
+		h.emitState()
+		return
+	}
+	s := p.create(d)
+	p.begun, h.sess, h.running = s, s, &runningCast{s, h.owner, make(chan struct{})}
+	h.mu.Unlock()
+	code, err := s.run()
+	h.endSession(s, code, err)
 }
 
 func (h *helper) endSession(s activeSession, code string, err error) {
@@ -635,6 +706,10 @@ func (h *helper) endSession(s activeSession, code string, err error) {
 			h.mergeFoundLocked()
 		}
 	}
+	if h.running != nil && h.running.activeSession == s {
+		close(h.running.over)
+		h.running = nil
+	}
 	h.mu.Unlock()
 	if code != "" {
 		h.emitError(code, err)
@@ -643,75 +718,55 @@ func (h *helper) endSession(s activeSession, code string, err error) {
 	h.checkIdle()
 }
 
-// move ends what is casting and starts the same on another device: a
-// mirroring cast with the same options, playback at the same item and time.
-func (h *helper) move(id string) {
-	h.mu.Lock()
-	s := h.sess
-	token := h.restoreToken
-	to := h.devices[id]
-	h.mu.Unlock()
-	if s == nil || s.deviceID() == id {
-		return
-	}
-	if _, media := s.(*mediaSession); to.upnp != nil && !media {
-		h.emitError("launchRefused", errNoMirror) // keep the running one
-		return
-	}
-	mirror := func(opts castOptions) func(device) activeSession {
-		return func(d device) activeSession {
-			if d.upnp != nil {
-				return newRefusedMirror(d)
-			}
-			if d.has("airplay") && !d.has("chromecast") {
-				return newAirplaySession(h, d, opts)
-			}
-			return newSession(h, d, opts)
+// move ends what is casting and starts the same on another device.
+func (h *helper) move(id string, from *client) {
+	var s activeSession
+	var p *pendingSession
+	for p == nil {
+		h.mu.Lock()
+		s = h.sess
+		to := h.devices[id]
+		h.mu.Unlock()
+		m, ok := s.(movable)
+		if !ok || s.deviceID() == id {
+			return
 		}
-	}
-	var create func(device) activeSession
-	switch s := s.(type) {
-	case *session:
-		opts := s.opts
-		if token != "" {
-			opts.RestoreToken = token
+		create := m.again()
+		if to.upnp != nil {
+			if _, refused := create(to).(*refusedMirror); refused {
+				h.emitError("launchRefused", errNoMirror) // keep the running one
+				return
+			}
 		}
-		create = mirror(opts)
-	case *airplaySession:
-		create = mirror(s.opts)
-	case *mediaSession:
-		index, at := s.position()
-		opts := s.opts
-		opts.StartAt = at
-		srcs := s.sources()
-		create = func(d device) activeSession { return newMediaSession(h, d, srcs, index, opts) }
-	default:
-		return
+		h.mu.Lock()
+		if toldToStop(s) {
+			h.mu.Unlock()
+			return
+		}
+		if h.sess == s { // otherwise a waiting cast has just begun, or this one is over
+			p = h.reserveLocked(id, create) // before the stop, so that no other start gets in between
+		}
+		h.mu.Unlock()
 	}
 	s.Stop()
-	s.Wait(5 * time.Second)
-	for range 50 { // until run has handed the slot back
-		h.mu.Lock()
-		free := h.sess != s
-		h.mu.Unlock()
-		if free {
-			break
-		}
-		time.Sleep(20 * time.Millisecond)
-	}
-	h.start(id, nil, create)
+	h.emitState()
+	go h.begin(p, from)
 }
 
 func (h *helper) shutdown() {
 	h.mu.Lock()
-	s := h.sess
+	h.quitting = true
+	s, last := h.sess, h.running
 	if h.stopDiscover != nil {
 		h.stopDiscover()
 	}
 	h.mu.Unlock()
 	if s != nil {
 		s.Stop()
-		s.Wait(5 * time.Second)
+	}
+	if last != nil {
+		last.Stop() // moved a moment ago, or stopped already
+		last.Wait(stopWait)
 	}
 }
 

@@ -148,7 +148,7 @@ func (h *helper) checkIdle() {
 		h.cmu.Unlock()
 		h.mu.Lock()
 		defer h.mu.Unlock()
-		return n == 0 && h.sess == nil
+		return n == 0 && h.sess == nil && h.running == nil
 	}
 	if !idle() {
 		return

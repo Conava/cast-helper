@@ -2,6 +2,7 @@ package main
 
 import (
 	"bytes"
+	"fmt"
 	"io"
 	"log"
 	"os"
@@ -35,11 +36,10 @@ func (s *syncBuffer) String() string {
 
 func eventually(t *testing.T, what string, ok func() bool) {
 	t.Helper()
-	for range 300 {
+	for end := time.Now().Add(30 * time.Second); time.Now().Before(end); time.Sleep(10 * time.Millisecond) {
 		if ok() {
 			return
 		}
-		time.Sleep(10 * time.Millisecond)
 	}
 	t.Fatalf("never happened: %s", what)
 }
@@ -139,16 +139,14 @@ func TestMoveToAnAirPlayOnlyDeviceUsesAirPlay(t *testing.T) {
 			h.clients[newClient(events, nil)] = true
 			h.devices["atv"] = device{ID: "atv", Protocol: "airplay", Protocols: []string{"airplay"}}
 			s, stopped, done := old(h)
-			h.sess = s
+			h.sess, h.running = s, &runningCast{s, owner{}, make(chan struct{})}
 			go func() { // what run does when stopped
 				<-stopped
-				h.mu.Lock()
-				h.sess = nil
-				h.mu.Unlock()
 				close(done)
+				h.endSession(s, "", nil)
 			}()
 
-			h.move("atv")
+			h.move("atv", nil)
 
 			eventually(t, "the moved cast reports its missing package", func() bool {
 				return strings.Contains(events.String(), `"code":"missingDependency"`)
@@ -264,6 +262,137 @@ func TestLongCommandsAreCutInTheLog(t *testing.T) {
 			if got := logs.String(); got == "" || len(got) > 4<<10 {
 				t.Errorf("logged %d bytes: %.200q", len(got), got)
 			}
+		})
+	}
+}
+
+// castClient is a helper that knows one device, and a client of it.
+func castClient(t *testing.T, d device) (*helper, *client, *testEvents) {
+	h, events := newHelper(), &testEvents{}
+	c := newClient(events, nil)
+	h.clients[c] = true
+	h.setFound(t.Context(), "mdns", []device{d}, nil)
+	t.Cleanup(h.shutdown)
+	return h, c, events
+}
+
+func (h *helper) current() activeSession {
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	return h.sess
+}
+
+// early watches for a moment for what must not happen yet. A slow machine can
+// make it miss that, but not see it wrongly.
+func early(ok func() bool) bool {
+	for end := time.Now().Add(150 * time.Millisecond); time.Now().Before(end); time.Sleep(time.Millisecond) {
+		if ok() {
+			return true
+		}
+	}
+	return false
+}
+
+func TestAQueueRightAfterAStopWaitsForTheLastOne(t *testing.T) {
+	for _, again := range []int{1, 2} {
+		t.Run(fmt.Sprintf("stopped and started %d times", again), func(t *testing.T) {
+			isolate(t)
+			tv := newFakeTV(t)
+			h, c, events := castClient(t, device{ID: "tv", Host: "127.0.0.1", Port: tv.port, Protocols: []string{"chromecast"}})
+			play := command{Cmd: "play", Device: "tv", Path: mediaFile(t, "a.mp3"), Port: 47833}
+			h.handle(play, c)
+			events.has(t, `"playerState":"PLAYING"`)
+			first := h.current().(*mediaSession)
+			first.prep.Add(1) // its cleanup waits for a conversion
+			for range again {
+				h.handle(command{Cmd: "stop"}, c)
+				h.handle(play, c)
+			}
+			launches := func() int { l, _ := tv.log(); return len(l) }
+			if early(func() bool { return launches() > 1 || len(events.errors()) > 0 }) {
+				t.Error("the next cast began while the last one still used the TV")
+			}
+			first.prep.Done()
+			eventually(t, "the next cast", func() bool { return launches() == 2 })
+			if codes := events.errors(); len(codes) > 0 {
+				t.Errorf("errors %v", codes)
+			}
+			tv.mu.Lock()
+			defer tv.mu.Unlock()
+			if !slices.Equal(tv.stops, []string{"s1"}) {
+				t.Errorf("closed the apps %v", tv.stops)
+			}
+		})
+	}
+}
+
+func TestWhichProtocolMirrors(t *testing.T) {
+	for _, c := range []struct {
+		protocols string
+		airplay   bool // asked for
+		want      string
+	}{
+		{"airplay chromecast", false, "*main.session"},
+		{"airplay chromecast", true, "*main.airplaySession"},
+		{"chromecast", true, "*main.session"},
+		{"airplay", false, "*main.airplaySession"},
+	} {
+		s := newHelper().mirror(device{Protocols: strings.Fields(c.protocols)}, castOptions{}, c.airplay)
+		if got := fmt.Sprintf("%T", s); got != c.want {
+			t.Errorf("%s, AirPlay asked for: %v: got %s", c.protocols, c.airplay, got)
+		}
+	}
+}
+
+// The portal takes each token only once.
+func TestAMovedMirrorUsesTheNewestToken(t *testing.T) {
+	h := newHelper()
+	s := newSession(h, device{ID: "tv"}, castOptions{RestoreToken: "used"})
+	token := func() string { return s.again()(device{ID: "tv2"}).(*session).opts.RestoreToken }
+	if got := token(); got != "used" {
+		t.Errorf("moved with %q before the portal gave a new one", got)
+	}
+	h.restoreToken = "new"
+	if got := token(); got != "new" {
+		t.Errorf("moved with %q", got)
+	}
+}
+
+func TestMovingAgainBeforeItPlaysKeepsThePosition(t *testing.T) {
+	m := newMediaSession(newHelper(), device{ID: "tv"}, asSources(linkA), 0, queueOptions{})
+	m.st = playerStatus{PlayerState: "PAUSED", CurrentTime: 50, at: time.Now()}
+	next := m.again()(device{ID: "tv2"}).(*mediaSession)
+	last := next.again()(device{ID: "tv3"}).(*mediaSession)
+	if next.opts.StartAt != 50 || last.opts.StartAt != 50 {
+		t.Errorf("goes on at %v, then at %v", next.opts.StartAt, last.opts.StartAt)
+	}
+}
+
+// The app of the last cast would stay open on the TV otherwise.
+func TestQuittingWaitsForACastThatIsStillStopping(t *testing.T) {
+	for name, then := range map[string]command{
+		"stopped": {}, "stopped and started again": {Cmd: "play", Device: "tv", URL: linkB}, "moved": {Cmd: "move", Device: "tv2"},
+	} {
+		t.Run(name, func(t *testing.T) {
+			isolate(t)
+			tv := newFakeTV(t)
+			h, c, events := castClient(t, device{ID: "tv", Host: "127.0.0.1", Port: tv.port, Protocols: []string{"chromecast"}})
+			h.handle(command{Cmd: "play", Device: "tv", URL: linkA}, c)
+			events.has(t, `"playerState":"PLAYING"`)
+			first := h.current().(*mediaSession)
+			if then.Cmd != "move" {
+				h.handle(command{Cmd: "stop"}, c)
+			}
+			if then.Cmd != "" {
+				h.handle(then, c)
+			}
+			h.shutdown()
+			select {
+			case <-first.done:
+			default:
+				t.Error("quit while the cast was still stopping")
+			}
+			eventually(t, "the app is closed", func() bool { tv.mu.Lock(); defer tv.mu.Unlock(); return slices.Equal(tv.stops, []string{"s1"}) })
 		})
 	}
 }

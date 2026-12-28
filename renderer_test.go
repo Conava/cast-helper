@@ -13,6 +13,7 @@ import (
 	"slices"
 	"strconv"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 )
@@ -550,17 +551,79 @@ func TestARendererInAChromecastIsNotListedTwice(t *testing.T) {
 }
 
 func TestMovingAMirrorToARendererKeepsIt(t *testing.T) {
-	h := newHelper()
-	events := &testEvents{}
-	h.clients[newClient(events, nil)] = true
-	f := newFakeRenderer(t, "Study", false)
-	h.devices["dlna:Study"] = f.device()
-	s := newSession(h, device{ID: "tv"}, castOptions{})
-	h.sess = s
-	h.move("dlna:Study")
-	if h.sess != s || s.ctx.Err() != nil || !slices.Equal(events.errors(), []string{"launchRefused"}) {
-		t.Errorf("errors %v, stopped: %v", events.errors(), s.ctx.Err())
+	media := func(h *helper) func(device) activeSession {
+		return func(d device) activeSession { return newMediaSession(h, d, asSources(linkA), 0, queueOptions{}) }
 	}
+	mirror := func(h *helper) func(device) activeSession {
+		return func(d device) activeSession { return h.mirror(d, castOptions{}, false) }
+	}
+	tv := device{ID: "tv", Protocols: []string{"chromecast"}}
+	pending := func(create func(h *helper) func(device) activeSession) func(h *helper) activeSession {
+		return func(h *helper) activeSession { return h.reserveLocked("tv", create(h)) }
+	}
+	for name, c := range map[string]struct {
+		cast func(h *helper) activeSession
+		kept bool
+	}{
+		"Chromecast mirror":       {func(h *helper) activeSession { return newSession(h, tv, castOptions{}) }, true},
+		"AirPlay mirror":          {func(h *helper) activeSession { return newAirplaySession(h, tv, castOptions{}) }, true},
+		"mirror that is starting": {pending(mirror), true},
+		"queue that is starting":  {pending(media), false},
+	} {
+		for _, id := range []string{"dlna:Study", "sonos:Study"} {
+			for _, listed := range []bool{true} {
+				t.Run(fmt.Sprintf("%s to %s, listed: %v", name, id, listed), func(t *testing.T) {
+					isolate(t)
+					t.Setenv("DBUS_SYSTEM_BUS_ADDRESS", "unix:path=/nonexistent")
+					h := newHelper()
+					events := &testEvents{}
+					h.clients[newClient(events, nil)] = true
+					if listed {
+						h.devices[id] = device{ID: id, Protocols: []string{"dlna"}, upnp: &upnpDevice{}}
+					}
+					s := c.cast(h)
+					h.sess = s
+					h.move(id, nil)
+					t.Cleanup(h.shutdown)
+					if !c.kept {
+						if h.current() == s || slices.Contains(events.errors(), "launchRefused") {
+							t.Errorf("not moved, errors %v", events.errors())
+						}
+						return
+					}
+					if h.current() != s || toldToStop(s) || !slices.Equal(events.errors(), []string{"launchRefused"}) {
+						t.Errorf("errors %v, stopped: %v", events.errors(), toldToStop(s))
+					}
+				})
+			}
+		}
+	}
+}
+
+func TestMovingAQueueBetweenRenderers(t *testing.T) {
+	isolate(t)
+	from, to := newFakeRenderer(t, "Study", false), newFakeRenderer(t, "Kitchen", true)
+	h, c, events := castClient(t, from.device())
+	h.setFound(t.Context(), "upnp", []device{to.device()}, nil)
+	h.handle(command{Cmd: "queue", Device: "dlna:Study", Index: 1, Items: []commandItem{{Path: song(t, "a.mp3").Source}, {Path: song(t, "b.mp3").Source}}}, c)
+	eventually(t, "the second song plays", func() bool { return from.playsAt(0) })
+	from.set(func() { from.pos = 50 })
+	eventually(t, "its position", func() bool { return h.current().status()["position"] == 50.0 })
+	h.handle(command{Cmd: "move", Device: "sonos:Kitchen"}, c)
+	eventually(t, "the song goes on", func() bool { return to.playsAt(50) })
+	st := h.current().status()
+	if st["device"] != "sonos:Kitchen" || st["index"] != 1 || len(st["queue"].([]map[string]any)) != 2 {
+		t.Errorf("state %v", st)
+	}
+	if n := count(from.did(), "Stop"); n != 1 || len(events.errors()) > 0 {
+		t.Errorf("%d stops on the first device, errors %v", n, events.errors())
+	}
+}
+
+func (f *fakeRenderer) playsAt(pos float64) bool {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	return f.state == "PLAYING" && f.pos >= pos && f.pos < pos+2
 }
 
 func TestPlayableTypes(t *testing.T) {
@@ -687,35 +750,41 @@ func TestAPausedSongThatBrokeOffIsntPassedOver(t *testing.T) {
 	}
 }
 
+// holdStop makes a device wait with its answer to Stop until release.
+func holdStop(t *testing.T, f *fakeRenderer) (asked <-chan struct{}, release func()) {
+	t.Helper()
+	stop, answer := make(chan struct{}, 10), make(chan struct{})
+	slow := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if strings.HasSuffix(r.Header.Get("Soapaction"), `#Stop"`) {
+			stop <- struct{}{}
+			<-answer
+		}
+		f.ServeHTTP(w, r)
+	}))
+	f.URL = slow.URL
+	release = sync.OnceFunc(func() { close(answer) })
+	t.Cleanup(func() { release(); slow.Close() })
+	return stop, release
+}
+
 func TestACastRightAfterAStopWaitsForIt(t *testing.T) {
 	isolate(t)
 	f := newFakeRenderer(t, "Study", false)
-	h := newHelper()
-	events := &testEvents{}
-	c := newClient(events, nil)
-	h.clients[c] = true
-	h.devices["dlna:Study"] = f.device()
+	stopping, release := holdStop(t, f)
+	h, c, events := castClient(t, f.device())
+	loads := func() int { return count(f.did(), "SetAVTransportURI") }
 	play := command{Cmd: "play", Device: "dlna:Study", Path: song(t, "a.mp3").Source}
 	h.handle(play, c)
 	events.has(t, `"playerState":"PLAYING"`)
-	f.set(func() { f.delay = 200 * time.Millisecond })
 	h.handle(command{Cmd: "stop"}, c)
+	<-stopping
 	h.handle(play, c)
-	eventually(t, "the second cast", func() bool { return count(f.did(), "SetAVTransportURI") == 2 })
+	if early(func() bool { return loads() > 1 }) {
+		t.Error("the second cast began before the device had stopped")
+	}
+	release()
+	eventually(t, "the second cast", func() bool { return loads() == 2 })
 	if errs := events.errors(); len(errs) > 0 {
 		t.Errorf("errors %v", errs)
-	}
-	calls := f.did()
-	if s, p := slices.Index(calls, "Stop"), slices.Index(calls[2:], "SetAVTransportURI")+2; s > p {
-		t.Errorf("the first cast was stopped after the second began: %v", calls)
-	}
-	// One stopped before it began doesn't begin.
-	h.handle(command{Cmd: "stop"}, c)
-	h.handle(play, c)
-	h.handle(command{Cmd: "stop"}, c)
-	eventually(t, "nothing casts", func() bool { h.mu.Lock(); defer h.mu.Unlock(); return h.sess == nil })
-	time.Sleep(time.Second)
-	if n := count(f.did(), "SetAVTransportURI"); n != 2 {
-		t.Errorf("loaded %d times, want 2", n)
 	}
 }
