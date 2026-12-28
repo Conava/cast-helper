@@ -1083,6 +1083,43 @@ func TestADeviceThatIsStillStarting(t *testing.T) {
 	})
 }
 
+// It isn't answering, and then not complete: neither is the end of it.
+func TestADeviceThatStartsInSteps(t *testing.T) {
+	f := newFoundDevices()
+	const link = "http://192.168.1.9/desc.xml"
+	e := f.answered(link, 1)
+	f.described(searchAnswer{location: link, err: errors.New("HTTP 503")}, 1)
+	f.described(searchAnswer{location: link, err: errors.New("no player"), unusable: true}, 1)
+	if !e.due(2) {
+		t.Error("not read again in the next round")
+	}
+	f.described(searchAnswer{location: link, err: errors.New("no player"), unusable: true}, 2)
+	if e.due(3) || !e.due(2+rereadAfter) {
+		t.Error("read in every round")
+	}
+}
+
+// Someone presses play again and again while a TV starts, which takes longer
+// than the reads of one round last.
+func TestRepeatedStartsDontKeepADeviceOut(t *testing.T) {
+	f := newFakeRenderer(t, "Study", false)
+	f.noDescs = 1 << 20
+	answerSearches(t, f)
+	lists, again := startSearch(t)
+	press := func(until func() bool) func() bool {
+		return func() bool {
+			select {
+			case again <- struct{}{}:
+			default:
+			}
+			return until()
+		}
+	}
+	eventually(t, "more reads than a round has", press(func() bool { return f.asked() > maxHostReads }))
+	f.set(func() { f.noDescs = 0 })
+	eventually(t, "the device", press(func() bool { return lists.get() != "" }))
+}
+
 func TestDevicesOfANetworkThatWasLeftAreForgotten(t *testing.T) {
 	answerSearches(t, newFakeRenderer(t, "Study", false))
 	ssdp.every = time.Hour

@@ -684,7 +684,6 @@ func (f *foundDevices) allowReads() {
 }
 
 // retry is for a start that waits for its device, which may have just come up.
-// The reads of new addresses still count towards the same round.
 func (f *foundDevices) retry() {
 	for _, e := range f.at {
 		e.tries = 0
@@ -764,21 +763,22 @@ func searchRenderers(ctx context.Context, s searchSettings, again <-chan struct{
 			})
 		}
 	}
+	end := time.Now().Add(s.every)
 	for round := 1; ctx.Err() == nil; {
 		from := s.from()
-		roundCtx, cancel := context.WithTimeout(ctx, s.every)
+		roundCtx, cancel := context.WithDeadline(ctx, end)
 		wait := search(roundCtx, s, from, answers)
 		check := time.NewTicker(networkCheck)
-		cut := false // a round that is too short to tell who is gone
+		cut := false
 		for roundCtx.Err() == nil && !cut {
 			select {
 			case <-roundCtx.Done():
-			case <-again:
+			case <-again: // in the same round, or starts could keep it from ever ending
 				cut = true
 				found.retry()
 			case <-check.C:
 				if now := s.from(); !slices.Equal(now, from) {
-					cut = true
+					cut, end = true, time.Now().Add(s.every)
 					found.moved(now)
 					report()
 				}
@@ -802,6 +802,7 @@ func searchRenderers(ctx context.Context, s searchSettings, again <-chan struct{
 		read(found.endRound(round)...)
 		report()
 		round++
+		end = time.Now().Add(s.every)
 	}
 }
 
