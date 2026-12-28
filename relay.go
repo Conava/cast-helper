@@ -196,7 +196,7 @@ func (o *origin) answered(at reach) error {
 func (o *origin) trail() *trail {
 	o.mu.Lock()
 	defer o.mu.Unlock()
-	return &trail{at: o.at, held: o.known}
+	return &trail{of: o, at: o.at, held: o.known}
 }
 
 // trail follows one request through its redirects. None may lead further inside
@@ -417,6 +417,7 @@ func (s *server) relay(name, link, contentType string, o *origin) string {
 		case s.relays <- struct{}{}:
 			defer func() { <-s.relays }()
 		default:
+			s.note(name, true)
 			http.Error(w, "too many requests at once", http.StatusServiceUnavailable)
 			return
 		}
@@ -445,6 +446,9 @@ func (s *server) relay(name, link, contentType string, o *origin) string {
 		switch resp.StatusCode {
 		case http.StatusOK, http.StatusPartialContent, http.StatusRequestedRangeNotSatisfiable:
 			s.describe(w, contentType)
+			if _, stated := hd["Content-Range"]; !stated && resp.StatusCode != http.StatusOK {
+				hd["Content-Range"] = nil // for reachesEnd; nothing is sent for it
+			}
 			if resp.ContentLength < 0 && s.dlna != nil {
 				hd.Set("Transfer-Encoding", "identity") // many TVs can't read chunks
 			}

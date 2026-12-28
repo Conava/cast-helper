@@ -152,6 +152,21 @@ func TestNothingOfALinkIsOpenAfterTheCast(t *testing.T) {
 	eventually(t, "every link is closed", func() bool { return open.Load() == 0 })
 }
 
+func TestASecondCloseReturnsAtOnce(t *testing.T) {
+	s, err := newServer("127.0.0.1:0", "127.0.0.1", nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	s.close()
+	began := time.Now()
+	for range 30 {
+		s.close()
+	}
+	if took := time.Since(began); took > 15*time.Second {
+		t.Errorf("30 more took %v", took)
+	}
+}
+
 func TestTheCloseWaitsForItsRequestsForLinks(t *testing.T) {
 	up, open := silentServer(t)
 	was := silentTime

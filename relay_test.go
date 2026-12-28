@@ -1125,3 +1125,61 @@ func TestAFileForAnItemThatIsGone(t *testing.T) {
 		t.Errorf("left %v, the item is %s: %v", left, it.status, it.err)
 	}
 }
+
+// Some TVs look at the first bytes long before they play a song.
+func TestOnlyWhatReachedTheEndCountsAsSent(t *testing.T) {
+	body := strings.Repeat("0123456789", 100)
+	up := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path == "/bare" { // without saying how much there is
+			w.WriteHeader(http.StatusRequestedRangeNotSatisfiable)
+			return
+		}
+		http.ServeContent(w, r, "", time.Unix(1e9, 0), strings.NewReader(body))
+	}))
+	defer up.Close()
+	s, err := newServer("127.0.0.1:0", "", nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer s.close()
+	file := filepath.Join(t.TempDir(), "a.mp3")
+	os.WriteFile(file, []byte(body), 0o600)
+	get := func(link, part string) {
+		req, _ := http.NewRequest(http.MethodGet, link, nil)
+		if part != "" {
+			req.Header.Set("Range", part)
+		}
+		for range 2 { // the first is over once the second is answered
+			resp, err := http.DefaultClient.Do(req)
+			if err != nil {
+				t.Fatal(err)
+			}
+			io.Copy(io.Discard, resp.Body)
+			resp.Body.Close()
+		}
+	}
+	for part, want := range map[string]bool{"": true, "bytes=0-1": false, "bytes=0-998": false, "bytes=0-999": true, "bytes=500-": true, "bytes=-1": true, "bytes=5000-": false} {
+		for kind, link := range map[string]string{"file": s.add("a.mp3", file, "audio/mpeg"), "bytes": s.addBytes("b.mp3", []byte(body), "audio/mpeg"), "link": s.relay("c.mp3", up.URL, "audio/mpeg", &origin{})} {
+			s.forgetSent(link)
+			if get(link, part); s.wasSent(link) != want {
+				t.Errorf("%s, %q: sent %v", kind, part, !want)
+			}
+		}
+	}
+	bare := s.relay("d.mp3", up.URL+"/bare", "audio/mpeg", &origin{})
+	if get(bare, "bytes=5000-"); s.wasSent(bare) {
+		t.Error("nothing at all counts as sent")
+	}
+
+	busy := s.relay("e.mp3", up.URL, "audio/mpeg", &origin{})
+	for range maxRelays {
+		s.relays <- struct{}{}
+	}
+	get(busy, "")
+	for range maxRelays {
+		<-s.relays
+	}
+	if s.wasSent(busy) || !s.brokeOff(busy) {
+		t.Errorf("too many requests: sent %v, broke off %v", s.wasSent(busy), s.brokeOff(busy))
+	}
+}

@@ -251,6 +251,18 @@ func (s *server) wasSent(link string) bool {
 	return s.sent[path.Base(link)]
 }
 
+// reachesEnd says whether an answer goes on to the end of its file. Some
+// devices look at the first bytes long before they play it.
+func reachesEnd(h http.Header) bool {
+	part, stated := h["Content-Range"]
+	if !stated {
+		return true
+	}
+	var first, last, size int64
+	n, _ := fmt.Sscanf(strings.Join(part, ""), "bytes %d-%d/%d", &first, &last, &size)
+	return n == 3 && last == size-1
+}
+
 // forgetSent is for something the device plays again.
 func (s *server) forgetSent(link string) {
 	s.mu.Lock()
@@ -291,7 +303,9 @@ func (serverLog) Write(p []byte) (int, error) {
 // go on reading a link that way. An answer doesn't always notice that its
 // connection is gone, so their context ends as well.
 func (s *server) close() {
-	s.closed.Store(true)
+	if s.closed.Swap(true) {
+		return
+	}
 	s.stop()
 	s.http.Close()
 	s.ln.Close()
@@ -404,7 +418,7 @@ func (s *server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		h(w, r)
 		if r.Method == http.MethodGet && r.Context().Err() == nil {
 			s.mu.Lock()
-			if name := path.Base(r.URL.Path); !s.broken[name] {
+			if name := path.Base(r.URL.Path); !s.broken[name] && reachesEnd(hd) {
 				s.sent[name] = true
 			}
 			s.mu.Unlock()
