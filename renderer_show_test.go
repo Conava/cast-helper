@@ -257,8 +257,8 @@ func TestTheStartOffsetIsForOneItem(t *testing.T) {
 		}
 		cast := castTo(t, f, queueOptions{StartAt: 60}, 0, song(t, "a.mp3"), song(t, "b.mp3"))
 		cast.wait(t, "first song", func(map[string]any) bool { return count(f.did(), "Play") == 1 })
-		if i, at := cast.position(); i != 0 || at != 60 {
-			t.Errorf("a cast moved now goes on with %d at %v", i, at)
+		if at := cast.position(); cast.status()["index"] != 0 || at != 60 {
+			t.Errorf("a cast moved now goes on with %v at %v", cast.status()["index"], at)
 		}
 		cast.control(command{Cmd: "next"})
 		cast.playing(t, 1)
@@ -421,7 +421,7 @@ func TestTheStateWhileTheNextItemIsPrepared(t *testing.T) {
 	cast.events.mu.Unlock()
 	cast.polled(t, 5)
 	st := cast.status()
-	if i, at := cast.position(); i != 3 || at != 0 || st["playerState"] != "BUFFERING" || st["position"] != 0.0 || st["duration"] != 0.0 {
+	if at := cast.position(); st["index"] != 3 || at != 0 || st["playerState"] != "BUFFERING" || st["position"] != 0.0 || st["duration"] != 0.0 {
 		t.Errorf("the state is that of the old song: %v at %v", st, at)
 	}
 	cast.events.mu.Lock()
@@ -516,7 +516,7 @@ func TestAPositionFromBeforeTheChange(t *testing.T) {
 			if !cast.has(1) || cast.status()["index"] != 1 {
 				t.Errorf("shows %v, device did %v", cast.status()["index"], f.did())
 			}
-			if _, at := cast.position(); at > 80 {
+			if at := cast.position(); at > 80 {
 				t.Errorf("position %v", at)
 			}
 		})
@@ -534,7 +534,7 @@ func TestADeviceThatStopsForAMomentBetweenSongs(t *testing.T) {
 	cast.nextKnown(t)
 	f.set(func() { f.pos = 96 })
 	cast.at(t, 96)
-	cast.wait(t, "end of the song", func(map[string]any) bool { _, at := cast.position(); return at > 97 })
+	cast.wait(t, "end of the song", func(map[string]any) bool { at := cast.position(); return at > 97 })
 	f.set(func() { f.pos = 98 })
 	cast.polled(t, 2)
 	f.set(func() { f.state = "STOPPED" })
@@ -713,7 +713,7 @@ func TestThePositionAfterASeek(t *testing.T) {
 	cast.control(command{Cmd: "seek", Position: 50})
 	cast.at(t, 50)
 	cast.wait(t, "answers", func(map[string]any) bool {
-		if _, at := cast.position(); at < 49 {
+		if at := cast.position(); at < 49 {
 			t.Fatalf("back at %v", at)
 		}
 		return f.has(func() bool { return old == 4 })

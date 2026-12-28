@@ -158,7 +158,7 @@ func TestSwitchDeviceWhileEncodersAreTested(t *testing.T) {
 	})
 	t.Cleanup(func() { close(giveUp) })
 
-	h.start("tv", nil, func(d device) activeSession { return newSession(h, d, castOptions{}) })
+	h.start("tv", &client{w: io.Discard}, func(d device) activeSession { return newSession(h, d, castOptions{}) })
 	<-testing
 	h.move("tv2", nil)
 	codes := awaitState(t, events, func(cast map[string]any) bool { return cast["device"] == "tv2" })
@@ -240,7 +240,7 @@ func TestHowACastEnds(t *testing.T) {
 				}
 				return p, err
 			})
-			h.start("tv", nil, func(d device) activeSession {
+			h.start("tv", &client{w: io.Discard}, func(d device) activeSession {
 				return newSession(h, d, castOptions{Audio: "local", Codec: "h264", Width: 320, Height: 180})
 			})
 			var codes []string
@@ -274,11 +274,11 @@ func TestAMirrorRightAfterAStopWaitsForTheLastOne(t *testing.T) {
 		return errors.New("no picture")
 	})
 	start := command{Cmd: "start", Device: "tv", castOptions: castOptions{Codec: "h264"}}
-	h.handle(start, nil)
+	h.handle(start, &client{w: io.Discard})
 	first := <-testing
 	for range 2 {
 		h.handle(command{Cmd: "stop"}, nil)
-		h.handle(start, nil)
+		h.handle(start, &client{w: io.Discard})
 	}
 	if early(func() bool { return len(testing) > 0 }) {
 		t.Error("the second cast began while the first one was still stopping")

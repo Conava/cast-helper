@@ -80,7 +80,7 @@ func (c *rendererCast) waitEnd(t *testing.T) (code string) {
 func (c *rendererCast) at(t *testing.T, want float64) {
 	t.Helper()
 	c.wait(t, fmt.Sprintf("position %.0f", want), func(map[string]any) bool {
-		_, at := c.position()
+		at := c.position()
 		return math.Abs(at-want) < 1
 	})
 }

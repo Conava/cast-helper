@@ -136,7 +136,6 @@ type activeSession interface {
 // pendingSession holds the slot while the device is looked up and the cast
 // before it still cleans up. It is over once it has lost the slot.
 type pendingSession struct {
-	h      *helper
 	id     string
 	since  time.Time
 	create func(device) activeSession // may run more than once, so it has no effects
@@ -693,9 +692,7 @@ func (h *helper) start(id string, from *client, create func(device) activeSessio
 		return
 	}
 	h.turn++
-	if from != nil {
-		h.owner = from.owner
-	}
+	h.owner = from.owner
 	p := h.reserveLocked(id, create)
 	h.mu.Unlock()
 	h.emitState()
@@ -704,7 +701,7 @@ func (h *helper) start(id string, from *client, create func(device) activeSessio
 
 // reserveLocked takes the slot, so that no other start can.
 func (h *helper) reserveLocked(id string, create func(device) activeSession) *pendingSession {
-	p := &pendingSession{h: h, id: id, since: time.Now(), create: create}
+	p := &pendingSession{id: id, since: time.Now(), create: create}
 	h.sess = p
 	return p
 }

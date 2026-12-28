@@ -322,9 +322,9 @@ func TestAStopWhileAStartWaitsWorksAtOnce(t *testing.T) {
 func TestQuittingGivesUpOnACastThatDoesntEnd(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
 		w := newSlotTest(t)
-		w.start("a", nil)
+		w.start("a", &client{w: io.Discard})
 		w.stop()
-		w.start("b", nil)
+		w.start("b", &client{w: io.Discard})
 		sent := time.Now()
 		w.h.shutdown()
 		if d := time.Since(sent); d != stopWait {
@@ -343,7 +343,7 @@ func TestAStopIsntLostToAMove(t *testing.T) {
 	w := newSlotTest(t)
 	moved := make(chan struct{})
 	begun := make(chan *fakeCast, 1)
-	w.h.start("a", nil, func(d device) activeSession {
+	w.h.start("a", &client{w: io.Discard}, func(d device) activeSession {
 		f := w.create(d).(*fakeCast)
 		begun <- f
 		return &moveInStop{f, sync.OnceFunc(func() {
@@ -375,7 +375,7 @@ func (s *moveInStop) Stop() { s.move(); s.fakeCast.Stop() }
 func TestAMoveWhileQuittingDoesNothing(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
 		w := newSlotTest(t)
-		w.start("a", nil)
+		w.start("a", &client{w: io.Discard})
 		w.h.quitting = true
 		w.move("b", nil)
 		if got := w.shows(); got != "a " {

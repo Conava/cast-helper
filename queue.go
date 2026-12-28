@@ -245,11 +245,11 @@ func (m *mediaSession) status() map[string]any {
 		"loop": m.wraps(), "repeat": m.opts.Repeat, "times": m.opts.Times}
 }
 
-// position is where the current item is now, for moving the cast.
-func (m *mediaSession) position() (index int, at float64) {
+// position is where the current item is now.
+func (m *mediaSession) position() float64 {
 	m.mu.Lock()
 	defer m.mu.Unlock()
-	return m.index, m.positionLocked()
+	return m.positionLocked()
 }
 
 func (m *mediaSession) positionLocked() float64 {

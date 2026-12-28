@@ -289,7 +289,7 @@ func (m *mediaSession) startMpris() func() {
 			if length <= 0 {
 				return
 			}
-			if _, at := m.position(); at+s > length {
+			if at := m.position(); at+s > length {
 				send("next", 0)
 			} else {
 				send("seek", max(at+s, 0))
@@ -367,7 +367,7 @@ func (p *Player) setPosition(m *mediaSession) float64 {
 	if p == nil {
 		return 0
 	}
-	_, at := m.position()
+	at := m.position()
 	m.mu.Lock()
 	if m.st.Duration > 0 {
 		at = min(at, m.st.Duration)

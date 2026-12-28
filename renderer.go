@@ -1123,7 +1123,7 @@ func (l *rendererLoop) nearEnd(state string) bool {
 // pastEnd is the length of what plays, 0 when it isn't known, and how many
 // seconds ago it should have ended, which is negative before that.
 func (l *rendererLoop) pastEnd() (length, past float64) {
-	_, at := l.m.position()
+	at := l.m.position()
 	l.m.mu.Lock()
 	defer l.m.mu.Unlock()
 	// A device guesses the length of some songs too long.
@@ -1270,7 +1270,7 @@ func (l *rendererLoop) follow(r report) {
 	}
 	length, past := l.pastEnd()
 	atEnd := length > 0 && past >= -endSlack
-	_, expected := m.position()
+	expected := m.position()
 	settled := time.Now().After(l.settled)
 	m.mu.Lock()
 	known, moving := m.st.Duration, m.startOf(l.playing.item) > 0
@@ -1531,7 +1531,7 @@ func (l *rendererLoop) command(c command) {
 func (l *rendererLoop) pause(c command) {
 	m := l.m
 	pause := c.Cmd == "pause"
-	_, at := m.position()
+	at := m.position()
 	song := l.playing != nil && !l.playing.photo
 	if song && l.started && (l.pending == nil || l.state != "") { // else an ended song would play again
 		args := []string{"Pause"}

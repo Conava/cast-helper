@@ -59,7 +59,7 @@ func TestMovingAgainBeforeTheReceiverSaysItPlays(t *testing.T) {
 	c := startCastOn(t, tv, queueOptions{StartAt: 50}, 0, linkA, linkB)
 	goesOnAt := func() (int, float64) {
 		m := c.again()(device{ID: "tv2"}).(*mediaSession)
-		return m.position()
+		return m.index, m.position()
 	}
 	if i, at := goesOnAt(); i != 0 || at != 50 {
 		t.Errorf("while it connects: item %d at %v", i, at)
@@ -81,13 +81,13 @@ func TestThePositionWhileTheNextItemIsPrepared(t *testing.T) {
 	c := startCast(t, queueOptions{}, 0, linkA, linkB, photoA)
 	c.playing(t)
 	c.control(command{Cmd: "seek", Position: 50})
-	c.wait(t, "seek", func() bool { _, at := c.position(); return at >= 50 })
+	c.wait(t, "seek", func() bool { at := c.position(); return at >= 50 })
 	c.wait(t, "second item", func() bool { return c.status()["queue"].([]map[string]any)[1]["status"] == "ready" })
 	release := c.holdBack(1)
 	c.control(command{Cmd: "next"})
 	c.converting(t, 1)
-	if i, at := c.position(); i != 1 || at != 0 || c.status()["position"] != 0.0 {
-		t.Errorf("item %d at %v, state %v", i, at, c.status())
+	if at := c.position(); c.status()["index"] != 1 || at != 0 || c.status()["position"] != 0.0 {
+		t.Errorf("at %v, state %v", at, c.status())
 	}
 	// The end of the old one doesn't pass over the new one.
 	c.tv.finish()
@@ -305,7 +305,7 @@ func TestMovingAYouTubeVideoAgain(t *testing.T) {
 	videos := stubYouTube(t)
 	c := startCast(t, queueOptions{StartAt: 50}, 0, youtube)
 	<-videos
-	if _, at := c.again()(device{ID: "tv2"}).(*mediaSession).position(); at != 50 {
+	if at := c.again()(device{ID: "tv2"}).(*mediaSession).position(); at != 50 {
 		t.Errorf("goes on at %v", at)
 	}
 }

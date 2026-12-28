@@ -489,7 +489,7 @@ func TestADeviceIsForgottenAfterItsCast(t *testing.T) {
 	}
 	t.Run("with a start given up while the list is closed", func(t *testing.T) {
 		h := newHelper()
-		h.devices[gone.ID], h.sess = gone, &pendingSession{h: h, id: gone.ID}
+		h.devices[gone.ID], h.sess = gone, &pendingSession{id: gone.ID}
 		h.stop()
 		if ids := listed(h); len(ids) > 0 {
 			t.Errorf("%v would keep its address for good", ids)
