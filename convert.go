@@ -301,5 +301,3 @@ func cacheDir() (string, error) {
 	dir := filepath.Join(cache, "dms", "cast")
 	return dir, os.MkdirAll(dir, 0o700)
 }
-
-type gList struct{ data, next, prev uintptr }

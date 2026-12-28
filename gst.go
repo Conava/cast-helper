@@ -68,11 +68,11 @@ var (
 	gstPluginIsLoaded       func(plugin uintptr) bool
 	gstUpdateRegistry       func() bool
 
-	gstFactoryList     func(kind uint64, minRank uint32) *featureList
+	gstFactoryList     func(kind uint64, minRank uint32) *gList
 	gstFactoryMetadata func(factory uintptr, key string) *byte
 	gstFeatureGetRank  func(feature uintptr) uint32
 	gstFeatureSetRank  func(feature uintptr, rank uint32)
-	gstFeatureListFree func(list *featureList)
+	gstFeatureListFree func(list *gList)
 	gstObjectRef       func(obj uintptr) uintptr
 	gstCoreErrors      func() uint32
 )
@@ -162,10 +162,10 @@ func loadSymbols(libs map[string]map[string]any) error {
 	return nil
 }
 
-// featureList is a GList of plugin features.
-type featureList struct {
-	feature uintptr
-	next    *featureList
+// gList is a linked list of GLib.
+type gList struct {
+	data       uintptr
+	next, prev *gList
 }
 
 // openers are the demuxers that open the addresses their file names, on the
@@ -181,10 +181,10 @@ func keepClosed() {
 	list := gstFactoryList(demuxers, marginal)
 	defer gstFeatureListFree(list)
 	for l := list; l != nil; l = l.next {
-		class := goString(gstFactoryMetadata(l.feature, "klass"))
+		class := goString(gstFactoryMetadata(l.data, "klass"))
 		if strings.Contains(class, "Adaptive") || strings.Contains(class, "Editing") {
-			openers[gstObjectRef(l.feature)] = gstFeatureGetRank(l.feature)
-			gstFeatureSetRank(l.feature, 0)
+			openers[gstObjectRef(l.data)] = gstFeatureGetRank(l.data)
+			gstFeatureSetRank(l.data, 0)
 		}
 	}
 }
