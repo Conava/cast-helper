@@ -35,6 +35,7 @@ const (
 	maxRenderers = 64
 	maxPerHost   = 16 // so that one can't take all of them, but a bridge fits
 	maxUPnPName  = 100
+	maxUPnPLink  = 2 << 10
 
 	svcTransport   = "AVTransport"
 	svcRendering   = "RenderingControl"
@@ -131,26 +132,59 @@ func cleanText(s string) string {
 
 // onDevice resolves an address a device names, and refuses any on another host.
 func onDevice(base *url.URL, ref, host string) (string, bool) {
-	u, err := base.Parse(strings.TrimSpace(ref))
-	if ref == "" || err != nil || u.Scheme != "http" || u.Hostname() != host || u.User != nil {
+	ref = strings.TrimSpace(ref)
+	if ref == "" || len(ref) > maxUPnPLink {
 		return "", false
 	}
-	return u.String(), true
+	// Some name a path like _urn:schemas-upnp-org:service:AVTransport_control,
+	// which looks like it starts with a scheme.
+	if i := strings.IndexAny(ref, ":/?#"); i >= 0 && ref[i] == ':' && !strings.HasPrefix(ref[i:], "://") {
+		ref = "./" + ref
+	}
+	u, err := base.Parse(ref)
+	if err != nil || u.Scheme != "http" || u.Hostname() != host || u.User != nil {
+		return "", false
+	}
+	link := u.String()
+	return link, len(link) <= maxUPnPLink
 }
 
 type xmlDevice struct {
-	Type     string `xml:"deviceType"`
-	Name     string `xml:"friendlyName"`
-	Model    string `xml:"modelName"`
-	UDN      string `xml:"UDN"`
-	Room     string `xml:"roomName"`
-	Services []struct {
-		Type    string `xml:"serviceType"`
-		Control string `xml:"controlURL"`
-		SCPD    string `xml:"SCPDURL"`
-	} `xml:"serviceList>service"`
-	Devices []xmlDevice `xml:"deviceList>device"`
+	Type     string       `xml:"deviceType"`
+	Name     string       `xml:"friendlyName"`
+	Model    string       `xml:"modelName"`
+	UDN      string       `xml:"UDN"`
+	Room     string       `xml:"roomName"`
+	Services []xmlService `xml:"serviceList>service"`
+	Devices  []xmlDevice  `xml:"deviceList>device"`
 }
+
+type xmlService struct {
+	Type    string `xml:"serviceType"`
+	Control string `xml:"controlURL"`
+	SCPD    string `xml:"SCPDURL"`
+}
+
+// usable returns the services of x that are needed here and on its host.
+func (x xmlDevice) usable(base *url.URL, host string) map[string]upnpService {
+	services := map[string]upnpService{}
+	for _, s := range x.Services {
+		typ := strings.TrimSpace(s.Type)
+		m := serviceType.FindStringSubmatch(typ)
+		if m == nil || !slices.Contains(usedServices, m[1]) {
+			continue
+		}
+		control, ok := onDevice(base, s.Control, host)
+		if _, known := services[m[1]]; !ok || known {
+			continue
+		}
+		scpd, _ := onDevice(base, s.SCPD, host)
+		services[m[1]] = upnpService{typ: typ, control: control, scpd: scpd}
+	}
+	return services
+}
+
+var usedServices = []string{svcTransport, svcRendering, svcConnection, svcTopology, svcGroupVolume}
 
 var plainID = regexp.MustCompile(`^[A-Za-z0-9_.:-]{1,128}$`)
 
@@ -173,35 +207,32 @@ func parseDescription(location string, data []byte) (*upnpDevice, error) {
 		base, _ = url.Parse(link)
 	}
 	root := doc.Device
-	d := &upnpDevice{host: host, sonos: strings.Contains(root.Type, ":ZonePlayer:"), services: map[string]upnpService{}}
-	// The services of a renderer can be in a device inside the root device.
-	renderer := root
-	var walk func(x xmlDevice)
-	walk = func(x xmlDevice) {
-		if strings.Contains(x.Type, ":MediaRenderer:") {
-			renderer = x
-		}
-		for _, s := range x.Services {
-			typ := strings.TrimSpace(s.Type)
-			m := serviceType.FindStringSubmatch(typ)
-			control, ok := onDevice(base, s.Control, host)
-			if m == nil || !ok {
-				continue
-			}
-			scpd, _ := onDevice(base, s.SCPD, host)
-			if _, known := d.services[m[1]]; !known {
-				d.services[m[1]] = upnpService{typ: typ, control: control, scpd: scpd}
+	d := &upnpDevice{host: host, sonos: strings.Contains(root.Type, ":ZonePlayer:")}
+	// The player can be in a device inside the root device, next to others like
+	// a media server, whose ConnectionManager lists nothing it could play.
+	var player xmlDevice
+	isRenderer := false
+	var find func(x xmlDevice)
+	find = func(x xmlDevice) {
+		if typed := strings.Contains(x.Type, ":MediaRenderer:"); d.services == nil || typed && !isRenderer {
+			if services := x.usable(base, host); services[svcTransport].control != "" {
+				player, isRenderer, d.services = x, typed, services
 			}
 		}
 		for _, inner := range x.Devices {
-			walk(inner)
+			find(inner)
 		}
 	}
-	walk(root)
-	if _, ok := d.services[svcTransport]; !ok {
+	find(root)
+	if d.services == nil {
 		return nil, errors.New("no usable AVTransport service")
 	}
-	named := renderer
+	for name, s := range root.usable(base, host) {
+		if _, ok := d.services[name]; !ok {
+			d.services[name] = s // Sonos has its groups there
+		}
+	}
+	named := player
 	if d.sonos {
 		named = root
 	}

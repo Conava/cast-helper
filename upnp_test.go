@@ -9,6 +9,7 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"net/netip"
+	"net/url"
 	"reflect"
 	"slices"
 	"strings"
@@ -43,10 +44,15 @@ func TestDescriptions(t *testing.T) {
 		"another scheme":                 {describeDevice("A", "uuid:1", service("AVTransport", "file:///etc/passwd")), "", nil},
 		"a login in the control address": {describeDevice("A", "uuid:1", service("AVTransport", "http://a:b@192.168.1.9/av")), "", nil},
 		"a made up service type":         {describeDevice("A", "uuid:1", strings.Replace(good, ":1<", `:1"&gt;&lt;x&gt;<`, 1)), "", nil},
-		"no services":                    {describeDevice("A", "uuid:1", ""), "", nil},
-		"no id":                          {describeDevice("A", "", good), "", nil},
-		"an id with a line break":        {describeDevice("A", "uuid:1&#10;2", good), "", nil},
-		"entities":                       {`<!DOCTYPE root [<!ENTITY x SYSTEM "file:///etc/passwd">]>` + describeDevice("&x;", "uuid:1", good), "", nil},
+		"a control address with a colon": {describeDevice("A", "uuid:1", service("AVTransport", "_urn:schemas-upnp-org:service:AVTransport_control")), "A",
+			map[string]string{"AVTransport": "http://192.168.1.9:1400/xml/_urn:schemas-upnp-org:service:AVTransport_control"}},
+		"an empty control address":   {describeDevice("A", "uuid:1", service("AVTransport", " ")), "", nil},
+		"an endless control address": {describeDevice("A", "uuid:1", service("AVTransport", "/"+strings.Repeat("a", 3000))), "", nil},
+		"services that nothing uses": {describeDevice("A", "uuid:1", good+service("ContentDirectory", "/cd")), "A", map[string]string{"AVTransport": "http://192.168.1.9:1400/av"}},
+		"no services":                {describeDevice("A", "uuid:1", ""), "", nil},
+		"no id":                      {describeDevice("A", "", good), "", nil},
+		"an id with a line break":    {describeDevice("A", "uuid:1&#10;2", good), "", nil},
+		"entities":                   {`<!DOCTYPE root [<!ENTITY x SYSTEM "file:///etc/passwd">]>` + describeDevice("&x;", "uuid:1", good), "", nil},
 		"control characters and bidi marks in the name": {describeDevice("Liv&#10;ing\u202e  room&#9;", "uuid:1", good), "Liv ing room",
 			map[string]string{"AVTransport": "http://192.168.1.9:1400/av"}},
 		"no name":     {describeDevice(" ", "uuid:1", good), "AVR", map[string]string{"AVTransport": "http://192.168.1.9:1400/av"}},
@@ -68,11 +74,95 @@ func TestDescriptions(t *testing.T) {
 			control := map[string]string{}
 			for k, s := range d.services {
 				control[k] = s.control
+				if want := "http://192.168.1.9"; !strings.HasPrefix(s.scpd, want+":1400/scpd/") && !strings.HasPrefix(s.scpd, want+":80/scpd/") {
+					t.Errorf("%s is described at %q", k, s.scpd)
+				}
 			}
 			if d.name != c.name || !reflect.DeepEqual(control, c.control) {
 				t.Errorf("got %q %v, want %q %v", d.name, control, c.name, c.control)
 			}
 		})
+	}
+}
+
+// A device can hold several others, each with services of the same name.
+func TestServicesOfTheRendererInADescription(t *testing.T) {
+	inner := func(kind, name, services string) string {
+		return `<device><deviceType>urn:schemas-upnp-org:device:` + kind + `:1</deviceType><friendlyName>` + name + `</friendlyName><UDN>uuid:` + name + `</UDN><serviceList>` + services + `</serviceList></device>`
+	}
+	root := func(kind, services, devices string) string {
+		return `<root><device><deviceType>urn:schemas-upnp-org:device:` + kind + `:1</deviceType><friendlyName>Root</friendlyName><roomName>Room</roomName><UDN>uuid:root</UDN><serviceList>` +
+			services + `</serviceList><deviceList>` + devices + `</deviceList></device></root>`
+	}
+	all := func(at string) string {
+		return service(svcConnection, at+"cm") + service(svcTransport, at+"av") + service(svcRendering, at+"rc") + service(svcGroupVolume, at+"grc")
+	}
+	const host = "http://192.168.1.9:1400"
+	control := func(at string, more ...string) map[string]string {
+		m := map[string]string{svcConnection: host + at + "cm", svcTransport: host + at + "av", svcRendering: host + at + "rc", svcGroupVolume: host + at + "grc"}
+		for i := 0; i < len(more); i += 2 {
+			m[more[i]] = host + more[i+1]
+		}
+		return m
+	}
+	library := inner("MediaServer", "library", service("ContentDirectory", "/ms/cd")+service(svcConnection, "/ms/cm"))
+	for name, c := range map[string]struct {
+		xml, id, name string
+		control       map[string]string
+	}{
+		"a Sonos speaker": {root("ZonePlayer", service(svcTopology, "/zgt"), library+inner("MediaRenderer", "player", all("/mr/"))), "root", "Room",
+			control("/mr/", svcTopology, "/zgt")},
+		"a library after the player": {root("ZonePlayer", service(svcTopology, "/zgt"), inner("MediaRenderer", "player", all("/mr/"))+library), "root", "Room",
+			control("/mr/", svcTopology, "/zgt")},
+		"two renderers":                     {root("Basic", "", inner("MediaRenderer", "zone1", all("/1/"))+inner("MediaRenderer", "zone2", all("/2/"))), "zone1", "zone1", control("/1/")},
+		"a renderer without a player first": {root("Basic", "", inner("MediaRenderer", "zone1", service(svcRendering, "/1/rc"))+inner("MediaRenderer", "zone2", all("/2/"))), "zone2", "zone2", control("/2/")},
+		"a server around the player":        {root("MediaServer", service(svcConnection, "/ms/cm"), inner("MediaRenderer", "player", all("/mr/"))), "player", "player", control("/mr/")},
+		"a player of another type":          {root("Basic", "", inner("Speaker", "player", all("/x/"))), "player", "player", control("/x/")},
+	} {
+		t.Run(name, func(t *testing.T) {
+			d, err := parseDescription(descriptionURL, []byte(c.xml))
+			if err != nil {
+				t.Fatal(err)
+			}
+			got := map[string]string{}
+			for k, s := range d.services {
+				got[k] = s.control
+			}
+			if d.id != c.id || d.name != c.name || !reflect.DeepEqual(got, c.control) {
+				t.Errorf("got %q %q %v, want %q %q %v", d.id, d.name, got, c.id, c.name, c.control)
+			}
+		})
+	}
+}
+
+func TestTheFormatsOfASonosSpeakerAreThoseOfItsPlayer(t *testing.T) {
+	r := newRenderer(newFakeRenderer(t, "Kitchen", true).device().upnp)
+	if err := r.learn(t.Context()); err != nil {
+		t.Fatal(err)
+	}
+	if want := []string{"audio/mpeg", "audio/x-flac"}; !slices.Equal(r.sink, want) {
+		t.Errorf("plays %v, want %v", r.sink, want)
+	}
+}
+
+// The base address is repeated in the address of every service.
+func TestADescriptionTakesLittleMemory(t *testing.T) {
+	var b strings.Builder
+	b.WriteString(`<root><URLBase>/` + strings.Repeat("a", 120<<10) + `/</URLBase><device><deviceType>urn:schemas-upnp-org:device:MediaRenderer:1</deviceType><UDN>x</UDN><serviceList>` + service("AVTransport", "/av"))
+	for n := 0; b.Len() < maxUPnPBody-300; n++ {
+		fmt.Fprintf(&b, `<service><serviceType>urn:schemas-upnp-org:service:A%d:1</serviceType><controlURL>x</controlURL><SCPDURL>x</SCPDURL></service>`, n)
+	}
+	b.WriteString(`</serviceList></device></root>`)
+	d, err := parseDescription(descriptionURL, []byte(b.String()))
+	if err != nil {
+		t.Fatal(err)
+	}
+	size := 0
+	for name, s := range d.services {
+		size += len(name) + len(s.typ) + len(s.control) + len(s.scpd)
+	}
+	if size > 10<<10 {
+		t.Errorf("%d services in %d KB", len(d.services), size>>10)
 	}
 }
 
@@ -85,8 +175,10 @@ func FuzzDescription(f *testing.F) {
 			return
 		}
 		for _, s := range d.services {
-			if !strings.HasPrefix(s.control, "http://192.168.1.9:") && !strings.HasPrefix(s.control, "http://192.168.1.9/") && s.control != "http://192.168.1.9" {
-				t.Errorf("control address %q", s.control)
+			for _, link := range []string{s.control, s.scpd} {
+				if u, err := url.Parse(link); link != "" && (err != nil || u.Scheme != "http" || u.Hostname() != "192.168.1.9" || u.User != nil || len(link) > maxUPnPLink) {
+					t.Errorf("address %q", link)
+				}
 			}
 		}
 		if d.name == "" || strings.ContainsAny(d.name+d.model+d.id, "\n\r\x00\x1b") {

@@ -100,9 +100,12 @@ func (f *fakeRenderer) description() string {
 	if f.sonos {
 		return fmt.Sprintf(`<?xml version="1.0"?><root xmlns="urn:schemas-upnp-org:device-1-0"><device>
 <deviceType>urn:schemas-upnp-org:device:ZonePlayer:1</deviceType><friendlyName>127.0.0.1 - Sonos One</friendlyName><modelName>Sonos One</modelName>
-<UDN>%s</UDN><roomName>%s</roomName><serviceList>%s</serviceList><deviceList><device><deviceType>urn:schemas-upnp-org:device:MediaRenderer:1</deviceType>
+<UDN>%s</UDN><roomName>%s</roomName><serviceList>%s</serviceList><deviceList><device><deviceType>urn:schemas-upnp-org:device:MediaServer:1</deviceType>
+<friendlyName>Media Server</friendlyName><UDN>%s_MS</UDN><serviceList>%s</serviceList></device><device><deviceType>urn:schemas-upnp-org:device:MediaRenderer:1</deviceType>
 <friendlyName>Renderer</friendlyName><UDN>%s_MR</UDN><serviceList>%s</serviceList></device></deviceList></device></root>`,
-			f.udn, html.EscapeString(f.name), service("ZoneGroupTopology", "/ctl/ZoneGroupTopology"), f.udn, player+service("GroupRenderingControl", "/ctl/GroupRenderingControl"))
+			f.udn, html.EscapeString(f.name), service("ZoneGroupTopology", "/ctl/ZoneGroupTopology"),
+			f.udn, service("ContentDirectory", "/server/ContentDirectory")+service("ConnectionManager", "/server/ConnectionManager"),
+			f.udn, player+service("GroupRenderingControl", "/ctl/GroupRenderingControl"))
 	}
 	return fmt.Sprintf(`<?xml version="1.0"?><root xmlns="urn:schemas-upnp-org:device-1-0"><device>
 <deviceType>urn:schemas-upnp-org:device:MediaRenderer:1</deviceType><friendlyName>%s</friendlyName><modelName>Receiver 1</modelName>
@@ -140,6 +143,9 @@ func (f *fakeRenderer) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	}
 	typ, action, _ := strings.Cut(strings.Trim(r.Header.Get("Soapaction"), `"`), "#")
 	out, code := f.act(action, args)
+	if r.URL.Path == "/server/ConnectionManager" { // the music library of a Sonos speaker plays nothing itself
+		out = map[string]string{"Source": "http-get:*:audio/mpeg:*", "Sink": ""}
+	}
 	if code != "" {
 		w.WriteHeader(http.StatusInternalServerError)
 		fmt.Fprintf(w, `<s:Envelope xmlns:s="http://schemas.xmlsoap.org/soap/envelope/"><s:Body><s:Fault><faultcode>s:Client</faultcode><detail>`+
