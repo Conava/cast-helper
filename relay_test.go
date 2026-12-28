@@ -63,6 +63,55 @@ func TestARedirectDoesntPassAChromecastsLinkOn(t *testing.T) {
 	}
 }
 
+func TestTheTypeOfALinkComesFromASuccessfulAnswer(t *testing.T) {
+	const page = "text/html; charset=utf-8"
+	for name, c := range map[string]struct {
+		head, get         int
+		headType, getType string
+		want, asked       string
+	}{
+		"HEAD works":                          {200, 200, "audio/mpeg", page, "audio/mpeg", "HEAD"},
+		"HEAD isn't allowed":                  {405, 200, page, "audio/mpeg", "audio/mpeg", "HEAD GET"},
+		"HEAD isn't built in":                 {501, 200, page, "audio/flac", "audio/flac", "HEAD GET"},
+		"HEAD is refused under the song type": {403, 200, "audio/mpeg", "audio/ogg", "audio/ogg", "HEAD GET"},
+		"GET sends no type":                   {405, 200, page, "application/octet-stream", "video/mp4", "HEAD GET"},
+		"HEAD sends no type":                  {200, 200, "application/octet-stream", page, "video/mp4", "HEAD"},
+		"both fail":                           {404, 404, page, page, "video/mp4", "HEAD GET"},
+	} {
+		t.Run(name, func(t *testing.T) {
+			var asked []string
+			closed := make(chan struct{})
+			server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				asked = append(asked, r.Method)
+				if r.Method == http.MethodHead {
+					w.Header().Set("Content-Type", c.headType)
+					w.WriteHeader(c.head)
+					return
+				}
+				w.Header().Set("Content-Type", c.getType)
+				w.WriteHeader(c.get)
+				w.(http.Flusher).Flush()
+				<-r.Context().Done() // a stream without an end
+				close(closed)
+			}))
+			defer server.Close()
+			if ct := remoteType(t.Context(), server.URL+"/stream", &origin{}); ct != c.want {
+				t.Errorf("type %q, want %q", ct, c.want)
+			}
+			if strings.Contains(c.asked, "GET") {
+				select {
+				case <-closed:
+				case <-time.After(10 * time.Second):
+					t.Fatal("the GET wasn't closed, or never came")
+				}
+			}
+			if got := strings.Join(asked, " "); got != c.asked {
+				t.Errorf("asked with %s, want %s", got, c.asked)
+			}
+		})
+	}
+}
+
 func TestDetailedLogsOfAChromecastHaveNoLinks(t *testing.T) {
 	isolate(t)
 	logs := &syncBuffer{}
@@ -437,9 +486,18 @@ func TestAskingForATypeDoesntOpenPagesOfThisComputer(t *testing.T) {
 	fakeReach(t, map[string]reach{"127.0.0.2": internet})
 	var asked atomic.Int32
 	here := serveOn(t, "127.0.0.1", func(w http.ResponseWriter, r *http.Request) { asked.Add(1) })
+	var refused atomic.Int32
 	out := serveOn(t, "127.0.0.2", func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path == "/nohead" && r.Method == http.MethodHead {
+			refused.Add(1)
+			w.WriteHeader(http.StatusMethodNotAllowed)
+			return
+		}
 		http.Redirect(w, r, here+"/admin?reboot=1", http.StatusFound)
 	})
+	if ct := remoteType(t.Context(), out+"/nohead", &origin{}); ct != "video/mp4" || asked.Load() > 0 || refused.Load() != 1 {
+		t.Errorf("HEAD refused: type %q, asked %d times", ct, asked.Load())
+	}
 	if ct := remoteType(t.Context(), out+"/stream", &origin{}); ct != "video/mp4" || asked.Load() > 0 {
 		t.Errorf("type %s, %d requests to this computer", ct, asked.Load())
 	}

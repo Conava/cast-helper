@@ -37,11 +37,19 @@ func remoteType(ctx context.Context, link string, o *origin) string {
 	}
 	ctx, cancel := context.WithTimeout(ctx, 5*time.Second)
 	defer cancel()
-	if resp, err := openLink(ctx, answerTime, http.MethodHead, link, nil, o); err == nil {
+	for _, method := range []string{http.MethodHead, http.MethodGet} { // some servers refuse HEAD
+		resp, err := openLink(ctx, answerTime, method, link, nil, o)
+		if err != nil {
+			break
+		}
 		resp.Body.Close()
+		if resp.StatusCode != http.StatusOK { // the type is that of an error page
+			continue
+		}
 		if t := sentType(resp.Header); !untyped(t) {
 			return t
 		}
+		break
 	}
 	return "video/mp4"
 }
