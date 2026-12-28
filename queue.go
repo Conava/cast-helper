@@ -122,16 +122,18 @@ func (it *queueItem) photo() bool {
 }
 
 // linkTitle names a link without giving away more than its file or server. The
-// end of a path without a known extension can be a token.
+// end of a path without a known extension can be a token, and one with a
+// parameter in it can hold one.
 func linkTitle(link string) string {
 	u, err := url.Parse(link)
-	switch {
-	case err != nil || u.Hostname() == "":
+	if err != nil {
 		return "Link"
-	case typeByExt(u.Path) != "":
-		return path.Base(u.Path)
 	}
-	return u.Hostname()
+	file := path.Base(u.Path)
+	if typeByExt(file) == "" || strings.ContainsAny(file, ";?=&") {
+		file = ""
+	}
+	return cmp.Or(cleanText(file), cleanText(u.Hostname()), "Link")
 }
 
 func newQueueItem(src queueSource) *queueItem {
