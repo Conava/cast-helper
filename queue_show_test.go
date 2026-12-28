@@ -228,3 +228,13 @@ func TestTheStateOfAnItemThatIsPrepared(t *testing.T) {
 	release()
 	c.waitLoads(t, 2)
 }
+
+func TestMovingAYouTubeVideoAgain(t *testing.T) {
+	isolate(t)
+	videos := stubYouTube(t)
+	c := startCast(t, queueOptions{StartAt: 50}, 0, youtube)
+	<-videos
+	if _, at := c.again()(device{ID: "tv2"}).(*mediaSession).position(); at != 50 {
+		t.Errorf("goes on at %v", at)
+	}
+}

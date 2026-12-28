@@ -544,13 +544,12 @@ func (m *mediaSession) run() (code string, err error) {
 	}
 	playYouTube := func() error {
 		m.mu.Lock()
-		m.st = playerStatus{follow: true}
 		m.subsOn, m.paused = false, false
 		m.video = m.items[m.index]
 		m.loaded = m.video
 		yt, _ := parseYouTube(m.video.source)
 		yt.start = max(yt.start, int(m.startOf(m.video)))
-		m.startItem = nil
+		m.st, m.startItem = playerStatus{follow: true, CurrentTime: float64(yt.start)}, nil
 		m.mu.Unlock()
 		if err := playOnYouTube(m.ctx, cast, transport, yt); err != nil {
 			return err
