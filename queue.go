@@ -958,7 +958,8 @@ func (m *mediaSession) run() (code string, err error) {
 					continue
 				}
 				idle, err := m.st.update(msg.payload)
-				if requestIDOf(msg.payload) == m.seeking {
+				moved := m.seeking != 0 && requestIDOf(msg.payload) == m.seeking
+				if moved {
 					m.seeking = 0
 				}
 				cur := m.items[m.index]
@@ -968,6 +969,9 @@ func (m *mediaSession) run() (code string, err error) {
 					m.paused = s == "PAUSED" // somebody can do that on the device
 				}
 				m.mu.Unlock()
+				if moved {
+					m.h.repeatState() // or refused to
+				}
 				if passedOver { // the item before had not answered its LOAD yet
 					m.silence()
 					if err != nil {

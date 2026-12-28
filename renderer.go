@@ -1506,9 +1506,11 @@ func (l *rendererLoop) command(c command) {
 		l.changed()
 	case "pause", "resume":
 		l.pause(c)
+		m.h.repeatState()
 		l.changed()
 	case "seek":
 		l.moveTo(c)
+		m.h.repeatState()
 		l.changed()
 	}
 }

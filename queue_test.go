@@ -200,6 +200,7 @@ type fakeTV struct {
 	tracks   int    // how often the subtitles were switched
 	silent   bool   // doesn't say what becomes of a load
 	deaf     string // the type of request it doesn't answer
+	refuses  string // the type of request it refuses
 	send     func(status map[string]any)
 	answer   func() // the last load, when that is silent
 }
@@ -283,9 +284,13 @@ func (f *fakeTV) serve(c net.Conn) {
 		}
 		json.Unmarshal(m.payload, &req)
 		f.mu.Lock()
-		deaf := f.deaf == req.Type && req.Type != ""
+		deaf, refuses := f.deaf == req.Type && req.Type != "", f.refuses == req.Type && req.Type != ""
 		f.mu.Unlock()
 		if deaf {
+			continue
+		}
+		if refuses {
+			c.Write(castFrame(app, nsMedia, map[string]any{"type": "INVALID_PLAYER_STATE", "requestId": req.RequestID}))
 			continue
 		}
 		switch req.Type {

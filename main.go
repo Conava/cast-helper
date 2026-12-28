@@ -488,6 +488,14 @@ func (h *helper) emitState() {
 	}
 }
 
+// repeatState has the next state sent even if nothing changed. Clients can show
+// at once what they asked for, and have to hear when the device refused it.
+func (h *helper) repeatState() {
+	h.stateMu.Lock()
+	h.sent = nil
+	h.stateMu.Unlock()
+}
+
 func (h *helper) stateEvent() map[string]any {
 	h.mu.Lock()
 	devs := make([]device, 0, len(h.devices))

@@ -257,6 +257,86 @@ func TestADeviceThatNeverSaysWhereItIsStays(t *testing.T) {
 	}
 }
 
+// Clients can show at once what they ask for.
+func TestWhatTheDeviceDoesntDoIsTold(t *testing.T) {
+	for name, c := range map[string]struct {
+		cmd    command
+		action string
+		lost   bool
+	}{
+		"a refused pause":  {cmd: command{Cmd: "pause"}, action: "Pause"},
+		"a refused resume": {cmd: command{Cmd: "resume"}, action: "Play"},
+		"a refused seek":   {cmd: command{Cmd: "seek", Position: 40}, action: "Seek"},
+		"a lost pause":     {cmd: command{Cmd: "pause"}, action: "Pause", lost: true},
+	} {
+		t.Run(name, func(t *testing.T) {
+			f := newFakeRenderer(t, "Study", false)
+			began, at := time.Now(), 0.0
+			f.old = func() (float64, float64) { // it goes on, or its position would be news
+				if f.state == "PLAYING" {
+					at = time.Since(began).Seconds()
+				}
+				return 100, at
+			}
+			cast := castTo(t, f, queueOptions{}, 0, song(t, "a.mp3"))
+			cast.playing(t, 0)
+			if c.cmd.Cmd == "resume" {
+				cast.control(command{Cmd: "pause"})
+				cast.state(t, "PAUSED")
+			}
+			cast.wait(t, "volume", func(st map[string]any) bool { return st["canVolume"] == true })
+			cast.polled(t, 5) // until nothing changes any more
+			f.set(func() {
+				if c.lost {
+					f.hang[c.action] = 1 << 30
+				} else {
+					f.refuses[c.action] = "701"
+				}
+			})
+			before := cast.events.told()
+			cast.h.handle(c.cmd, nil)
+			cast.wait(t, "answer to clients", func(map[string]any) bool { return len(cast.events.told()) > len(before) })
+			was, is := before[len(before)-1], cast.events.told()[len(before)]
+			if is["playerState"] != was["playerState"] || is["paused"] != was["paused"] || is["position"] != was["position"] {
+				t.Errorf("clients were told of %v at %v, before of %v at %v", is["playerState"], is["position"], was["playerState"], was["position"])
+			}
+		})
+	}
+}
+
+func TestWhatAChromecastRefusesIsTold(t *testing.T) {
+	isolate(t)
+	for name, c := range map[string]struct {
+		cmd     command
+		refuses string
+		want    string
+	}{
+		"a pause":  {command{Cmd: "pause"}, "PAUSE", "PLAYING"},
+		"a resume": {command{Cmd: "resume"}, "PLAY", "PAUSED"},
+		"a seek":   {command{Cmd: "seek", Position: 40}, "SEEK", "PLAYING"},
+	} {
+		t.Run(name, func(t *testing.T) {
+			cast := startCast(t, queueOptions{}, 0, linkA)
+			cast.playing(t)
+			if c.want == "PAUSED" {
+				cast.control(command{Cmd: "pause"})
+				cast.wait(t, "pause", func() bool { return cast.status()["playerState"] == "PAUSED" })
+			}
+			time.Sleep(100 * time.Millisecond) // until nothing changes any more
+			cast.tv.mu.Lock()
+			cast.tv.refuses = c.refuses
+			cast.tv.mu.Unlock()
+			before := len(cast.events.told())
+			cast.h.handle(c.cmd, nil)
+			cast.wait(t, "answer to clients", func() bool {
+				told := cast.events.told()
+				last := told[len(told)-1]
+				return len(told) > before && last["playerState"] == c.want && last["paused"] == (c.want == "PAUSED")
+			})
+		})
+	}
+}
+
 func TestADeviceThatWakesUp(t *testing.T) {
 	setFor(t, &wakeTime, time.Minute)
 	f := newFakeRenderer(t, "TV", false)
