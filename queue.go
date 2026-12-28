@@ -1352,6 +1352,8 @@ func (m *mediaSession) prepareImage(ctx context.Context, it *queueItem) (string,
 		return "", "", err
 	}
 	it.files = append(it.files, out)
+	ctx, cancel := context.WithTimeout(ctx, photoTime) // some broken files never end
+	defer cancel()
 	// videoflip applies the camera's orientation tag; the caps let videoscale
 	// pick the largest size within 4K that keeps the aspect ratio.
 	err = runGst(ctx, "filesrc name=src ! decodebin ! videoflip video-direction=auto ! videoconvert ! videoscale ! "+
@@ -1362,6 +1364,8 @@ func (m *mediaSession) prepareImage(ctx context.Context, it *queueItem) (string,
 	}
 	return out, "image/jpeg", nil
 }
+
+var photoTime = time.Minute // tests shorten it
 
 // needsShrink: photos above 4K, or big files, load slowly on the device.
 func needsShrink(file string) bool {

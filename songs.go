@@ -11,6 +11,7 @@ import (
 	"os"
 	"path"
 	"path/filepath"
+	"regexp"
 	"slices"
 	"strings"
 	"sync/atomic"
@@ -57,6 +58,7 @@ var (
 	maxDownload float64 = 500 << 20 // of a link
 	sizeSlack   float64 = 1 << 30   // that a converted song may be off its planned size
 	sizeCheck           = time.Second
+	idleTime            = time.Minute // without a new byte, which some broken files lead to
 )
 
 // pickFormat finds what to convert a song of that length to, within the free space.
@@ -153,7 +155,11 @@ func (m *mediaSession) convertSong(ctx context.Context, it *queueItem, file stri
 	}
 	err = convert()
 	var noPlugin noPluginError
-	if errors.As(err, &noPlugin) && !hasElement("avenc_aac") {
+	switch {
+	case !errors.As(err, &noPlugin):
+	case noSongs.MatchString(noPlugin.Error()):
+		err = errNoSong
+	case !hasElement("avenc_aac"):
 		if err = needPackage("convert", "gst-libav"); err == nil { // installed meanwhile
 			err = convert()
 		}
@@ -167,7 +173,13 @@ func (m *mediaSession) convertSong(ctx context.Context, it *queueItem, file stri
 var (
 	errTooLong = errors.New("the song is much longer than it says")
 	errNoSpace = errors.New("there is too little free space to go on converting the song")
+	errStuck   = errors.New("nothing more came out of the song")
+	errNoSong  = errors.New("the file is a page or a playlist, not a song")
 )
+
+// noSongs are the types GStreamer names when it has nothing to open a page or a
+// playlist with, see keepClosed. No package helps then.
+var noSongs = regexp.MustCompile(`\((text/|application/(x-hls|dash\+xml|vnd\.ms-sstr\+xml|sdp|xml|smil|xges))`)
 
 func sizeOf(file string) float64 {
 	st, err := os.Stat(file)
@@ -177,21 +189,29 @@ func sizeOf(file string) float64 {
 	return float64(st.Size())
 }
 
-// guardSize ends the context once a file grows over the limit or fills the disk.
-// A small song can state a length of seconds and go on for days.
+// guardSize ends the context once a file grows over the limit, fills the disk or
+// stops growing. A small song can state a length of seconds and go on for days.
 func guardSize(ctx context.Context, file string, limit float64) (guarded context.Context, stop func()) {
 	guarded, cancel := context.WithCancelCause(ctx)
 	tick, done := time.NewTicker(sizeCheck), make(chan struct{})
 	go func() {
 		defer close(done)
 		defer tick.Stop()
+		last, since := 0.0, time.Now()
 		for {
 			select {
 			case <-guarded.Done():
 				return
 			case <-tick.C:
-				if sizeOf(file) > limit {
+				size := sizeOf(file)
+				if size > last {
+					last, since = size, time.Now()
+				}
+				if size > limit {
 					cancel(errTooLong)
+				}
+				if time.Since(since) > idleTime {
+					cancel(errStuck)
 				}
 				if freeSpace(filepath.Dir(file)) < spaceKept {
 					cancel(errNoSpace)

@@ -398,10 +398,66 @@ func TestAConversionEndsBeforeItFillsTheDisk(t *testing.T) {
 		stop()
 	}
 	free.Store(spaceKept)
+	set(t, &idleTime, 20*time.Millisecond)
 	ctx, stop := guardSize(t.Context(), file, 1000)
+	select {
+	case <-ctx.Done():
+	case <-time.After(30 * time.Second):
+	}
+	if got := context.Cause(ctx); got != errStuck {
+		t.Errorf("not growing: %v", got)
+	}
+	stop()
+	set(t, &idleTime, time.Minute)
+	ctx, stop = guardSize(t.Context(), file, 1000)
 	time.Sleep(20 * sizeCheck)
 	if ctx.Err() != nil {
 		t.Errorf("ended for no reason: %v", context.Cause(ctx))
 	}
 	stop()
+}
+
+// GStreamer takes the first of these for subtitles and then waits for ever.
+func TestFilesThatAreNoSongs(t *testing.T) {
+	isolate(t)
+	if !hasElement("flacenc") {
+		t.Skip("needs GStreamer with flacenc")
+	}
+	set(t, &sizeCheck, 20*time.Millisecond)
+	set(t, &idleTime, 500*time.Millisecond)
+	for content, want := range map[string]error{
+		"<SAMI><BODY></BODY></SAMI>": errStuck,
+		"#EXTM3U\n#EXT-X-VERSION:3\n#EXT-X-TARGETDURATION:12\n#EXTINF:10,\nhttp://127.0.0.1:1/a\n#EXT-X-ENDLIST\n":            errNoSong,
+		`<?xml version="1.0"?><MPD xmlns="urn:mpeg:dash:schema:mpd:2011" type="static"></MPD>`:                                errNoSong,
+		`<?xml version="1.0"?><SmoothStreamingMedia MajorVersion="2" MinorVersion="0" Duration="100"></SmoothStreamingMedia>`: errNoSong,
+		`<?xml version="1.0"?><playlist version="1"></playlist>`:                                                              errNoSong,
+		"v=0\r\no=- 1 1 IN IP4 127.0.0.1\r\ns=x\r\nc=IN IP4 127.0.0.1\r\nt=0 0\r\nm=audio 45678 RTP/AVP 0\r\n":                errNoSong,
+		"http://127.0.0.1:1/a\nhttp://127.0.0.1:1/b\n":                                                                        errNoSong,
+		"<!doctype html><html><body>an error page</body></html>":                                                              errNoSong,
+	} {
+		file := filepath.Join(t.TempDir(), "a.ogg")
+		os.WriteFile(file, []byte(content), 0o600)
+		m := newMediaSession(newHelper(), device{}, asSources(file), 0, queueOptions{})
+		ctx, cancel := context.WithTimeout(t.Context(), 30*time.Second)
+		if _, _, err := m.convertSong(ctx, m.items[0], file); err != want {
+			t.Errorf("%.40q: %v", content, err)
+		}
+		cancel()
+	}
+}
+
+func TestAPhotoThatNeverEnds(t *testing.T) {
+	isolate(t)
+	if need("photos") != nil {
+		t.Skip("needs GStreamer for photos")
+	}
+	set(t, &photoTime, 500*time.Millisecond)
+	file := filepath.Join(t.TempDir(), "a.png")
+	os.WriteFile(file, append([]byte("<SAMI><BODY></BODY></SAMI>"), make([]byte, 5<<20)...), 0o600)
+	m := newMediaSession(newHelper(), device{}, asSources(file), 0, queueOptions{ShrinkPhotos: true})
+	ctx, cancel := context.WithTimeout(t.Context(), 30*time.Second)
+	defer cancel()
+	if _, _, err := m.prepareImage(ctx, m.items[0]); err == nil || ctx.Err() != nil {
+		t.Errorf("%v, after 30 s: %v", err, ctx.Err())
+	}
 }
