@@ -183,12 +183,12 @@ type helper struct {
 	twins        map[string]device   // by AirPlay id: the TV's name, and its id as a renderer
 	noCast       []string
 	stopDiscover context.CancelFunc
-	searchAgain  chan struct{} // makes the search for renderers ask again at once
-	portFree     chan struct{} // closed once that search has given back its port
-	searchDone   chan struct{} // closed once nothing of this search and the ones before runs
-	listShown    bool          // some client shows the device list
-	lookups      int           // starts waiting for their device
-	lookupSteps  int           // how often each looks for it, 200 ms apart
+	searchAgain  chan struct{}  // makes the search for renderers ask again at once
+	portFree     chan struct{}  // closed once that search has given back its port
+	searches     sync.WaitGroup // until both halves of each search have returned
+	listShown    bool           // some client shows the device list
+	lookups      int            // starts waiting for their device
+	lookupSteps  int            // how often each looks for it, 200 ms apart
 	sess         activeSession
 	owner        owner        // the client that started sess
 	running      *runningCast // the only one that may use a device, a port or doubletake
@@ -499,18 +499,15 @@ func (h *helper) updateDiscoveryLocked() {
 		h.stopDiscover = cancel
 		settings, again := ssdp, make(chan struct{}, 1)
 		lastPort, portFree := h.portFree, make(chan struct{})
-		last, done := h.searchDone, make(chan struct{})
-		h.searchAgain, h.portFree, h.searchDone = again, portFree, done
-		var running sync.WaitGroup
-		// Not the whole last search: looking for missing packages can take a while.
-		running.Go(func() {
+		h.searchAgain, h.portFree = again, portFree
+		h.searches.Go(func() {
 			defer close(portFree)
 			if lastPort != nil {
-				<-lastPort
+				<-lastPort // only the port: the other half can take seconds to look for missing packages
 			}
 			searchRenderers(ctx, settings, again, func(devs []device) { h.setFound(ctx, "upnp", devs, nil) })
 		})
-		running.Go(func() {
+		h.searches.Go(func() {
 			err := discover(ctx, func(devs []device, noCast []string) { h.setFound(ctx, "mdns", devs, noCast) })
 			if err != nil && ctx.Err() == nil {
 				if missing := need("discovery"); missing != nil {
@@ -520,13 +517,6 @@ func (h *helper) updateDiscoveryLocked() {
 				}
 			}
 		})
-		go func() {
-			running.Wait()
-			if last != nil {
-				<-last
-			}
-			close(done)
-		}()
 	}
 	if !wanted && h.stopDiscover != nil {
 		h.stopDiscover()

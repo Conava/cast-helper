@@ -346,12 +346,8 @@ func waitForSearches(t *testing.T, h *helper) {
 	t.Helper()
 	t.Cleanup(func() {
 		eventually(t, "the search ends", func() bool { h.mu.Lock(); defer h.mu.Unlock(); return h.stopDiscover == nil })
-		h.mu.Lock()
-		done := h.searchDone
-		h.mu.Unlock()
-		if done == nil {
-			return
-		}
+		done := make(chan struct{})
+		go func() { h.searches.Wait(); close(done) }()
 		select {
 		case <-done:
 		case <-time.After(30 * time.Second):
