@@ -3,6 +3,7 @@ package main
 import (
 	"strings"
 	"testing"
+	"time"
 )
 
 // Orders that get lost, aren't answered or are refused for a moment.
@@ -51,6 +52,93 @@ func (c *rendererCast) startsOrFails(t *testing.T, index int) {
 		return len(c.events.errors()) > 0 || st["index"] == index && st["playerState"] == "PLAYING"
 	})
 	c.noErrors(t)
+}
+
+// Each would hold up the next one for half a minute, and a seek would jump back.
+func TestAnUnansweredOrderIsNotRepeated(t *testing.T) {
+	setFor(t, &orderTimeout, 100*time.Millisecond)
+	for name, c := range map[string]struct {
+		opts   queueOptions
+		send   command
+		action string
+	}{
+		"seek":          {send: command{Cmd: "seek", Position: 40}, action: "Seek"},
+		"pause":         {send: command{Cmd: "pause"}, action: "Pause"},
+		"the next song": {send: command{Cmd: "slideshow"}, action: "SetNextAVTransportURI"},
+		"the start":     {opts: queueOptions{StartAt: 60}, send: command{Cmd: "slideshow"}, action: "Seek"},
+	} {
+		t.Run(name, func(t *testing.T) {
+			f := newFakeRenderer(t, "TV", false)
+			f.late[c.action] = never(t)
+			cast := castTo(t, f, c.opts, 0, song(t, "a.mp3"), song(t, "b.mp3"))
+			cast.playing(t, 0)
+			cast.control(c.send)
+			cast.did(t, c.action, 1)
+			cast.polled(t, 5)
+			if n := count(f.did(), c.action); n != 1 {
+				t.Errorf("sent %d times: %v", n, f.did())
+			}
+			if name == "pause" {
+				cast.state(t, "PAUSED")
+			}
+		})
+	}
+}
+
+func TestALostStopIsRepeated(t *testing.T) {
+	f := newFakeRenderer(t, "Study", false)
+	cast := castTo(t, f, queueOptions{}, 0, song(t, "a.mp3"), photo(t, "b.jpg"))
+	cast.playing(t, 0)
+	cast.prepared(t, 1)
+	f.set(func() { f.hang["Stop"] = 1 })
+	cast.control(command{Cmd: "next"})
+	cast.waitError(t, "unsupportedFile")
+	cast.state(t, "IDLE")
+	cast.wait(t, "silence", func(map[string]any) bool { return f.has(func() bool { return f.state == "STOPPED" }) })
+	cast.polled(t, 2)
+	if n := count(f.did(), "Stop"); n != 1 {
+		t.Errorf("stopped %d times: %v", n, f.did())
+	}
+}
+
+func TestTheOldSongIsNotTakenForTheNewOne(t *testing.T) {
+	setFor(t, &repeatTime, 100*time.Millisecond)
+	for name, next := range map[string]queueSource{"song": song(t, "b.mp3"), "photo": photo(t, "b.jpg")} {
+		t.Run(name, func(t *testing.T) {
+			f := newFakeTVRenderer(t)
+			f.goesOnWithOld = true
+			cast := castTo(t, f, queueOptions{}, 0, song(t, "a.mp3"), next)
+			cast.playing(t, 0)
+			cast.prepared(t, 1)
+			f.set(func() { f.hang["Stop"] = 1 })
+			cast.control(command{Cmd: "next"})
+			cast.playing(t, 1)
+			cast.wait(t, "the new item on the device", func(map[string]any) bool { return cast.has(1) })
+			cast.playing(t, 1)
+		})
+	}
+}
+
+// Such a stop would otherwise be left out before the next item.
+func TestAnItemThatStartsAfterALostOrderIsStopped(t *testing.T) {
+	setFor(t, &orderTimeout, 100*time.Millisecond)
+	f := newFakeRenderer(t, "Study", false)
+	f.goesOnWithOld = true
+	cast := castTo(t, f, queueOptions{}, 0, song(t, "a.mp3"), song(t, "b.mp3"), song(t, "c.mp3"))
+	cast.playing(t, 0)
+	cast.prepared(t, 1)
+	answer := make(chan struct{})
+	f.set(func() { f.late["Play"] = answer })
+	cast.control(command{Cmd: "jump", Index: 1})
+	cast.did(t, "Play", 2)
+	cast.control(command{Cmd: "jump", Index: 2}) // before the device is asked what it does
+	cast.did(t, "Stop", 2)
+	f.set(func() { delete(f.late, "Play") })
+	close(answer)
+	cast.playing(t, 2)
+	if !cast.has(2) {
+		t.Errorf("did %v", f.did())
+	}
 }
 
 func TestAHeldSongIsShownAsPaused(t *testing.T) {
@@ -182,5 +270,72 @@ func TestAMissedPauseSurvivesWhatChangesNothing(t *testing.T) {
 		if c, _ := o.take(); c.Cmd != "pause" {
 			t.Errorf("%s dropped it", name)
 		}
+	}
+}
+
+func TestAStoppedDeviceIsAskedAgain(t *testing.T) {
+	f := newFakeRenderer(t, "TV", false)
+	cast := castTo(t, f, queueOptions{}, 0, song(t, "a.mp3"))
+	cast.playing(t, 0)
+	asked := 0
+	f.set(func() {
+		f.after = func(action string) {
+			switch {
+			case action == "Seek":
+				f.state = "STOPPED"
+			case action == "GetTransportInfo" && f.state == "STOPPED":
+				if asked++; asked == 1 {
+					f.state = "PLAYING"
+				}
+			}
+		}
+	})
+	cast.control(command{Cmd: "seek", Position: 40})
+	cast.at(t, 40)
+	cast.wait(t, "stop", func(map[string]any) bool { return f.has(func() bool { return asked == 1 }) })
+	cast.polled(t, 3)
+	select {
+	case <-cast.ended:
+		t.Errorf("ended with %q", cast.code)
+	default:
+	}
+}
+
+func TestADeviceThatIsLockedForAMoment(t *testing.T) {
+	f := newFakeRenderer(t, "TV", false)
+	cast := castTo(t, f, queueOptions{}, 0, song(t, "a.mp3"), song(t, "b.mp3"))
+	cast.playing(t, 0)
+	cast.prepared(t, 1)
+	tries := 0
+	f.set(func() {
+		f.loads = func(string) string {
+			if tries++; tries < 12 {
+				return "705"
+			}
+			return ""
+		}
+	})
+	cast.control(command{Cmd: "next"})
+	cast.startsOrFails(t, 1)
+	cast.mu.Lock()
+	defer cast.mu.Unlock()
+	if err := cast.items[1].refused; err != nil {
+		t.Errorf("given up after a moment: %v", err)
+	}
+}
+
+func TestAPhotoWhoseOrderIsntAnsweredIsShown(t *testing.T) {
+	setFor(t, &orderTimeout, 100*time.Millisecond)
+	f := newFakeTVRenderer(t)
+	f.late["Play"] = never(t)
+	f.after = func(action string) {
+		if action == "Play" {
+			f.state = "STOPPED"
+		}
+	}
+	cast := castTo(t, f, queueOptions{}, 0, photo(t, "a.jpg"), photo(t, "b.jpg"))
+	cast.playing(t, 0)
+	if n := count(f.did(), "Play"); n != 1 {
+		t.Errorf("did %v", f.did())
 	}
 }

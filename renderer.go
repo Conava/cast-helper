@@ -601,11 +601,22 @@ func (l *rendererLoop) do(action string, args ...string) error {
 	return err
 }
 
+// sent says whether an order got through. One that isn't answered was heard, and
+// sending it again would hold up everything for another half a minute. What the
+// device does afterwards shows whether it followed.
+func sent(err error) bool { return err == nil || stillBusy(err) }
+
 // stop silences the device, unless it is known to be stopped.
 func (l *rendererLoop) stop() {
-	if l.state != "" && l.do("Stop") == nil {
+	l.loud = false
+	if l.state == "" {
+		return
+	}
+	err := l.do("Stop")
+	if err == nil {
 		l.now("")
 	}
+	l.loud = !sent(err) && !refused(err)
 }
 
 func (l *rendererLoop) now(state string) {
@@ -858,6 +869,12 @@ func (l *rendererLoop) order(address bool) {
 		s.first = s.last
 	}
 	if s.err != nil {
+		if s.taken {
+			l.now("unknown") // it can have started all the same
+			if l.playing.photo && stillBusy(s.err) {
+				l.begin()
+			}
+		}
 		return
 	}
 	l.now("BUFFERING") // until it says otherwise
@@ -877,11 +894,17 @@ func (l *rendererLoop) setAddress() error {
 		l.stop()
 		err = l.do("SetAVTransportURI", args...)
 	}
-	if refused(err) { // or can't read the description
+	if refused(err) && !notNow(err) { // or can't read the description
 		args[3] = ""
 		err = l.do("SetAVTransportURI", args...)
 	}
 	return err
+}
+
+// notNow says whether a device refuses something that it may take in a moment.
+func notNow(err error) bool {
+	var e *upnpError
+	return errors.As(err, &e) && slices.Contains([]int{701, 705, 715}, e.code)
 }
 
 // starting looks after an item that wasn't seen playing yet: it waits for it,
@@ -914,7 +937,7 @@ func (l *rendererLoop) starting(r report, whose address) {
 		l.failed("loadFailed", fmt.Errorf("%s: its server doesn't send it", l.playing.media.title))
 	case r.state == "" && ours && l.playedOut(r):
 		l.ended()
-	case refused(s.err) && (s.refusals > 1 || waited > refuseTime):
+	case refused(s.err) && (s.refusals > 1 && !notNow(s.err) || waited > refuseTime):
 		l.notPlayed(s.err)
 	case waited > limit && whose == foreign:
 		l.takenOver()
@@ -1125,11 +1148,18 @@ func (l *rendererLoop) poll() {
 		l.heard = heard
 		debugf("renderer: is %s", heard)
 	}
-	l.confirmed = l.confirmed || whose == current
+	if whose == current {
+		l.confirmed, l.loud = true, false
+	}
 	switch {
 	case whose == foreign && (l.confirmed || l.started):
 		l.takenOver()
+	case l.playing == nil && l.loud && whose != foreign:
+		l.stop()
 	case l.playing == nil || l.pending != nil:
+	case l.loud && whose == earlier && r.state == "PLAYING" && time.Since(l.start.last) > repeatTime:
+		l.stop() // it goes on with the old one, as it didn't hear that it should stop
+		l.order(true)
 	case !l.started:
 		l.starting(r, whose)
 	case whose == following:
@@ -1138,7 +1168,7 @@ func (l *rendererLoop) poll() {
 		l.stop() // it had a song from before a jump to go on with
 		l.ended()
 	default:
-		if whose == earlier && time.Now().After(l.settled) {
+		if whose == earlier && !l.loud && time.Now().After(l.settled) {
 			l.vague, l.noNext = true, true
 		}
 		l.follow(r)
@@ -1284,6 +1314,7 @@ func (l *rendererLoop) halted(r report, endless, atEnd bool) {
 	paused := m.st.PlayerState == "PAUSED"
 	m.mu.Unlock()
 	switch {
+	case !atEnd && time.Since(l.since) < rendererPoll/2: // some stop for a moment, such as to seek
 	case paused:
 		l.touched = false
 		l.end("receiverStopped", errors.New("playback was stopped on the device"))
@@ -1346,7 +1377,7 @@ func (l *rendererLoop) setNext() {
 	switch err := l.do("SetNextAVTransportURI", "NextURI", want.media.url, "NextURIMetaData", l.r.didl(want.media)); {
 	case refused(err):
 		l.noNext = true
-	case err == nil:
+	case sent(err):
 		l.next = want
 	}
 }
@@ -1359,7 +1390,7 @@ func (l *rendererLoop) seek(to float64) error {
 	}
 	m.mu.Unlock()
 	to = math.Floor(max(to, 0))
-	if err := l.do("Seek", "Unit", "REL_TIME", "Target", upnpClock(to)); err != nil {
+	if err := l.do("Seek", "Unit", "REL_TIME", "Target", upnpClock(to)); !sent(err) {
 		return err
 	}
 	m.mu.Lock()
@@ -1465,7 +1496,7 @@ func (l *rendererLoop) pause(c command) {
 		if !pause {
 			args = []string{"Play", "Speed", "1"}
 		}
-		if err := l.do(args[0], args[1:]...); err != nil {
+		if err := l.do(args[0], args[1:]...); !sent(err) {
 			if !refused(err) {
 				m.orders.miss(c)
 			}
