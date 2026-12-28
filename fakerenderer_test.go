@@ -56,6 +56,7 @@ type fakeRenderer struct {
 	deaf       bool                 // never fetches what it is given
 	state      string
 	uri        string
+	sounds     string // the address it really plays
 	meta       string
 	next       string
 	pos        float64
@@ -72,7 +73,8 @@ type fakeRenderer struct {
 	loads      func(uri string) (code string) // refuses to take some addresses
 
 	// What real devices do.
-	goesOnWithOld  bool // gmrender-resurrect: a new address doesn't replace the song that plays or is paused
+	goesOnWithOld  bool // gmrender-resurrect: names a new address while a song is paused, and Play goes on with that song
+	resumesOld     bool
 	forgetsPlay    int  // Samsung: orders to play it takes and doesn't follow
 	playsByItself  bool // starts with the address and refuses the order to play
 	emptyNextStops bool // Denon HEOS: an empty next address stops the song
@@ -285,7 +287,8 @@ func (f *fakeRenderer) act(action string, args map[string]string) (out map[strin
 		if f.refusesMeta && args["CurrentURIMetaData"] != "" {
 			return nil, "402"
 		}
-		if f.goesOnWithOld && !strings.HasSuffix(f.uri, ".jpg") && (f.state == "PLAYING" || f.state == "PAUSED_PLAYBACK") {
+		if f.goesOnWithOld && f.state == "PAUSED_PLAYBACK" {
+			f.uri, f.meta, f.next, f.resumesOld = args["CurrentURI"], args["CurrentURIMetaData"], "", true
 			break
 		}
 		defer func() {
@@ -312,7 +315,7 @@ func (f *fakeRenderer) act(action string, args map[string]string) (out map[strin
 	case "Pause":
 		f.state = "PAUSED_PLAYBACK"
 	case "Stop":
-		f.state = "STOPPED"
+		f.state, f.resumesOld = "STOPPED", false
 	case "Seek":
 		var h, m, s int
 		fmt.Sscanf(args["Target"], "%d:%d:%d", &h, &m, &s)
@@ -331,6 +334,9 @@ func (f *fakeRenderer) act(action string, args map[string]string) (out map[strin
 func (f *fakeRenderer) play() {
 	if f.state != "PAUSED_PLAYBACK" && !f.deaf {
 		go f.fetch(f.uri, "")
+	}
+	if !f.resumesOld {
+		f.sounds = f.uri
 	}
 	f.state = "PLAYING"
 }

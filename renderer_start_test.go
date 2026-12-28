@@ -24,7 +24,7 @@ func (c *rendererCast) has(index int) bool {
 	c.mu.Lock()
 	uri := c.items[index].media.url
 	c.mu.Unlock()
-	return c.f.has(func() bool { return c.f.uri == uri && c.f.state == "PLAYING" })
+	return c.f.has(func() bool { return c.f.uri == uri && c.f.sounds == uri && c.f.state == "PLAYING" })
 }
 
 func (c *rendererCast) noErrors(t *testing.T) {

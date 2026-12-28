@@ -51,6 +51,8 @@ var (
 	lostAfter = 30 * time.Second
 )
 
+var errStopLost = errors.New("the device didn't hear that it should stop")
+
 var errNoMirror = errors.New("DLNA and Sonos devices only play files and links")
 
 // refusedMirror is a mirroring cast to a device that only plays files.
@@ -766,8 +768,8 @@ func (l *rendererLoop) load(it *queueItem) {
 		m.paused = false
 	}
 	m.mu.Unlock()
-	// Some go on with the old song when they get a new one while they play or
-	// are paused. Between photos the screen would only go dark.
+	// Some go on with the old song when they get a new one while they are
+	// paused. Between photos the screen would only go dark.
 	if !g.photo || !l.photo {
 		l.stop()
 	}
@@ -780,12 +782,20 @@ func (l *rendererLoop) load(it *queueItem) {
 }
 
 // order has the device play the item, and gives it the address first when it
-// may not have that.
+// may not have that. As long as it doesn't hear that it should stop, it gets no
+// address: it could name that and go on with the old song.
 func (l *rendererLoop) order(address bool) {
 	s := &l.start
 	s.err = nil
 	if address {
-		s.err = l.setAddress()
+		if l.loud {
+			l.stop()
+		}
+		if l.loud {
+			s.err = errStopLost
+		} else {
+			s.err = l.setAddress()
+		}
 		s.taken = s.err == nil
 		if refused(s.err) {
 			s.refusals++
@@ -821,7 +831,9 @@ func (l *rendererLoop) setAddress() error {
 	args := []string{"CurrentURI", media.url, "CurrentURIMetaData", l.r.didl(media)}
 	err := l.do("SetAVTransportURI", args...)
 	if refused(err) && l.state != "" { // some only take it while stopped
-		l.stop()
+		if l.stop(); l.loud {
+			return errStopLost
+		}
 		err = l.do("SetAVTransportURI", args...)
 	}
 	if refused(err) && !notNow(err) { // or can't read the description
@@ -1078,18 +1090,16 @@ func (l *rendererLoop) poll() {
 		l.heard = heard
 		debugf("renderer: is %s", heard)
 	}
-	if whose == current {
-		l.confirmed, l.loud = true, false
-	}
+	l.confirmed = l.confirmed || whose == current && !l.loud
 	switch {
-	case whose == foreign && (l.confirmed || l.started || l.playing == nil && (l.played || !l.loud) && r.state == "PLAYING"):
+	case whose == foreign && (l.confirmed || l.started):
+		l.takenOver()
+	// What plays after a lost stop was there before the cast, unless that has played.
+	case whose == foreign && r.state == "PLAYING" && (l.loud && l.played || !l.loud && l.playing == nil):
 		l.takenOver()
 	case l.playing == nil && l.loud && whose != foreign:
 		l.stop()
 	case l.playing == nil || l.pending != nil:
-	case l.loud && whose == earlier && r.state == "PLAYING" && time.Since(l.start.last) > repeatTime:
-		l.stop() // it goes on with the old one, as it didn't hear that it should stop
-		l.order(true)
 	case !l.started:
 		l.starting(r, whose)
 	case whose == following:
@@ -1098,7 +1108,7 @@ func (l *rendererLoop) poll() {
 		l.stop() // it had a song from before a jump to go on with
 		l.ended()
 	default:
-		if whose == earlier && !l.loud && time.Now().After(l.settled) {
+		if whose == earlier && time.Now().After(l.settled) {
 			l.vague, l.noNext = true, true
 		}
 		l.follow(r)

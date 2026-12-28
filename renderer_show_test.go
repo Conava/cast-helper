@@ -2,6 +2,7 @@ package main
 
 import (
 	"encoding/json"
+	"fmt"
 	"os"
 	"path"
 	"path/filepath"
@@ -36,6 +37,26 @@ func (c *rendererCast) holdBack(index int) (release func()) {
 		c.mu.Unlock()
 		c.ready <- it
 	}
+}
+
+// shows waits until the loop got to an item. Clients are shown it before that, once
+// a command for it waits.
+func (c *rendererCast) shows(t *testing.T, index int) {
+	t.Helper()
+	c.wait(t, fmt.Sprintf("item %d", index), func(map[string]any) bool {
+		c.mu.Lock()
+		defer c.mu.Unlock()
+		return c.index == index
+	})
+}
+
+func (c *rendererCast) converting(t *testing.T) {
+	t.Helper()
+	c.wait(t, "converting", func(map[string]any) bool {
+		c.mu.Lock()
+		defer c.mu.Unlock()
+		return c.phase == "converting"
+	})
 }
 
 func (c *rendererCast) prepared(t *testing.T, index int) {

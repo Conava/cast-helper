@@ -106,20 +106,57 @@ func TestALostStopIsRepeated(t *testing.T) {
 }
 
 func TestTheOldSongIsNotTakenForTheNewOne(t *testing.T) {
-	setFor(t, &repeatTime, 100*time.Millisecond)
-	for name, next := range map[string]queueSource{"song": song(t, "b.mp3"), "photo": photo(t, "b.jpg")} {
+	for name, c := range map[string]struct {
+		next   queueSource
+		hidden bool
+	}{
+		"song":                             {next: song(t, "b.mp3")},
+		"photo":                            {next: photo(t, "b.jpg")},
+		"song on a device that names none": {next: song(t, "b.mp3"), hidden: true},
+	} {
 		t.Run(name, func(t *testing.T) {
 			f := newFakeTVRenderer(t)
-			f.goesOnWithOld = true
-			cast := castTo(t, f, queueOptions{}, 0, song(t, "a.mp3"), next)
+			f.goesOnWithOld, f.hideURI = true, c.hidden
+			cast := castTo(t, f, queueOptions{}, 0, song(t, "a.mp3"), c.next)
 			cast.playing(t, 0)
 			cast.prepared(t, 1)
-			f.set(func() { f.hang["Stop"] = 1 })
+			cast.control(command{Cmd: "pause"})
+			cast.state(t, "PAUSED")
+			f.set(func() { f.hang["Stop"] = 3 })
 			cast.control(command{Cmd: "next"})
-			cast.playing(t, 1)
 			cast.wait(t, "the new item on the device", func(map[string]any) bool { return cast.has(1) })
-			cast.playing(t, 1)
+			cast.polled(t, 3)
+			if n := count(f.did(), "Play"); n != 2 || !cast.has(1) {
+				t.Errorf("the old song went on: %v", f.did())
+			}
 		})
+	}
+}
+
+// Some take a new address only while they are stopped.
+func TestALostStopAfterARefusedAddress(t *testing.T) {
+	f := newFakeRenderer(t, "Study", false)
+	f.goesOnWithOld = true
+	cast := castTo(t, f, queueOptions{}, 0, song(t, "a.mp3"), song(t, "b.mp3"))
+	cast.playing(t, 0)
+	cast.prepared(t, 1)
+	cast.control(command{Cmd: "pause"})
+	cast.state(t, "PAUSED")
+	f.set(func() {
+		f.refuses["Stop"] = "701"
+		f.loads = func(string) string {
+			if _, first := f.refuses["Stop"]; first {
+				delete(f.refuses, "Stop")
+				f.hang["Stop"] = 1
+				return "701"
+			}
+			return ""
+		}
+	})
+	cast.control(command{Cmd: "next"})
+	cast.playing(t, 1)
+	if !cast.has(1) {
+		t.Errorf("the old song goes on: %v", f.did())
 	}
 }
 
@@ -428,14 +465,10 @@ func TestAnotherAppAfterALostStop(t *testing.T) {
 	cast := castTo(t, f, queueOptions{}, 0, song(t, "a.mp3"), song(t, "b.mp3"))
 	cast.playing(t, 0)
 	cast.prepared(t, 1)
-	f.set(func() {
-		f.hang["Stop"] = 1 << 30
-		f.loads = func(string) string {
-			f.uri, f.state = "http://192.168.1.50/theirs.mp3", "PLAYING"
-			return "714"
-		}
-	})
+	f.set(func() { f.hang["Stop"] = 1 << 30 })
 	cast.control(command{Cmd: "next"})
+	cast.wait(t, "lost stop", func(map[string]any) bool { return f.has(func() bool { return f.lost["Stop"] > 1 }) })
+	f.set(func() { f.uri, f.state = "http://192.168.1.50/theirs.mp3", "PLAYING" })
 	if code := cast.waitEnd(t); code != "receiverStopped" {
 		t.Errorf("ended with %q, device did %v", code, f.did())
 	}

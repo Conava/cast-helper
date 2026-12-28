@@ -90,7 +90,9 @@ func playAnyOrder(t *testing.T, r *rand.Rand) {
 		it := cast.items[cast.index]
 		phase, state, uri, isPhoto := cast.phase, cast.st.PlayerState, it.media.url, it.photo()
 		cast.mu.Unlock()
-		return phase == "casting" && f.has(func() bool { return f.uri == uri && (isPhoto || state != "" && playerStates[f.state] == state) })
+		return phase == "casting" && f.has(func() bool {
+			return f.uri == uri && (isPhoto || f.sounds == uri && state != "" && playerStates[f.state] == state)
+		})
 	}
 	settled := func() bool {
 		for range 5 {
@@ -104,7 +106,7 @@ func playAnyOrder(t *testing.T, r *rand.Rand) {
 	for end := time.Now().Add(20 * time.Second); !over() && !settled(); {
 		if time.Now().After(end) {
 			st := cast.status()
-			t.Fatalf("shows %v, %v, %v, and the device is %s with %s\n%q\n%v", st["index"], st["phase"], st["playerState"], f.state, f.uri, log, f.did())
+			t.Fatalf("shows %v, %v, %v, and the device is %s with %s, playing %s\n%q\n%v", st["index"], st["phase"], st["playerState"], f.state, f.uri, f.sounds, log, f.did())
 		}
 	}
 }
