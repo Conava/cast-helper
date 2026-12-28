@@ -797,25 +797,85 @@ func TestARelayedLinkHasTheDevicesNameForIt(t *testing.T) {
 	})
 }
 
-func TestTheFileServerSaysThatItStreams(t *testing.T) {
-	for _, dlna := range []bool{true, false} {
-		m := &mediaSession{dev: device{Host: "127.0.0.1"}}
-		want := ""
-		if dlna {
-			m.dev.upnp, want = &upnpDevice{}, "Streaming"
+// A device compares these with what it was told about an item.
+func TestHowTheFileServerDescribesItsAnswers(t *testing.T) {
+	up := typedServer(t, "content")
+	photo, film := mediaFile(t, "a.jpg"), mediaFile(t, "a.mp4")
+	for name, sink := range map[string]string{"with the MP3 profile": "http-get:*:audio/mpeg:DLNA.ORG_PN=MP3", "without it": "http-get:*:audio/mpeg:*", "Chromecast": ""} {
+		t.Run(name, func(t *testing.T) {
+			m := &mediaSession{dev: device{Host: "127.0.0.1"}}
+			if sink != "" {
+				f := newFakeRenderer(t, "TV", false)
+				f.sink = sink
+				m.dev = f.device()
+				m.renderer = newRenderer(m.dev.upnp)
+				m.renderer.learn(t.Context())
+			}
+			s, err := m.newServer("127.0.0.1")
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer s.close()
+			song := dlnaFeatures
+			if name == "with the MP3 profile" {
+				song = dlnaMP3 + dlnaFeatures
+			}
+			for link, want := range map[string][2]string{
+				s.add("a.jpg", photo, "image/jpeg"):                  {"Interactive", dlnaPhoto},
+				s.add("a.mp4", film, "video/mp4"):                    {"Streaming", dlnaFeatures},
+				s.addBytes("cover", []byte("cover"), "image/png"):    {"Interactive", dlnaPhoto},
+				s.addBytes("a.mp3", []byte("song"), "audio/mpeg"):    {"Streaming", song},
+				s.relay("b.mp3", up+"/b", "audio/mpeg", &origin{}):   {"Streaming", song},
+				s.relay("b.jpg", up+"/b", "image/jpeg", &origin{}):   {"Interactive", dlnaPhoto},
+				s.relay("art", up+"/b?ct=image/webp", "", &origin{}): {"Interactive", dlnaPhoto},
+			} {
+				if sink == "" {
+					want = [2]string{}
+				}
+				for _, method := range []string{http.MethodGet, http.MethodHead} {
+					req, _ := http.NewRequest(method, link, nil)
+					resp, err := http.DefaultClient.Do(req)
+					if err != nil {
+						t.Fatal(err)
+					}
+					resp.Body.Close()
+					if got := [2]string{resp.Header.Get("transferMode.dlna.org"), resp.Header.Get("contentFeatures.dlna.org")}; got != want || resp.StatusCode != http.StatusOK {
+						t.Errorf("%s %s: %s, %v, want %v", method, path.Base(link), resp.Status, got, want)
+					}
+				}
+			}
+		})
+	}
+}
+
+// The loop takes a short item that was sent for played.
+func TestARefusedAnswerDoesntCountAsSent(t *testing.T) {
+	refused := httptest.NewServer(http.NotFoundHandler())
+	defer refused.Close()
+	s, err := newServer("127.0.0.1:0", "", nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer s.close()
+	file := mediaFile(t, "a.mp3")
+	gone := s.add("gone.mp3", file+".gone", "audio/mpeg")
+	for link, want := range map[string]bool{
+		s.relay("a.mp3", refused.URL, "audio/mpeg", &origin{}):            false,
+		s.relay("b.mp3", "http://127.0.0.1:1/", "audio/mpeg", &origin{}):  false,
+		s.relay("c.mp3", typedServer(t, "song"), "audio/mpeg", &origin{}): true,
+		gone:                               false,
+		s.add("d.mp3", file, "audio/mpeg"): true,
+	} {
+		for range 2 { // the first is over once the second is answered
+			resp, err := http.Get(link)
+			if err != nil {
+				t.Fatal(err)
+			}
+			io.Copy(io.Discard, resp.Body)
+			resp.Body.Close()
 		}
-		s, err := m.newServer("127.0.0.1")
-		if err != nil {
-			t.Fatal(err)
-		}
-		resp, err := http.Get(s.addBytes("a.mp3", []byte("sound"), "audio/mpeg"))
-		if err != nil {
-			t.Fatal(err)
-		}
-		resp.Body.Close()
-		s.close()
-		if got := resp.Header.Get("transferMode.dlna.org"); got != want {
-			t.Errorf("DLNA %v: transferMode %q", dlna, got)
+		if s.wasSent(link) != want || s.brokeOff(link) == want {
+			t.Errorf("%s: sent %v, broke off %v", path.Base(link), s.wasSent(link), s.brokeOff(link))
 		}
 	}
 }
@@ -890,8 +950,8 @@ func TestLinksWithoutALength(t *testing.T) {
 
 func TestAStreamWithoutALengthBreaksOff(t *testing.T) {
 	up := radioServer(t)
-	for _, header := range []http.Header{nil, {"X": {"dlna"}}} {
-		s, err := newServer("127.0.0.1:0", "", header)
+	for _, dlna := range []func(string) string{nil, (&renderer{}).features} {
+		s, err := newServer("127.0.0.1:0", "", dlna)
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -902,7 +962,7 @@ func TestAStreamWithoutALengthBreaksOff(t *testing.T) {
 			resp.Body.Close()
 		}
 		s.close()
-		if !s.brokeOff(link) || header == nil && err == nil {
+		if !s.brokeOff(link) || dlna == nil && err == nil {
 			t.Errorf("ended with %v, broke off: %v", err, s.brokeOff(link))
 		}
 	}

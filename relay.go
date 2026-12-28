@@ -439,7 +439,6 @@ func (s *server) relay(name, link, contentType string, o *origin) string {
 			}
 		}
 		contentType := cmp.Or(contentType, imageType(link, resp.Header))
-		hd.Set("Content-Type", contentType)
 		if contentType == "" {
 			debugf("relay %s: not an image", name)
 			http.Error(w, "not an image", http.StatusBadGateway)
@@ -447,7 +446,8 @@ func (s *server) relay(name, link, contentType string, o *origin) string {
 		}
 		switch resp.StatusCode {
 		case http.StatusOK, http.StatusPartialContent, http.StatusRequestedRangeNotSatisfiable:
-			if resp.ContentLength < 0 && s.header != nil {
+			s.describe(w, contentType)
+			if resp.ContentLength < 0 && s.dlna != nil {
 				hd.Set("Transfer-Encoding", "identity") // many TVs can't read chunks
 			}
 			w.WriteHeader(resp.StatusCode)

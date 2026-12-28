@@ -1,13 +1,13 @@
 package main
 
 import (
+	"cmp"
 	"context"
 	"errors"
 	"fmt"
 	"log"
 	"math"
 	"net"
-	"net/http"
 	"os"
 	"path"
 	"regexp"
@@ -75,16 +75,21 @@ func (r *refusedMirror) SetVolume(float64)  {}
 
 // newServer starts the file server for the device.
 func (m *mediaSession) newServer(ip string) (*server, error) {
-	var header http.Header
+	var dlna func(contentType string) string
 	if m.dev.upnp != nil {
-		header = http.Header{"transferMode.dlna.org": {"Streaming"}, "contentFeatures.dlna.org": {dlnaFeatures}}
+		dlna = func(contentType string) string {
+			m.mu.Lock()
+			r := cmp.Or(m.renderer, &renderer{})
+			m.mu.Unlock()
+			return r.features(contentType)
+		}
 	}
 	if m.opts.Port == 0 {
-		if srv, err := newServer(net.JoinHostPort(ip, strconv.Itoa(filePort)), m.dev.Host, header); err == nil {
+		if srv, err := newServer(net.JoinHostPort(ip, strconv.Itoa(filePort)), m.dev.Host, dlna); err == nil {
 			return srv, nil
 		}
 	}
-	return newServer(net.JoinHostPort(ip, strconv.Itoa(m.opts.Port)), m.dev.Host, header)
+	return newServer(net.JoinHostPort(ip, strconv.Itoa(m.opts.Port)), m.dev.Host, dlna)
 }
 
 // renderer controls one device.

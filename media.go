@@ -8,7 +8,6 @@ import (
 	"encoding/json"
 	"fmt"
 	"log"
-	"maps"
 	"net"
 	"net/http"
 	"os"
@@ -223,10 +222,10 @@ type server struct {
 	prefix  string
 	mu      sync.Mutex
 	routes  map[string]http.HandlerFunc
-	header  http.Header     // sent with everything
-	broken  map[string]bool // names whose last answer broke off or failed
-	relays  chan struct{}   // one for each request to the server of a link
-	wait    time.Duration   // for the answer of such a server
+	dlna    func(contentType string) string // what DLNA has to say about a type, nil for a Chromecast
+	broken  map[string]bool                 // names whose last answer broke off or failed
+	relays  chan struct{}                   // one for each request to the server of a link
+	wait    time.Duration                   // for the answer of such a server
 	stop    context.CancelFunc
 	sent    map[string]bool // names that were sent to their end
 }
@@ -259,7 +258,7 @@ func (s *server) forgetSent(link string) {
 	delete(s.sent, path.Base(link))
 }
 
-func newServer(addr, tvIP string, header http.Header) (*server, error) {
+func newServer(addr, tvIP string, dlna func(contentType string) string) (*server, error) {
 	ln, err := net.Listen("tcp", addr)
 	if err != nil {
 		return nil, err
@@ -268,7 +267,7 @@ func newServer(addr, tvIP string, header http.Header) (*server, error) {
 	rand.Read(b)
 	ctx, stop := context.WithCancel(context.Background())
 	s := &server{ln: ln, prefix: "/" + hex.EncodeToString(b) + "/", routes: map[string]http.HandlerFunc{}, broken: map[string]bool{},
-		sent: map[string]bool{}, header: header, relays: make(chan struct{}, maxRelays), wait: answerTime, stop: stop}
+		sent: map[string]bool{}, dlna: dlna, relays: make(chan struct{}, maxRelays), wait: answerTime, stop: stop}
 	// No limit on an answer: a device that pauses stops reading.
 	s.http = &http.Server{Handler: s, ReadHeaderTimeout: serverHeaderTime, IdleTimeout: 2 * time.Minute, ErrorLog: log.New(serverLog{}, "", 0),
 		BaseContext: func(net.Listener) context.Context { return ctx }}
@@ -333,18 +332,34 @@ func (s *server) url(name string) string {
 	return "http://" + s.ln.Addr().String() + s.prefix + name
 }
 
+// describe sets the headers that depend on the type of an answer. DLNA wants
+// photos and covers sent another way than what is played.
+func (s *server) describe(w http.ResponseWriter, contentType string) {
+	hd := w.Header()
+	hd.Set("Content-Type", contentType)
+	if s.dlna == nil {
+		return
+	}
+	mode := "Streaming"
+	if strings.HasPrefix(contentType, "image/") {
+		mode = "Interactive"
+	}
+	hd["transferMode.dlna.org"], hd["contentFeatures.dlna.org"] = []string{mode}, []string{s.dlna(contentType)}
+}
+
 func (s *server) add(name, file, contentType string) string {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	s.routes[s.prefix+name] = func(w http.ResponseWriter, r *http.Request) {
 		f, err := os.Open(file)
+		s.note(name, err != nil)
 		if err != nil {
 			http.Error(w, "gone", http.StatusNotFound)
 			return
 		}
 		defer f.Close()
 		st, _ := f.Stat()
-		w.Header().Set("Content-Type", contentType)
+		s.describe(w, contentType)
 		http.ServeContent(w, r, name, st.ModTime(), f)
 	}
 	return s.url(name)
@@ -355,7 +370,7 @@ func (s *server) addBytes(name string, data []byte, contentType string) string {
 	defer s.mu.Unlock()
 	mod := time.Now()
 	s.routes[s.prefix+name] = func(w http.ResponseWriter, r *http.Request) {
-		w.Header().Set("Content-Type", contentType)
+		s.describe(w, contentType)
 		http.ServeContent(w, r, name, mod, bytes.NewReader(data))
 	}
 	return s.url(name)
@@ -378,7 +393,6 @@ func (s *server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	// The receiver is a web page on another origin: text tracks, and media
 	// played through its Shaka-based player, are fetched with CORS.
 	hd := w.Header()
-	maps.Copy(hd, s.header)
 	hd.Set("Access-Control-Allow-Origin", "*")
 	hd.Set("Access-Control-Allow-Headers", "Range, Content-Type")
 	hd.Set("Access-Control-Expose-Headers", "Content-Length, Content-Range, Accept-Ranges")
@@ -390,7 +404,9 @@ func (s *server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		h(w, r)
 		if r.Method == http.MethodGet && r.Context().Err() == nil {
 			s.mu.Lock()
-			s.sent[path.Base(r.URL.Path)] = true
+			if name := path.Base(r.URL.Path); !s.broken[name] {
+				s.sent[name] = true
+			}
 			s.mu.Unlock()
 		}
 	default:
