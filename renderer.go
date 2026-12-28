@@ -729,6 +729,7 @@ func (l *rendererLoop) poll() {
 	if !l.answered(err) {
 		return
 	}
+	m.orders.again()
 	if l.polls++; l.polls%5 == 0 {
 		l.pollVolume()
 	}
@@ -935,7 +936,7 @@ func (l *rendererLoop) setNext() {
 	}
 }
 
-func (l *rendererLoop) seek(to float64) {
+func (l *rendererLoop) seek(to float64) error {
 	m := l.m
 	m.mu.Lock()
 	if m.st.Duration > 0 {
@@ -943,13 +944,14 @@ func (l *rendererLoop) seek(to float64) {
 	}
 	m.mu.Unlock()
 	to = math.Floor(max(to, 0))
-	if l.do("Seek", "Unit", "REL_TIME", "Target", upnpClock(to)) != nil {
-		return
+	if err := l.do("Seek", "Unit", "REL_TIME", "Target", upnpClock(to)); err != nil {
+		return err
 	}
 	m.mu.Lock()
 	m.st.CurrentTime, m.st.at = to, time.Now()
 	m.mu.Unlock()
 	l.settled = time.Now().Add(settleTime)
+	return nil
 }
 
 // step goes delta items on, as far as there are any.
@@ -1034,7 +1036,10 @@ func (l *rendererLoop) command(c command) {
 			if !pause {
 				args, state = []string{"Play", "Speed", "1"}, "PLAYING"
 			}
-			if l.do(args[0], args[1:]...) != nil {
+			if err := l.do(args[0], args[1:]...); err != nil {
+				if !refused(err) {
+					m.orders.miss(c)
+				}
 				return
 			}
 			m.mu.Lock()
@@ -1048,7 +1053,9 @@ func (l *rendererLoop) command(c command) {
 		l.changed()
 	case "seek":
 		if l.playing != nil && !photo {
-			l.seek(c.Position)
+			if err := l.seek(c.Position); err != nil && !refused(err) {
+				m.orders.miss(c)
+			}
 			l.changed()
 		}
 	}

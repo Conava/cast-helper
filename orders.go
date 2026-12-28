@@ -6,44 +6,95 @@ import (
 )
 
 // orders are the commands waiting for a device that takes seconds to follow
-// each. Adding one never waits, and what a later one makes pointless is
-// dropped: at most one of each kind waits.
+// each. Adding one never waits, and what a later one makes pointless is dropped.
 type orders struct {
 	mu      sync.Mutex
 	waiting []command
+	missed  []command     // didn't reach the device
 	added   chan struct{} // has a value while something waits
 }
 
 func newOrders() *orders { return &orders{added: make(chan struct{}, 1)} }
 
-func (o *orders) add(c command) {
+var (
+	forOneItem = []string{"pause", "resume", "seek"} // mean the item that plays at that point
+	forTheShow = []string{"step", "jump", "edit"}    // can change which one that is
+)
+
+func ofKind(kinds []string) func(command) bool {
+	return func(c command) bool { return slices.Contains(kinds, c.Cmd) }
+}
+
+// add puts a command in line for a queue of so many items.
+func (o *orders) add(c command, items int) {
 	o.mu.Lock()
 	defer o.mu.Unlock()
 	if c.Cmd == "next" || c.Cmd == "previous" {
 		c.Cmd, c.Index = "step", map[string]int{"next": 1, "previous": -1}[c.Cmd]
 	}
+	from := 0 // only commands from here on can be replaced
 	replaces := []string{c.Cmd}
 	switch c.Cmd {
 	case "pause", "resume":
 		replaces = []string{"pause", "resume"}
-	case "jump", "edit": // both name the item to play
-		replaces = []string{"step", "jump", "edit"}
-		if c.Cmd == "jump" {
-			replaces = []string{"step", "jump"} // of the edited queue
+	case "step": // whether it goes past the end depends on the repeat setting
+		from = o.after(ofKind([]string{"repeat", "jump", "edit"}))
+	case "repeat":
+		from = o.after(ofKind(forTheShow))
+	case "jump":
+		for _, w := range o.waiting {
+			if w.Cmd == "edit" {
+				items = len(w.sources)
+			}
+		}
+		replaces = []string{"step", "jump"} // of the edited queue
+		if c.Index < 0 || c.Index >= items {
+			replaces = nil // it may do nothing
+		}
+	case "edit":
+		if len(c.sources) == 0 {
+			return
+		}
+		replaces = forTheShow
+	}
+	kept, rest := o.waiting[:from:from], o.waiting[from:]
+	dropped := false
+	for _, w := range rest {
+		switch {
+		case slices.Contains(replaces, w.Cmd):
+			dropped = true
+			if c.Cmd == "step" {
+				c.Index += w.Index
+			}
+		case dropped && ofKind(forTheShow)(c) && ofKind(forOneItem)(w): // of an item that isn't shown any more
+		default:
+			kept = append(kept, w)
 		}
 	}
-	for _, w := range o.waiting {
-		if c.Cmd == "step" && w.Cmd == "step" {
-			c.Index += w.Index
-		}
-	}
-	o.waiting = slices.DeleteFunc(o.waiting, func(w command) bool { return slices.Contains(replaces, w.Cmd) })
 	if c.Cmd != "step" || c.Index != 0 {
-		o.waiting = append(o.waiting, c)
+		kept = append(kept, c)
 	}
-	select {
-	case o.added <- struct{}{}:
-	default:
+	o.waiting = kept
+	o.missed = slices.DeleteFunc(o.missed, func(w command) bool { return ofKind(forTheShow)(c) || slices.Contains(replaces, w.Cmd) })
+	o.wake()
+}
+
+// after is the place behind the last waiting command that ok picks.
+func (o *orders) after(ok func(command) bool) int {
+	for i := len(o.waiting) - 1; i >= 0; i-- {
+		if ok(o.waiting[i]) {
+			return i + 1
+		}
+	}
+	return 0
+}
+
+func (o *orders) wake() {
+	if len(o.waiting) > 0 {
+		select {
+		case o.added <- struct{}{}:
+		default:
+		}
 	}
 }
 
@@ -55,11 +106,28 @@ func (o *orders) take() (c command, ok bool) {
 	}
 	c = o.waiting[0]
 	o.waiting = slices.Delete(o.waiting, 0, 1)
-	if len(o.waiting) > 0 {
-		select {
-		case o.added <- struct{}{}:
-		default:
-		}
-	}
+	o.wake()
 	return c, true
+}
+
+// miss keeps a pause, resume or seek the device didn't get, unless a later
+// command has made it pointless.
+func (o *orders) miss(c command) {
+	o.mu.Lock()
+	defer o.mu.Unlock()
+	same := []string{c.Cmd}
+	if c.Cmd != "seek" {
+		same = []string{"pause", "resume"}
+	}
+	if !slices.ContainsFunc(o.waiting, ofKind(append(same, forTheShow...))) {
+		o.missed = append(slices.DeleteFunc(o.missed, ofKind(same)), c)
+	}
+}
+
+// again puts what the device didn't get back in line, now that it answers.
+func (o *orders) again() {
+	o.mu.Lock()
+	defer o.mu.Unlock()
+	o.waiting, o.missed = append(o.missed, o.waiting...), nil
+	o.wake()
 }

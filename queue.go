@@ -288,7 +288,10 @@ func (m *mediaSession) SetVolume(level float64) {
 // control hands a command to the run loop, which owns the queue.
 func (m *mediaSession) control(c command) {
 	if m.dev.upnp != nil {
-		m.orders.add(c)
+		m.mu.Lock()
+		items := len(m.items)
+		m.mu.Unlock()
+		m.orders.add(c, items)
 		return
 	}
 	select {

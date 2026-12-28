@@ -332,7 +332,7 @@ func TestWaitingCommandsAreMerged(t *testing.T) {
 		"steps that cancel out":             {"next previous", ""},
 		"only the last seek":                {"seek1 seek2 seek3", "seek3"},
 		"only the last of pause and play":   {"pause resume pause", "pause"},
-		"a pause before a step stays first": {"next pause next", "pause step+2"},
+		"a pause before a step stays first": {"pause next next", "pause step+2"},
 		"a jump replaces steps":             {"next next jump5 next", "jump5 step+1"},
 		"an edit replaces what it names":    {"next jump5 edit1 next edit2", "edit2"},
 		"others stay in order":              {"repeat1 seek4 slideshow2", "repeat1 seek4 slideshow2"},
@@ -341,7 +341,7 @@ func TestWaitingCommandsAreMerged(t *testing.T) {
 		for _, in := range strings.Fields(c.in) {
 			name := strings.TrimRight(in, "0123456789")
 			n, _ := strconv.Atoi(in[len(name):])
-			o.add(command{Cmd: name, Index: n, Position: float64(n)})
+			o.add(command{Cmd: name, Index: n, Position: float64(n), sources: asSources("/a")}, 9)
 		}
 		var got []string
 		for cmd, ok := o.take(); ok; cmd, ok = o.take() {
