@@ -121,7 +121,8 @@ func TestTheTestsDeleteOnlyTheirOwnRegistry(t *testing.T) {
 				// The shell knows the process number before the tests start.
 				script := `pid=$$; for entry in "$@"; do export "$(eval "echo \"$entry\"")"; done; exec "$self" -test.run "$run"`
 				cmd := exec.Command("sh", append([]string{"-c", script, "sh"}, given...)...)
-				cmd.Env = append(withoutRegistry(os.Environ()), "TMPDIR="+tmp, "victim="+victim, "tmp="+tmp, "self="+self, "run="+run)
+				cmd.Env = append(withoutRegistry(os.Environ()), "TMPDIR="+tmp, "victim="+victim, "tmp="+tmp, "self="+self, "run="+run,
+					"GORACE=atexit_sleep_ms=0") // else each one waits a second at its end for races
 				cmd.Dir = dir
 				if out, err := cmd.CombinedOutput(); err != nil {
 					t.Fatalf("%v: %s", err, out)
