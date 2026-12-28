@@ -1,14 +1,11 @@
 package main
 
 import (
-	"cmp"
 	"context"
 	"errors"
 	"fmt"
 	"log"
 	"math"
-	"net"
-	"os"
 	"path"
 	"regexp"
 	"slices"
@@ -31,7 +28,6 @@ import (
 // whether it is sent again.
 
 const (
-	filePort     = 47830 // tried first when the client names no port, so a firewall can let it in
 	dlnaFeatures = "DLNA.ORG_OP=01;DLNA.ORG_CI=0;DLNA.ORG_FLAGS=01700000000000000000000000000000"
 	// A song counts as played out when it stops this close to its end.
 	endSlack    = 3.0
@@ -70,25 +66,6 @@ func (r *refusedMirror) run() (string, error) {
 func (r *refusedMirror) Stop()              {}
 func (r *refusedMirror) Wait(time.Duration) {}
 func (r *refusedMirror) SetVolume(float64)  {}
-
-// newServer starts the file server for the device.
-func (m *mediaSession) newServer(ip string) (*server, error) {
-	var dlna func(contentType string) string
-	if m.dev.upnp != nil {
-		dlna = func(contentType string) string {
-			m.mu.Lock()
-			r := cmp.Or(m.renderer, &renderer{})
-			m.mu.Unlock()
-			return r.features(contentType)
-		}
-	}
-	if m.opts.Port == 0 {
-		if srv, err := newServer(net.JoinHostPort(ip, strconv.Itoa(filePort)), m.dev.Host, dlna); err == nil {
-			return srv, nil
-		}
-	}
-	return newServer(net.JoinHostPort(ip, strconv.Itoa(m.opts.Port)), m.dev.Host, dlna)
-}
 
 // renderer controls one device.
 type renderer struct {
@@ -320,81 +297,6 @@ func (m *mediaSession) keepVolume() {
 			m.mu.Unlock()
 			m.h.emitState()
 		}
-	}
-}
-
-// prepareRelay makes a link ready: the device gets it from the file server.
-func (m *mediaSession) prepareRelay(ctx context.Context, it *queueItem) error {
-	l, err := askLink(ctx, it.source, &it.origin)
-	if err != nil {
-		it.code = "loadFailed"
-		return err
-	}
-	ct, err := m.relayedType(it.source, l)
-	if err != nil {
-		it.code = "loadFailed"
-		if err == errAddressList {
-			it.code = "unsupportedLink"
-		}
-		return err
-	}
-	name, ok := m.renderer.accepts(ct)
-	ok = ok && it.refused == nil
-	media := mediaInfo{contentType: name, title: it.title}
-	switch {
-	case !ok && !isSong(ct):
-		return fmt.Errorf("%s doesn't play %s", m.dev.Name, ct)
-	case !ok && l.radio:
-		it.code = "unsupportedLink"
-		return fmt.Errorf("%s doesn't play %s, and a stream without an end can't be converted", m.dev.Name, ct)
-	case m.dev.upnp != nil && isSong(ct) && !l.radio && (!ok || l.size < 0 || m.tooFine(headSound(l.head))):
-		// Speakers need the length of a song, so it is only passed on without one
-		// when it may be a live stream.
-		maybeLive := ok && l.size < 0
-		file, err := m.download(ctx, it.source, &it.origin, maybeLive)
-		if maybeLive && (err == errTooSlow || err == errTooLarge) {
-			break
-		}
-		if err != nil {
-			it.code = "loadFailed"
-			return err
-		}
-		it.files = append(it.files, file)
-		out, name, err := m.fitRenderer(ctx, it, file, ct)
-		if err != nil {
-			return err
-		}
-		if out != file {
-			os.Remove(file)
-		}
-		media.contentType = name
-		media.url = m.server().add(fmt.Sprintf("%p%s", it, extByType(name)), out, name)
-	}
-	if media.url == "" {
-		media.url = m.server().relay(fmt.Sprintf("%p%s", it, extByType(name)), it.source, name, &it.origin)
-	}
-	m.describeSong(it, &media)
-	m.mu.Lock()
-	it.media = media
-	m.mu.Unlock()
-	return nil
-}
-
-// describeSong adds what the client said about an item, whose kind can be
-// unknown. Subtitles have no common way to a renderer.
-func (m *mediaSession) describeSong(it *queueItem, media *mediaInfo) {
-	media.subURL = ""
-	if media.artist == "" {
-		media.artist = it.artist
-	}
-	if media.album == "" {
-		media.album = it.album
-	}
-	if media.coverURL == "" {
-		media.coverURL = m.artURL(it)
-	}
-	if it.kind == "audio" || it.kind == "video" {
-		media.seconds = probeSound(it.source).seconds
 	}
 }
 
