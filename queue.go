@@ -641,7 +641,7 @@ func (m *mediaSession) run() (code string, err error) {
 				advance, failing = time.After(2*time.Second), true
 			}
 		default:
-			pending = it
+			pending, unreachable = it, nil // the device has nothing to fetch meanwhile
 		}
 		m.prepareAhead()
 		m.h.emitState()

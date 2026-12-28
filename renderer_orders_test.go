@@ -383,3 +383,36 @@ func TestAPhotoWhoseOrderIsntAnsweredIsShown(t *testing.T) {
 		t.Errorf("did %v", f.did())
 	}
 }
+
+func TestTheDeviceNeedsntFetchWhileTheNextItemIsPrepared(t *testing.T) {
+	setFor(t, &unreachableAfter, 200*time.Millisecond)
+	f := newFakeRenderer(t, "Study", false)
+	f.deaf = true
+	setFor(t, &loadTime, 50*time.Millisecond)
+	cast := castTo(t, f, queueOptions{}, 0, song(t, "a.mp3"), song(t, "b.mp3"))
+	cast.playing(t, 0)
+	release := cast.holdBack(1)
+	cast.control(command{Cmd: "next"})
+	cast.wait(t, "converting", func(st map[string]any) bool { return st["phase"] == "converting" })
+	time.Sleep(2 * unreachableAfter)
+	select {
+	case <-cast.ended:
+		t.Fatalf("ended with %q", cast.code)
+	default:
+	}
+	release()
+	if code := cast.waitEnd(t); code != "serverUnreachable" {
+		t.Errorf("ended with %q", code)
+	}
+}
+
+// Skipping from photo to photo doesn't start the wait over.
+func TestASlideshowOnADeviceThatCantReachThisComputer(t *testing.T) {
+	setFor(t, &unreachableAfter, 1500*time.Millisecond)
+	f := newFakeTVRenderer(t)
+	f.deaf = true
+	cast := castTo(t, f, queueOptions{Interval: 1, Repeat: "show"}, 0, photo(t, "a.jpg"), photo(t, "b.jpg"))
+	if code := cast.waitEnd(t); code != "serverUnreachable" {
+		t.Errorf("ended with %q", code)
+	}
+}

@@ -754,7 +754,7 @@ func (l *rendererLoop) show(i int) {
 		}
 		l.failed(code, err)
 	default:
-		l.pending = it
+		l.pending, l.unreachable = it, nil // the device has nothing to fetch meanwhile
 	}
 	l.prune()
 	m.prepareAhead()

@@ -229,6 +229,33 @@ func TestTheStateOfAnItemThatIsPrepared(t *testing.T) {
 	c.waitLoads(t, 2)
 }
 
+func TestTheDeviceNeedsntFetchWhileTheNextVideoIsPrepared(t *testing.T) {
+	isolate(t)
+	setFor(t, &unreachableAfter, 1200*time.Millisecond)
+	c := startCast(t, queueOptions{}, 0, linkA, mediaFile(t, "a.mp4"), mediaFile(t, "b.mp4"))
+	c.playing(t)
+	c.wait(t, "file", func() bool { return c.status()["queue"].([]map[string]any)[1]["status"] == "ready" })
+	c.control(command{Cmd: "next"}) // the fake TV fetches nothing
+	c.waitLoads(t, 2)
+	release := c.holdBack(2)
+	c.control(command{Cmd: "next"})
+	c.converting(t, 2)
+	time.Sleep(unreachableAfter + 300*time.Millisecond)
+	select {
+	case <-c.ended:
+		t.Fatalf("ended with %q", c.code)
+	default:
+	}
+	release()
+	select {
+	case <-c.ended:
+	case <-time.After(30 * time.Second):
+	}
+	if c.code != "serverUnreachable" {
+		t.Errorf("ended with %q", c.code)
+	}
+}
+
 func TestMovingAYouTubeVideoAgain(t *testing.T) {
 	isolate(t)
 	videos := stubYouTube(t)
