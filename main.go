@@ -17,6 +17,8 @@ import (
 	"fmt"
 	"io"
 	"log"
+	"maps"
+	"math"
 	"net"
 	"os"
 	"os/signal"
@@ -203,9 +205,9 @@ type helper struct {
 	lookups      int            // starts waiting for their device
 	lookupSteps  int            // how often each looks for it, 200 ms apart
 	sess         activeSession
-	owner        owner         // the client that started sess
-	running      *runningCast  // the only one that may use a device, a port or doubletake
-	last         activeSession // the newest that ran, which can still have files to remove
+	owner        owner                  // the client that started sess
+	running      *runningCast           // the only one that may use a device, a port or doubletake
+	cleaning     map[activeSession]bool // casts that ran and can still have files to remove
 	quitting     bool
 	turn         int // counts starts, moves and stops, so that a move that waited sees a later one
 }
@@ -218,7 +220,7 @@ type owner struct {
 }
 
 func newHelper() *helper {
-	return &helper{clients: map[*client]bool{}, devices: map[string]device{}, lookupSteps: 30, idle: make(chan struct{}, 1)}
+	return &helper{clients: map[*client]bool{}, devices: map[string]device{}, cleaning: map[activeSession]bool{}, lookupSteps: 30, idle: make(chan struct{}, 1)}
 }
 
 func main() {
@@ -742,11 +744,16 @@ func (h *helper) begin(p *pendingSession, from *client) {
 			m.control(c)
 		}
 	}
-	h.sess, h.running, h.last = s, &runningCast{s, h.owner, make(chan struct{})}, s
+	h.sess, h.running = s, &runningCast{s, h.owner, make(chan struct{})}
+	h.cleaning[s] = true
 	h.mu.Unlock()
 	h.emitState()
 	code, err := s.run()
 	h.endSession(s, code, err)
+	s.Wait(math.MaxInt64) // for as long as a slow disk takes
+	h.mu.Lock()
+	delete(h.cleaning, s)
+	h.mu.Unlock()
 }
 
 func (h *helper) endSession(s activeSession, code string, err error) {
@@ -875,10 +882,11 @@ func (h *helper) shutdown() {
 	h.mu.Unlock()
 	h.stop()
 	h.mu.Lock()
-	last := h.last
+	cleaning := slices.Collect(maps.Keys(h.cleaning))
 	h.mu.Unlock()
-	if last != nil {
-		last.Wait(stopWait)
+	end := time.Now().Add(stopWait)
+	for _, s := range cleaning {
+		s.Wait(time.Until(end))
 	}
 }
 

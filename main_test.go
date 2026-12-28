@@ -930,6 +930,57 @@ func TestAMoveTakesWhatIsHeldForAnItem(t *testing.T) {
 	}
 }
 
+// slowDisk is a cast whose files can only be removed later.
+type slowDisk struct {
+	activeSession
+	free chan struct{}
+}
+
+func (s *slowDisk) run() (string, error) { return "", nil }
+func (s *slowDisk) Wait(d time.Duration) {
+	select {
+	case <-s.free:
+	case <-time.After(d):
+	}
+}
+
+func TestQuittingWaitsForTheFilesOfEveryCast(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		h := newHelper()
+		h.stopDiscover, h.listShown = func() {}, true
+		h.setFound(t.Context(), "mdns", []device{{ID: "tv"}}, nil)
+		var casts []*slowDisk
+		for range 2 {
+			s := &slowDisk{&refusedMirror{device{ID: "tv"}}, make(chan struct{})}
+			casts = append(casts, s)
+			h.start("tv", &client{w: io.Discard}, func(device) activeSession { return s })
+			synctest.Wait()
+		}
+		close(casts[1].free)
+		quit := make(chan struct{})
+		go func() { h.shutdown(); close(quit) }()
+		synctest.Wait()
+		select {
+		case <-quit:
+			t.Error("left the files of the older cast")
+		default:
+		}
+		close(casts[0].free)
+		<-quit
+
+		// Not for longer than for one.
+		h.mu.Lock()
+		for range 2 {
+			h.cleaning[&slowDisk{&refusedMirror{}, make(chan struct{})}] = true
+		}
+		h.mu.Unlock()
+		began := time.Now()
+		if h.shutdown(); time.Since(began) != stopWait {
+			t.Errorf("took %v", time.Since(began))
+		}
+	})
+}
+
 // A move can bring more than the limit already.
 func TestAWaitingCastDoesntKeepCommandsWithoutEnd(t *testing.T) {
 	p := &pendingSession{early: make([]command, maxEarly+1)}
