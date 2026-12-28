@@ -327,6 +327,34 @@ func TestADeviceThatIsLockedForAMoment(t *testing.T) {
 	}
 }
 
+// A song can have broken off the last time it was played.
+func TestALinkThatBrokeOffBefore(t *testing.T) {
+	f := newFakeRenderer(t, "Study", false)
+	cast := castTo(t, f, queueOptions{}, 0, song(t, "a.mp3"), song(t, "b.mp3"))
+	cast.playing(t, 0)
+	cast.prepared(t, 1)
+	cast.mu.Lock()
+	b := cast.items[1].media.url
+	cast.mu.Unlock()
+	cast.server().note(strings.TrimPrefix(b, cast.server().url("")), true)
+	asked := 0
+	f.set(func() {
+		f.deaf = true // it takes a while until it fetches the song again
+		f.after = func(action string) {
+			switch {
+			case action == "Play":
+				f.state = "STOPPED"
+			case action == "GetTransportInfo" && count(f.calls, "Play") == 2:
+				if asked++; asked == 15 { // longer than settleTime
+					f.state = "PLAYING"
+				}
+			}
+		}
+	})
+	cast.control(command{Cmd: "next"})
+	cast.startsOrFails(t, 1)
+}
+
 func TestAStreamAfterASongHasNoLength(t *testing.T) {
 	f := newFakeRenderer(t, "Study", false)
 	cast := castTo(t, f, queueOptions{}, 0, song(t, "a.mp3"), song(t, "b.mp3"))

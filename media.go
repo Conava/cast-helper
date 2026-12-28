@@ -272,11 +272,12 @@ func (s *server) addSent(name string, h http.Header) {
 	}
 }
 
-// forgetSent is for something the device plays again.
-func (s *server) forgetSent(link string) {
+// forget is for something the device plays again.
+func (s *server) forget(link string) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	delete(s.sent, path.Base(link))
+	delete(s.broken, path.Base(link))
 }
 
 func newServer(addr, tvIP string, dlna func(contentType string) string) (*server, error) {

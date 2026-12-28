@@ -844,7 +844,7 @@ func (l *rendererLoop) load(it *queueItem) {
 	}
 	l.take(g, at)
 	l.touched = true
-	m.srv.forgetSent(g.media.url)
+	m.srv.forget(g.media.url)
 	l.order(true)
 	l.prune() // of what played until now
 	m.player.update(m)

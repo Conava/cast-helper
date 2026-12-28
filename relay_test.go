@@ -1172,7 +1172,7 @@ func TestOnlyAWholeFileCountsAsSent(t *testing.T) {
 		{"0-499 500-", true}, {"-128 0-1 0-", true}, {"-128 0-871", true}, {"all 0-1", true}, {"5000- 0-499 500-999", true},
 	} {
 		for kind, link := range map[string]string{"file": s.add("a.mp3", file, "audio/mpeg"), "bytes": s.addBytes("b.mp3", []byte(body), "audio/mpeg"), "link": s.relay("c.mp3", up.URL, "audio/mpeg", &origin{})} {
-			s.forgetSent(link)
+			s.forget(link)
 			if get(link, strings.Fields(c.parts)...); s.wasSent(link) != c.want {
 				t.Errorf("%s, %s: sent %v", kind, c.parts, !c.want)
 			}
@@ -1180,7 +1180,7 @@ func TestOnlyAWholeFileCountsAsSent(t *testing.T) {
 	}
 	again := s.add("again.mp3", file, "audio/mpeg")
 	get(again, "0-499")
-	s.forgetSent(again)
+	s.forget(again)
 	if get(again, "500-"); s.wasSent(again) {
 		t.Error("half of it counts from before it is played again")
 	}
