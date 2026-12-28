@@ -432,13 +432,15 @@ func TestLinksReachARendererThroughTheHelper(t *testing.T) {
 	}))
 	t.Cleanup(srv.Close)
 	old := relayClient
-	relayClient = srv.Client()
+	transport := old.Transport.(*http.Transport).Clone()
+	transport.TLSClientConfig = srv.Client().Transport.(*http.Transport).TLSClientConfig
+	relayClient = &http.Client{Transport: transport, CheckRedirect: old.CheckRedirect}
 	t.Cleanup(func() { relayClient = old })
 
 	f := newFakeRenderer(t, "Study", false)
-	link := srv.URL + "/rest/stream?id=1&t=" + secret
-	cast := castTo(t, f, queueOptions{}, 0, queueSource{Source: link, Title: "Streamed", Art: srv.URL + "/cover?t=" + secret},
-		queueSource{Source: "http://127.0.0.1:1/off?t=" + secret, Title: "Off"})
+	link := srv.URL + "/rest/stream/" + secret + "?id=1&t=" + secret
+	cast := castTo(t, f, queueOptions{}, 0, queueSource{Source: link, Art: srv.URL + "/cover?t=" + secret},
+		queueSource{Source: "http://127.0.0.1:1/off/" + secret})
 	cast.playing(t, 0)
 	cast.wait(t, "fetch", func(map[string]any) bool { f.mu.Lock(); defer f.mu.Unlock(); return len(f.fetched) == 1 })
 	f.set(func() {
