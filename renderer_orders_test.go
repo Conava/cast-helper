@@ -324,6 +324,50 @@ func TestADeviceThatIsLockedForAMoment(t *testing.T) {
 	}
 }
 
+func TestAnotherAppAfterTheLastItemFailed(t *testing.T) {
+	f := newFakeRenderer(t, "Study", false)
+	cast := castTo(t, f, queueOptions{}, 0, song(t, "a.mp3"), song(t, "b.mp3"))
+	cast.playing(t, 0)
+	cast.prepared(t, 1)
+	f.set(func() { f.refuses["SetAVTransportURI"] = "714" })
+	cast.control(command{Cmd: "next"})
+	cast.waitError(t, "loadFailed")
+	cast.state(t, "IDLE")
+	stops := count(f.did(), "Stop")
+	f.set(func() { f.uri, f.state = "http://192.168.1.50/theirs.mp3", "PLAYING" })
+	if code := cast.waitEnd(t); code != "receiverStopped" || count(f.did(), "Stop") != stops {
+		t.Errorf("ended with %q, device did %v", code, f.did())
+	}
+}
+
+func TestAnotherAppAfterALostStop(t *testing.T) {
+	f := newFakeRenderer(t, "Study", false)
+	cast := castTo(t, f, queueOptions{}, 0, song(t, "a.mp3"), song(t, "b.mp3"))
+	cast.playing(t, 0)
+	cast.prepared(t, 1)
+	f.set(func() {
+		f.hang["Stop"] = 1 << 30
+		f.loads = func(string) string {
+			f.uri, f.state = "http://192.168.1.50/theirs.mp3", "PLAYING"
+			return "714"
+		}
+	})
+	cast.control(command{Cmd: "next"})
+	if code := cast.waitEnd(t); code != "receiverStopped" {
+		t.Errorf("ended with %q, device did %v", code, f.did())
+	}
+}
+
+func TestTheScreenStaysOnPastABadPhoto(t *testing.T) {
+	f := newFakeTVRenderer(t)
+	cast := castTo(t, f, queueOptions{Interval: 1}, 0, photo(t, "a.jpg"), photo(t, "b.png"), photo(t, "c.jpg"))
+	cast.playing(t, 0)
+	cast.playing(t, 2)
+	if n := count(f.did(), "Stop"); n > 0 {
+		t.Errorf("the screen went dark: %v", f.did())
+	}
+}
+
 func TestAPhotoWhoseOrderIsntAnsweredIsShown(t *testing.T) {
 	setFor(t, &orderTimeout, 100*time.Millisecond)
 	f := newFakeTVRenderer(t)

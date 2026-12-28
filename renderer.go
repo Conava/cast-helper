@@ -774,7 +774,7 @@ func (l *rendererLoop) prune() {
 func (l *rendererLoop) failed(code string, err error) {
 	m := l.m
 	l.failures++
-	if l.touched {
+	if l.touched && !l.photo { // without a photo the screen would only go dark
 		l.stop() // the item before can still play
 	}
 	l.playing, l.next = nil, nil
@@ -838,7 +838,7 @@ func (l *rendererLoop) load(it *queueItem) {
 	m.mu.Unlock()
 	// Some go on with the old song when they get a new one while they play or
 	// are paused. Between photos the screen would only go dark.
-	if !g.photo || l.playing == nil || !l.playing.photo {
+	if !g.photo || !l.photo {
 		l.stop()
 	}
 	l.take(g, at)
@@ -1152,7 +1152,7 @@ func (l *rendererLoop) poll() {
 		l.confirmed, l.loud = true, false
 	}
 	switch {
-	case whose == foreign && (l.confirmed || l.started):
+	case whose == foreign && (l.confirmed || l.started || l.playing == nil && (l.played || !l.loud) && r.state == "PLAYING"):
 		l.takenOver()
 	case l.playing == nil && l.loud && whose != foreign:
 		l.stop()
