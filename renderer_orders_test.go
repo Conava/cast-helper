@@ -241,6 +241,29 @@ func TestAMissedPauseIsForItsSong(t *testing.T) {
 	}
 }
 
+// The device has got nothing of such a pause yet.
+func TestAMoveTakesAPauseForASongThatIsPrepared(t *testing.T) {
+	isolate(t)
+	from, to := newFakeRenderer(t, "Study", false), newFakeRenderer(t, "Kitchen", false)
+	h, c, _ := castClient(t, from.device())
+	h.setFound(t.Context(), "upnp", []device{from.device(), to.device()}, nil)
+	h.handle(command{Cmd: "queue", Device: "dlna:Study", Items: []commandItem{{Path: song(t, "a.mp3").Source}, {Path: song(t, "b.mp3").Source}}}, c)
+	eventually(t, "plays", func() bool { return from.playsAt(0) })
+	cast := &rendererCast{mediaSession: h.current().(*mediaSession)}
+	queue := func(i int) any { return cast.status()["queue"].([]map[string]any)[i]["status"] }
+	eventually(t, "second song", func() bool { return queue(1) == "ready" })
+	cast.holdBack(1)
+	h.handle(command{Cmd: "next"}, c)
+	eventually(t, "skip", func() bool { return cast.status()["index"] == 1 })
+	h.handle(command{Cmd: "pause"}, c)
+	eventually(t, "pause", func() bool { return cast.status()["paused"] == true })
+	h.handle(command{Cmd: "move", Device: "dlna:Kitchen"}, c)
+	eventually(t, "pause on the other device", func() bool {
+		st := h.current().status()
+		return st["device"] == "dlna:Kitchen" && st["index"] == 1 && st["playerState"] == "PAUSED" && to.has(func() bool { return to.state == "PAUSED_PLAYBACK" })
+	})
+}
+
 func TestAMissedSeekIsForItsSong(t *testing.T) {
 	f := newFakeRenderer(t, "Study", false)
 	cast := castTo(t, f, queueOptions{}, 0, song(t, "a.mp3"), song(t, "b.mp3"))

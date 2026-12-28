@@ -540,8 +540,7 @@ type rendererLoop struct {
 	next    *given  // what it was told to play after that by itself
 	started bool    // it was seen playing it
 	start   startup // until then
-	hold    bool    // pause what plays next as soon as it does
-	holds   int     // tries of that
+	holds   int     // tries to pause it as soon as it plays
 	loud    bool    // an order to stop it got lost
 	photo   bool    // what it was given last is one
 
@@ -853,7 +852,7 @@ func (l *rendererLoop) load(it *queueItem) {
 	m := l.m
 	m.mu.Lock()
 	g, at := give(it), m.startOf(it)
-	if !g.photo && !l.hold {
+	if !g.photo && !m.hold.Load() {
 		m.paused = false
 	}
 	m.mu.Unlock()
@@ -997,7 +996,7 @@ func (l *rendererLoop) begin() {
 	if !l.playing.photo {
 		return
 	}
-	l.hold = false
+	m.hold.Store(false)
 	m.mu.Lock()
 	m.phase, m.startItem = "casting", nil
 	m.st.PlayerState = photoState(m.paused)
@@ -1288,7 +1287,7 @@ func (l *rendererLoop) follow(r report) {
 		m.st.Duration = r.length
 	}
 	if r.state != "BUFFERING" {
-		m.paused = r.state == "PAUSED" || l.hold
+		m.paused = r.state == "PAUSED" || m.hold.Load()
 	}
 	// The device counts in whole seconds; its position only counts where it
 	// isn't what playing on from the last one gives.
@@ -1321,10 +1320,12 @@ func (l *rendererLoop) follow(r report) {
 		switch {
 		case moving:
 			changed = l.moveToStart() || changed
-		case l.hold:
+		case m.hold.Load():
 			l.holds++
 			l.pause(command{Cmd: "pause"})
-			l.hold = l.hold && l.holds < 5 // some refuse it right after the start
+			if l.holds == 5 { // some refuse it right after the start
+				m.hold.Store(false)
+			}
 			changed = true
 		}
 	}
@@ -1432,7 +1433,7 @@ func (l *rendererLoop) seek(to float64) error {
 
 // newItem drops what was meant for the item shown until now.
 func (l *rendererLoop) newItem() {
-	l.hold = false
+	l.m.hold.Store(false)
 	l.m.orders.forget(forOneItem...)
 }
 
@@ -1498,7 +1499,8 @@ func (l *rendererLoop) command(c command) {
 		m.h.emitState()
 	case "slideshow":
 		m.mu.Lock()
-		m.opts.Interval, m.paused, l.hold = c.Interval, false, false
+		m.opts.Interval, m.paused = c.Interval, false
+		m.hold.Store(false)
 		if l.playing != nil && l.playing.photo && l.pending == nil {
 			m.st.PlayerState = photoState(false)
 		}
@@ -1535,7 +1537,7 @@ func (l *rendererLoop) pause(c command) {
 		}
 	}
 	// What isn't there yet is paused as soon as it plays.
-	l.hold = pause && (l.pending != nil || l.playing == nil || song && !l.started)
+	m.hold.Store(pause && (l.pending != nil || l.playing == nil || song && !l.started))
 	m.mu.Lock()
 	m.paused = pause
 	switch {

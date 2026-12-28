@@ -71,9 +71,10 @@ type mediaSession struct {
 	loaded    *queueItem // what st is about: another item is shown while that is prepared, or failed
 	startItem *queueItem // begins at startAt, until the device has been told
 	startAt   float64
-	early     []request // for the current item, which the device hasn't loaded yet
-	orders    *orders   // commands for a DLNA renderer or Sonos speaker
-	renderer  *renderer // while playing on a DLNA renderer or Sonos speaker
+	early     []request   // for the current item, which the device hasn't loaded yet
+	hold      atomic.Bool // a renderer pauses what plays next as soon as it does
+	orders    *orders     // commands for a DLNA renderer or Sonos speaker
+	renderer  *renderer   // while playing on a DLNA renderer or Sonos speaker
 }
 
 type queueOptions struct {
@@ -345,6 +346,9 @@ func (m *mediaSession) expect(early []command) {
 func (m *mediaSession) unread() (left []command) {
 	m.mu.Lock()
 	cur := m.items[m.index]
+	if m.hold.Load() {
+		left = append(left, command{Cmd: "pause"})
+	}
 	for _, r := range m.early {
 		switch {
 		case r.it != cur:
