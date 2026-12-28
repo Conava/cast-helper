@@ -210,7 +210,7 @@ func byID(devices map[string]device, id string) (device, bool) {
 		return d, true
 	}
 	for _, d := range devices {
-		if d.twin == id {
+		if id != "" && d.twin == id {
 			return d, true
 		}
 	}

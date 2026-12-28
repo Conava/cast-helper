@@ -329,3 +329,19 @@ func TestMovingACastToATVWithBothHalves(t *testing.T) {
 		}
 	})
 }
+
+func TestADeviceNeedsAnID(t *testing.T) {
+	devices := map[string]device{"dlna:tv": rendererPart("tv", tvAddr)}
+	if d, ok := byID(devices, ""); ok {
+		t.Errorf("no id leads to %s", d.ID)
+	}
+	h, c, events, f, _, player := joinedFake(t)
+	h.lookupSteps = 1
+	h.finds(t, "mdns")
+	h.finds(t, "upnp", player)
+	h.handle(command{Cmd: "play", Path: song(t, "a.mp3").Source}, c)
+	events.has(t, `"code":"deviceNotFound"`)
+	if did := f.did(); len(did) > 0 {
+		t.Errorf("the device did %v", did)
+	}
+}
