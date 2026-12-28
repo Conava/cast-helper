@@ -328,16 +328,27 @@ func TestASongWithoutItsEncoder(t *testing.T) {
 // Decoders for AAC and a few others come with gst-libav.
 func TestASongWithoutItsDecoder(t *testing.T) {
 	if dir := os.Getenv("CAST_DECODER_DIR"); dir != "" {
-		m := newMediaSession(newHelper(), device{}, asSources("/a"), 0, queueOptions{})
-		out, _, err := m.convertSong(t.Context(), m.items[0], filepath.Join(dir, "song.m4a"))
-		var missing *missingError
-		if !errors.As(err, &missing) || missing.feature != "convert" || !slices.Equal(missing.missing, []string{"gst-libav"}) || sizeOf(out) > 0 {
-			t.Errorf("got %v", err)
+		sizeCheck, idleTime = 20*time.Millisecond, time.Second
+		for file, want := range map[string]string{"song.m4a": "[gst-libav]", "with-text.m4a": "[gst-libav]", "no-song.m4a": ""} {
+			m := newMediaSession(newHelper(), device{}, asSources("/a"), 0, queueOptions{})
+			ctx, cancel := context.WithTimeout(t.Context(), 30*time.Second)
+			out, _, err := m.convertSong(ctx, m.items[0], filepath.Join(dir, file))
+			cancel()
+			var missing *missingError
+			if named := errors.As(err, &missing); named != (want != "") || named && (missing.feature != "convert" || fmt.Sprint(missing.missing) != want) || err == nil || sizeOf(out) > 0 {
+				t.Errorf("%s: %v", file, err)
+			}
 		}
 		return
 	}
 	song := makeSong(t, "song.m4a", "audiotestsrc num-buffers=20 ! audioconvert ! avenc_aac ! aacparse ! mp4mux")
 	dir := filepath.Dir(song)
+	os.WriteFile(filepath.Join(dir, "no-song.m4a"), []byte("<SAMI><BODY></BODY></SAMI>"), 0o600)
+	os.WriteFile(filepath.Join(dir, "text.srt"), []byte("1\n00:00:00,000 --> 00:00:01,000\nline\n\n"), 0o600)
+	if err := runGst(t.Context(), "audiotestsrc num-buffers=200 ! audioconvert ! avenc_aac ! aacparse ! mp4mux name=mux ! filesink name=sink filesrc name=text ! subparse ! text/x-raw,format=utf8 ! mux.",
+		map[string]map[string]string{"sink": {"location": filepath.Join(dir, "with-text.m4a")}, "text": {"location": filepath.Join(dir, "text.srt")}}, nil); err != nil {
+		t.Fatal(err)
+	}
 	os.Mkdir(filepath.Join(dir, "plugins"), 0o700)
 	plugins, _ := filepath.Glob("/usr/lib*/gstreamer-1.0/*.so")
 	for _, p := range plugins {

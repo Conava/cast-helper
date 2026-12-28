@@ -45,7 +45,7 @@ var (
 	// A song without a stated length may be a stream without an end. After this
 	// time it counts as one, unless more has arrived than a live one sends.
 	unknownWait       = 30 * time.Second
-	liveBytes   int64 = 5 << 20
+	liveBytes   int64 = 8 << 20 // uncompressed CD sound comes to 5.3 million
 )
 
 const (
@@ -120,8 +120,8 @@ func (m *mediaSession) convertSong(ctx context.Context, it *queueItem, file stri
 	if err != nil {
 		return "", "", err
 	}
-	seconds := probeSound(file).seconds
-	f, name, err := m.renderer.pickFormat(seconds, freeSpace(dir))
+	probed := probeSound(file)
+	f, name, err := m.renderer.pickFormat(probed.seconds, freeSpace(dir))
 	if err != nil {
 		return "", "", fmt.Errorf("%s: %w", m.dev.Name, err)
 	}
@@ -138,7 +138,7 @@ func (m *mediaSession) convertSong(ctx context.Context, it *queueItem, file stri
 		return "", "", err
 	}
 	it.files = append(it.files, out)
-	limit := 2*cmp.Or(seconds, longSong)*f.rate + sizeSlack
+	limit := 2*cmp.Or(probed.seconds, longSong)*f.rate + sizeSlack
 	convert := func() error {
 		ctx, stop := guardSize(ctx, out, limit)
 		defer stop()
@@ -156,10 +156,10 @@ func (m *mediaSession) convertSong(ctx context.Context, it *queueItem, file stri
 	err = convert()
 	var noPlugin noPluginError
 	switch {
-	case !errors.As(err, &noPlugin):
-	case noSongs.MatchString(noPlugin.Error()):
+	case errors.As(err, &noPlugin) && noSongs.MatchString(noPlugin.Error()):
 		err = errNoSong
-	case !hasElement("avenc_aac"):
+	// With a second track, a missing decoder leaves the pipeline waiting.
+	case (noPlugin != "" || err == errStuck && probed.channels > 0) && !hasElement("avenc_aac"):
 		if err = needPackage("convert", "gst-libav"); err == nil { // installed meanwhile
 			err = convert()
 		}
