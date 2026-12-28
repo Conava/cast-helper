@@ -331,3 +331,36 @@ func TestAResumeWhileAPausedSongLoads(t *testing.T) {
 		t.Errorf("did %v", f.did())
 	}
 }
+
+func TestPausesThatTheDeviceTakesAndIgnores(t *testing.T) {
+	setFor(t, &settleTime, 300*time.Millisecond)
+	for name, c := range map[string]struct {
+		at      float64
+		ignored int
+		want    string
+	}{
+		"twice":                {0, 2, "PAUSED"},
+		"twice, from a place":  {40, 2, "PAUSED"},
+		"always":               {0, 1 << 30, "PLAYING"},
+		"always, from a place": {40, 1 << 30, "PLAYING"},
+	} {
+		t.Run(name, func(t *testing.T) {
+			f := newFakeRenderer(t, "Kitchen", false)
+			f.after = func(action string) {
+				if action == "Pause" && count(f.calls, "Pause") <= c.ignored {
+					f.state = "PLAYING"
+				}
+			}
+			cast := castTo(t, f, queueOptions{StartAt: c.at, Paused: true}, 0, song(t, "a.mp3"))
+			cast.did(t, "Pause", min(c.ignored+1, 6))
+			cast.polled(t, 3)
+			cast.wait(t, "end of the pause that waited", func(map[string]any) bool { return !cast.hold.Load() })
+			cast.state(t, c.want)
+			n := count(f.did(), "Pause")
+			cast.polled(t, 3)
+			if again := count(f.did(), "Pause"); n > 6 || again != n || cast.status()["playerState"] != c.want {
+				t.Errorf("%v after %d pauses, then %d", cast.status()["playerState"], n, again)
+			}
+		})
+	}
+}

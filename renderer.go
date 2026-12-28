@@ -1297,15 +1297,14 @@ func (l *rendererLoop) follow(r report) {
 		l.holds++
 		l.pause(command{Cmd: "pause"})
 		m.mu.Lock()
-		done := m.st.PlayerState == "PAUSED"
-		if l.holds == 5 && !done { // some refuse it right after the start
+		// Some refuse it right after the start, ignore it, or play on when they
+		// are moved.
+		again := l.holds < 5
+		m.hold.Store(again)
+		if !again && m.st.PlayerState != "PAUSED" {
 			m.paused = false
-			m.hold.Store(false)
 		}
 		m.mu.Unlock()
-		if done && moving {
-			m.hold.Store(true) // some play on when they are moved
-		}
 		changed = true
 	case r.state == "PLAYING" && moving:
 		changed = l.moveToStart() || changed
