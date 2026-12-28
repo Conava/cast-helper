@@ -12,6 +12,7 @@ import (
 	"log"
 	"net"
 	"sync"
+	"syscall"
 	"time"
 )
 
@@ -51,14 +52,28 @@ func (c *castConn) Close() {
 	})
 }
 
+// tcpUserTimeout is TCP_USER_TIMEOUT, which the syscall package doesn't have.
+// Linux uses the same number on every architecture.
+const tcpUserTimeout = 18
+
 func dialCast(addr string) (*castConn, error) {
+	silence := castSilence
+	d := &net.Dialer{Timeout: 5 * time.Second, Control: func(_, _ string, raw syscall.RawConn) error {
+		var err error
+		if ctl := raw.Control(func(fd uintptr) {
+			err = syscall.SetsockoptInt(int(fd), syscall.IPPROTO_TCP, tcpUserTimeout, int(silence.Milliseconds()))
+		}); ctl != nil {
+			return ctl
+		}
+		return err
+	}}
 	// Receivers present self-signed device certs; mirroring doesn't need device auth.
-	conn, err := tls.DialWithDialer(&net.Dialer{Timeout: 5 * time.Second}, "tcp", addr,
+	conn, err := tls.DialWithDialer(d, "tcp", addr,
 		&tls.Config{InsecureSkipVerify: true})
 	if err != nil {
 		return nil, err
 	}
-	c := &castConn{conn: conn, msgs: make(chan castMsg, 64), done: make(chan struct{}), silence: castSilence}
+	c := &castConn{conn: conn, msgs: make(chan castMsg, 64), done: make(chan struct{}), silence: silence}
 	ping := castPing
 	go c.readLoop()
 	go func() {
@@ -119,9 +134,10 @@ func (c *castConn) send(dst, ns string, v any) error {
 func (c *castConn) readLoop() {
 	defer close(c.msgs)
 	r := bufio.NewReader(c.conn)
-	// A TV that lost power or Wi-Fi never closes the connection, so silence is
-	// the only sign. A receiver that never pings or pongs may be quiet for good
-	// reason and is left alone.
+	// A TV that lost power or Wi-Fi never closes the connection. The kernel ends
+	// it when nothing acknowledges the pings (tcpUserTimeout). A receiver that hangs
+	// still does, so silence counts too, but only for one that took part in the
+	// heartbeat: others may be quiet for good reason.
 	heartbeat := false
 	for {
 		if heartbeat {
