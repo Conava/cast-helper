@@ -562,10 +562,18 @@ func isSong(ct string) bool {
 
 // addressLists are the types of playlists and manifests. The device can't open
 // the links in them, or would have to get those with their logins.
-var addressLists = []string{"mpegurl", "dash+xml", "sstr+xml", "scpls", "xspf", "x-ms-asx", "x-ms-wax", "x-ms-wvx", "x-ms-wmx", "ms-wpl", "smil"}
+var addressLists = []string{"mpegurl", "dash+xml", "sstr+xml", "pls", "xspf", "realaudio", "x-ms-asx", "x-ms-wax", "x-ms-wvx", "x-ms-wmx", "ms-wpl", "smil"}
 
 func listsAddresses(ct string) bool {
 	return slices.ContainsFunc(addressLists, func(list string) bool { return strings.Contains(ct, list) })
+}
+
+// listStarts are how the text of such a list begins, whatever type it is sent as.
+var listStarts = []string{"#ext", "[playlist]", "<asx", "<smil", "<mpd", "<playlist", "<?xml", "http://", "https://"}
+
+func startsAList(head []byte) bool {
+	text := strings.ToLower(strings.TrimLeft(string(head), "\ufeff \t\r\n"))
+	return slices.ContainsFunc(listStarts, func(start string) bool { return strings.HasPrefix(text, start) })
 }
 
 // relayedType is the media type a device is told for a link.
@@ -582,7 +590,8 @@ func (m *mediaSession) relayedType(link string, l linkInfo) (string, error) {
 		}
 	}
 	switch {
-	case listsAddresses(l.contentType) || listsAddresses(ct):
+	case listsAddresses(l.contentType) || listsAddresses(byExt),
+		startsAList(l.head) && !strings.HasPrefix(ct, "image/"): // an SVG is XML too
 		return "", errAddressList
 	case ct == "":
 		return "", fmt.Errorf("the server of the link sends %q", cleanText(l.contentType))
@@ -627,8 +636,10 @@ func hideSecrets(v any) {
 		for k, e := range v {
 			text, _ := e.(string)
 			switch strings.ToLower(k) {
-			case "url", "path", "art":
-				if text != "" && !filepath.IsAbs(text) {
+			case "url":
+				v[k] = "<link>"
+			case "path", "art":
+				if text != "" && (!filepath.IsAbs(text) || strings.HasPrefix(text, "//")) {
 					v[k] = "<link>"
 				}
 			case "pin", "restoretoken":

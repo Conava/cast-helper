@@ -1,6 +1,7 @@
 package main
 
 import (
+	"cmp"
 	"context"
 	"errors"
 	"io"
@@ -49,16 +50,16 @@ func TestARedirectDoesntPassTheLinkOn(t *testing.T) {
 
 // A link a Chromecast opens itself is asked for its type only.
 func TestARedirectDoesntPassAChromecastsLinkOn(t *testing.T) {
-	var referer string
+	var referer, method string
 	target := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		referer = r.Header.Get("Referer")
+		referer, method = r.Header.Get("Referer"), r.Method
 		w.Header().Set("Content-Type", "audio/mpeg")
 	}))
 	defer target.Close()
 	server := httptest.NewServer(http.RedirectHandler(target.URL, http.StatusFound))
 	defer server.Close()
-	if ct := remoteType(t.Context(), server.URL+"/stream?t=secret", &origin{}); ct != "audio/mpeg" || referer != "" {
-		t.Errorf("type %q, the next server got %q", ct, referer)
+	if ct := remoteType(t.Context(), server.URL+"/stream?t=secret", &origin{}); method != http.MethodHead || ct != "audio/mpeg" || referer != "" {
+		t.Errorf("type %q, the next server got %s and %q", ct, method, referer)
 	}
 }
 
@@ -595,6 +596,7 @@ func TestCommandsAreLoggedWithoutLinks(t *testing.T) {
 		`{"cmd":"play","url":"\u0068ttps://h/a?token=SECRET"}`,
 		`{"cmd":"play","URL":"rtsp://u:SECRET@cam/x"}`,
 		`{"cmd":"play","url":"h/a?token=SECRET"}`,
+		`{"cmd":"play","url":"/a?token=SECRET","art":"//h/SECRET"}`,
 		`{"cmd":"play","path":"smb://u:SECRET@nas/x"}`,
 		`{"cmd":"queue","items":[{"url":"h/SECRET"},{"path":"/a","art":"h/SECRET","title":"\u0068ttps://h/SECRET"}]}`,
 		`{"cmd":"play","url":"h/a?token=SECRET`,
@@ -753,13 +755,14 @@ func TestTypesOfRelayedLinks(t *testing.T) {
 // lead nowhere from the file server.
 func TestSegmentedLinksAreRefused(t *testing.T) {
 	isolate(t)
-	up := typedServer(t, "[playlist]\nFile1=https://radio.example/live?login=SECRET\n")
+	up := typedServer(t, "content")
 	s, err := newServer("127.0.0.1:0", "", nil)
 	if err != nil {
 		t.Fatal(err)
 	}
 	defer s.close()
 	for _, path := range []string{"/a?ct=application/vnd.apple.mpegurl", "/a?ct=audio/x-mpegurl", "/a.m3u8?ct=text/plain", "/a?ct=application/dash%2Bxml", "/a.mpd?ct=application/xml", "/a.mpd",
+		"/a?ct=audio/x-pls", "/a?ct=audio/pls", "/a?ct=audio/x-pn-realaudio", "/a.m3u8?ct=audio/mpeg", "/a.mpd?ct=audio/mp4",
 		"/a?ct=audio/x-scpls", "/a.mp3?ct=audio/x-scpls", "/a?ct=application/xspf%2Bxml", "/a?ct=video/x-ms-asx", "/a?ct=audio/x-ms-wax", "/a?ct=video/x-ms-wvx", "/a?ct=application/vnd.ms-wpl", "/a?ct=application/smil%2Bxml"} {
 		for _, dev := range []device{{ID: "tv", Host: "10.0.0.5"}, {ID: "tv", Host: "10.0.0.5", upnp: &upnpDevice{}}} {
 			m := newMediaSession(newHelper(), dev, asSources(up+path), 0, queueOptions{})
@@ -842,22 +845,24 @@ func radioServer(t *testing.T) string {
 // Speakers need the length of a song, and many TVs can't read a stream in chunks.
 func TestLinksWithoutALength(t *testing.T) {
 	up := radioServer(t)
-	was := unknownWait
-	unknownWait = 200 * time.Millisecond
-	t.Cleanup(func() { unknownWait = was })
 	for name, c := range map[string]struct {
 		path, code string
 		length     int64
+		wait       time.Duration
+		largest    float64
 	}{
 		"a song":                                 {path: "/song.mpeg", length: 5},
-		"a radio station":                        {path: "/icy.mpeg", length: -1},
+		"a radio station":                        {path: "/icy.mpeg", length: -1, wait: time.Minute},
 		"a radio station that doesn't say so":    {path: "/live.mpeg", length: -1},
+		"a radio station that sends a lot":       {path: "/live.mpeg", length: -1, wait: time.Minute, largest: 10_000},
 		"a radio station in a format to convert": {path: "/icy.ogg", code: "unsupportedLink"},
 		"a song that breaks off":                 {path: "/broken.mpeg", code: "loadFailed"},
 	} {
 		t.Run(name, func(t *testing.T) {
 			f := newFakeRenderer(t, "Study", false)
 			f.deaf = true // the test fetches
+			set(t, &unknownWait, cmp.Or(c.wait, 200*time.Millisecond))
+			set(t, &maxDownload, cmp.Or(c.largest, maxDownload))
 			cast := castTo(t, f, queueOptions{}, 0, queueSource{Source: up + c.path})
 			if c.code != "" {
 				if code := cast.waitEnd(t); code != c.code {
@@ -1011,4 +1016,53 @@ func TestTwoAttemptsToConnectAtOnce(t *testing.T) {
 	}
 	c.Close()
 	time.Sleep(time.Second) // for the first
+}
+
+// A server can call a playlist a song.
+func TestAPlaylistSentAsASong(t *testing.T) {
+	dlna, tv := &mediaSession{dev: device{upnp: &upnpDevice{}}}, &mediaSession{}
+	for head, list := range map[string]bool{
+		"#EXTM3U\n#EXTINF:1,a": true, "\ufeff#EXTM3U\n": true, "\r\n#EXTINF:1,a": true, "[Playlist]\nFile1=http": true, "<ASX version": true, "<smil>": true,
+		`<?xml version="1.0"?>`: true, "<MPD xmlns": true, "https://radio.example/live?t=SECRET": true,
+		"ID3\x04\x00": false, "fLaC\x00": false, "RIFF....WAVEfmt ": false, "OggS": false, "\xff\xfb\x90": false, "\x00\x00\x00\x20ftypM4A ": false, "": false,
+	} {
+		for _, m := range []*mediaSession{dlna, tv} {
+			_, err := m.relayedType("http://h/a", linkInfo{contentType: "audio/mpeg", size: 10, head: []byte(head)})
+			if list && err != errAddressList || !list && err != nil {
+				t.Errorf("%q: %v", head, err)
+			}
+		}
+	}
+}
+
+// An item can leave the queue in the moment its file is ready.
+func TestAFileForAnItemThatIsGone(t *testing.T) {
+	isolate(t)
+	asked, send := make(chan bool, 1), make(chan bool)
+	up := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "audio/mpeg")
+		w.(http.Flusher).Flush() // no length, so it is downloaded
+		if r.Header.Get("Range") == "" {
+			asked <- true
+			<-send
+		}
+		io.WriteString(w, "sound")
+	}))
+	defer up.Close()
+	m := newMediaSession(newHelper(), device{upnp: &upnpDevice{}}, asSources(up.URL), 0, queueOptions{})
+	s, err := newServer("127.0.0.1:0", "", nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer s.close()
+	m.srv, m.renderer = s, &renderer{}
+	it := m.items[0]
+	m.prepareAhead()
+	<-asked
+	m.edit(asSources("http://127.0.0.1:1/a.mp3"), 0)
+	send <- true
+	m.prep.Wait()
+	if left := cachedFiles(); len(left) > 0 || it.status != "waiting" || it.err != nil {
+		t.Errorf("left %v, the item is %s: %v", left, it.status, it.err)
+	}
 }
