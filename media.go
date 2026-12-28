@@ -296,6 +296,16 @@ func (s *server) close() {
 	s.stop()
 	s.http.Close()
 	s.ln.Close()
+	// The requests for links end at once now. Taking their places waits for that
+	// and leaves none for another one.
+	late := time.After(time.Second)
+	for range cap(s.relays) {
+		select {
+		case s.relays <- struct{}{}:
+		case <-late:
+			return
+		}
+	}
 }
 
 // deviceOnly hangs up on every other address before it can send anything.

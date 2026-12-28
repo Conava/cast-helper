@@ -152,6 +152,30 @@ func TestNothingOfALinkIsOpenAfterTheCast(t *testing.T) {
 	eventually(t, "every link is closed", func() bool { return open.Load() == 0 })
 }
 
+func TestTheCloseWaitsForItsRequestsForLinks(t *testing.T) {
+	up, open := silentServer(t)
+	was := silentTime
+	for range 5 {
+		s, err := newServer("127.0.0.1:0", "127.0.0.1", nil)
+		if err != nil {
+			t.Fatal(err)
+		}
+		link := s.relay("a.mp3", up, "audio/mpeg", &origin{})
+		for range maxRelays {
+			go func() {
+				if resp, err := http.Get(link); err == nil {
+					io.Copy(io.Discard, resp.Body)
+					resp.Body.Close()
+				}
+			}()
+		}
+		eventually(t, "every link is open", func() bool { return open.Load() == maxRelays })
+		s.close()
+		silentTime = was // the race detector complains when one of them still runs
+		eventually(t, "every link is closed", func() bool { return open.Load() == 0 })
+	}
+}
+
 func TestADeviceCantFloodTheServerOfALink(t *testing.T) {
 	up, open := silentServer(t)
 	s, err := newServer("127.0.0.1:0", "127.0.0.1", nil)
