@@ -694,3 +694,28 @@ func TestEditStartsTheSlideshowTimer(t *testing.T) {
 		}
 	})
 }
+
+// The title is shown, logged and sent to the device, so it must not hold a
+// login, a token or a signature.
+func TestTitlesOfLinks(t *testing.T) {
+	for link, want := range map[string]string{
+		"https://h.example/music/Song%20One.mp3?token=SECRET": "Song One.mp3",
+		"https://h.example:4533/film.MKV#SECRET":              "film.MKV",
+		"https://user:SECRET@h.example:4533/":                 "h.example",
+		"https://h.example/rest/stream/eyJhbGciSECRET":        "h.example",
+		"https://h.example/v1.SECRET":                         "h.example",
+		"https://h.example/Song 100%.mp3?token=SECRET":        "Link",
+		"https:///stream?token=SECRET":                        "Link",
+		"http://user:SECRET#1@h.example/x.mp3":                "Link",
+		"http://user:1234#SECRET@h.example/x.mp3":             "user",
+	} {
+		if got := newQueueItem(queueSource{Source: link}).title; got != want {
+			t.Errorf("%s is called %q, want %q", link, got, want)
+		}
+	}
+	for source, want := range map[string]string{"/music/100%.mp3": "100%.mp3", "/a/http:/b?c.mp3": "b?c.mp3"} {
+		if got := newQueueItem(queueSource{Source: source}).title; got != want {
+			t.Errorf("%s is called %q, want %q", source, got, want)
+		}
+	}
+}

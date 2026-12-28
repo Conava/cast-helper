@@ -112,15 +112,25 @@ func (it *queueItem) photo() bool {
 	return it.kind == "image" || strings.HasPrefix(it.media.contentType, "image/")
 }
 
+// linkTitle names a link without giving away more than its file or server. The
+// end of a path without a known extension can be a token.
+func linkTitle(link string) string {
+	u, err := url.Parse(link)
+	switch {
+	case err != nil || u.Hostname() == "":
+		return "Link"
+	case typeByExt(u.Path) != "":
+		return path.Base(u.Path)
+	}
+	return u.Hostname()
+}
+
 func newQueueItem(src queueSource) *queueItem {
 	source := src.Source
 	it := &queueItem{source: source, title: filepath.Base(source), status: "waiting",
 		artist: src.Artist, album: src.Album, art: src.Art}
-	if u, err := url.Parse(source); err == nil && u.Host != "" {
-		it.title = u.Host
-		if base := path.Base(u.Path); base != "/" && base != "." {
-			it.title = base
-		}
+	if isLink(source) {
+		it.title = linkTitle(source)
 	}
 	if src.Title != "" {
 		it.title, it.named = src.Title, true
@@ -457,7 +467,7 @@ func (m *mediaSession) run() (code string, err error) {
 		it := m.items[i]
 		status, photo := it.status, it.photo()
 		m.mu.Unlock()
-		debugf("showing %d of %d: %s (%s)", i+1, len(m.items), it.title, status)
+		debugf("showing %d of %d: %q (%s)", i+1, len(m.items), it.title, status)
 		m.prune()
 		switch status {
 		case "ready":
@@ -880,7 +890,7 @@ func (m *mediaSession) prepareAhead() {
 			}
 			m.mu.Unlock()
 			if err != nil {
-				log.Printf("preparing %s: %v", it.title, err) // a link can be a secret
+				log.Printf("preparing %q: %v", it.title, err) // a link can be a secret
 			}
 			m.h.emitState()
 			select {
