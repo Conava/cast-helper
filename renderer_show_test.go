@@ -787,6 +787,21 @@ func TestHowOftenTheDeviceIsAsked(t *testing.T) {
 	check("the device didn't answer", rendererPoll)
 }
 
+// Converting a film takes minutes, for nothing on a speaker.
+func TestAFilmIsntConvertedForASpeaker(t *testing.T) {
+	isolate(t)
+	file := filepath.Join(t.TempDir(), "a.mkv")
+	if err := runGst(t.Context(), "videotestsrc num-buffers=5 ! jpegenc ! matroskamux ! filesink name=sink",
+		map[string]map[string]string{"sink": {"location": file}}, nil); err != nil {
+		t.Skip("needs GStreamer with jpegenc and matroskamux: ", err)
+	}
+	m := newMediaSession(newHelper(), device{Name: "Study"}, asSources(file), 0, queueOptions{ConvertVideos: true})
+	m.renderer = &renderer{sink: []string{"audio/mpeg"}}
+	if _, _, err := m.prepareVideo(t.Context(), m.items[0]); err == nil || len(m.items[0].files) > 0 {
+		t.Errorf("prepared %v, %v", m.items[0].files, err)
+	}
+}
+
 func TestADeviceThatNamesAnOldAddressAfterAJump(t *testing.T) {
 	setFor(t, &repeatTime, 50*time.Millisecond)
 	f := newFakeRenderer(t, "Study", false)

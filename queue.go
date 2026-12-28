@@ -1267,6 +1267,11 @@ func (m *mediaSession) prepare(ctx context.Context, it *queueItem) error {
 	return nil
 }
 
+func (m *mediaSession) playsMP4() bool {
+	_, ok := m.renderer.accepts("video/mp4")
+	return ok
+}
+
 // prepareVideo converts what the device can't play, remuxes MKV so it can
 // seek, and passes everything else through untouched.
 func (m *mediaSession) prepareVideo(ctx context.Context, it *queueItem) (string, string, error) {
@@ -1278,6 +1283,8 @@ func (m *mediaSession) prepareVideo(ctx context.Context, it *queueItem) (string,
 			log.Printf("probe %s: %v", file, err)
 		case v.needsConvert() && !m.opts.ConvertVideos:
 			return "", "", fmt.Errorf("%dx%d %s needs converting, which is off", v.width, v.height, v.codec)
+		case v.width > 0 && !m.playsMP4() && (v.needsConvert() || isMatroska(file) && !m.renderer.takes("video/x-matroska")):
+			return "", "", fmt.Errorf("%s plays no videos", m.dev.Name)
 		case v.needsConvert():
 			if err := need("convert"); err != nil {
 				return "", "", err
