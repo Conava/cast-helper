@@ -10,7 +10,9 @@ import (
 	"net/http/httptest"
 	"net/netip"
 	"net/url"
+	"os"
 	"path"
+	"path/filepath"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -89,7 +91,7 @@ func TestALinkOnThisComputerReachesAChromecast(t *testing.T) {
 	defer srv.close()
 	m.srv = srv
 	for _, it := range m.items {
-		if err := m.prepare(it); err != nil {
+		if err := m.prepare(t.Context(), it); err != nil {
 			t.Fatal(err)
 		}
 	}
@@ -203,7 +205,7 @@ func TestALinksNameDoesntMoveFurtherIn(t *testing.T) {
 		return string(b)
 	}
 	outside.Store(true)
-	if err := m.prepare(it); err != nil {
+	if err := m.prepare(t.Context(), it); err != nil {
 		t.Fatal(err)
 	}
 	for _, link := range []string{it.media.url, it.media.coverURL} {
@@ -217,10 +219,10 @@ func TestALinksNameDoesntMoveFurtherIn(t *testing.T) {
 			t.Errorf("the device got a page of this computer from %s", path.Base(link))
 		}
 	}
-	if _, err := m.download(link, &it.origin); err == nil {
+	if _, err := m.download(t.Context(), link, &it.origin); err == nil {
 		t.Error("downloaded a page of this computer")
 	}
-	if err := m.prepare(it); err == nil {
+	if err := m.prepare(t.Context(), it); err == nil {
 		t.Error("prepared again from this computer")
 	}
 }
@@ -527,5 +529,52 @@ func TestADeviceCantWriteLinesIntoTheLog(t *testing.T) {
 	resp.Body.Close()
 	if got := logs.String(); strings.Contains(got, "\n12:00:00") || !strings.Contains(got, "a forged line") {
 		t.Errorf("log: %q", got)
+	}
+}
+
+// A stream without an end must not keep the rest of the queue waiting.
+func TestTheQueueGoesOnPastALinkWithoutAnEnd(t *testing.T) {
+	var streaming atomic.Int32
+	up := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path == "/song" {
+			w.Header().Set("Content-Type", "audio/mpeg")
+			io.WriteString(w, "song")
+			return
+		}
+		w.Header().Set("Content-Type", "audio/ogg")
+		if r.Header.Get("Range") == "" {
+			streaming.Add(1)
+			defer streaming.Add(-1)
+		}
+		for r.Context().Err() == nil {
+			w.Write(make([]byte, 1000))
+			w.(http.Flusher).Flush()
+			time.Sleep(5 * time.Millisecond)
+		}
+	}))
+	defer up.Close()
+	radio, tune := queueSource{Source: up.URL + "/radio", Title: "Radio"}, queueSource{Source: up.URL + "/song", Title: "Song"}
+	for name, leave := range map[string]command{
+		"with a step":     {Cmd: "next"},
+		"when it is gone": {Cmd: "edit", sources: []queueSource{tune}},
+	} {
+		t.Run(name, func(t *testing.T) {
+			f := newFakeRenderer(t, "Study", false)
+			cast := castTo(t, f, queueOptions{}, 0, radio, tune)
+			files := func() []string {
+				left, _ := filepath.Glob(filepath.Join(os.Getenv("XDG_CACHE_HOME"), "dms", "cast", "[0-9]*"))
+				return left
+			}
+			cast.wait(t, "download", func(map[string]any) bool { return streaming.Load() == 1 && len(files()) == 1 })
+			cast.control(leave)
+			cast.wait(t, "song", func(st map[string]any) bool { return st["title"] == "Song" && st["playerState"] == "PLAYING" })
+			cast.wait(t, "end of the download", func(map[string]any) bool { return streaming.Load() == 0 && len(files()) == 0 })
+			if st := cast.status()["queue"].([]map[string]any)[0]; leave.Cmd == "next" && st["status"] != "waiting" {
+				t.Errorf("the stream is %v", st)
+			}
+			if got := cast.events.errors(); len(got) > 0 {
+				t.Errorf("errors %v", got)
+			}
+		})
 	}
 }

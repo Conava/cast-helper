@@ -88,7 +88,7 @@ var loadDuration = loadOnce(func() error {
 
 // convertSong converts a file for the device, and returns the name the device
 // has for the new type.
-func (m *mediaSession) convertSong(it *queueItem, file string) (out, name string, err error) {
+func (m *mediaSession) convertSong(ctx context.Context, it *queueItem, file string) (out, name string, err error) {
 	if err := need("files"); err != nil {
 		return "", "", err
 	}
@@ -109,7 +109,7 @@ func (m *mediaSession) convertSong(it *queueItem, file string) (out, name string
 		return "", "", err
 	}
 	it.files = append(it.files, out)
-	err = runGst(m.ctx, "filesrc name=src ! decodebin ! audioconvert ! audioresample ! "+
+	err = runGst(ctx, "filesrc name=src ! decodebin ! audioconvert ! audioresample ! "+
 		"audio/x-raw,format=S16LE,channels=[1,2],rate={44100,48000} ! "+f.encoder+" ! filesink name=sink",
 		map[string]map[string]string{"src": {"location": file}, "sink": {"location": out}}, m.setItemProgress(it))
 	if err != nil {
@@ -119,8 +119,8 @@ func (m *mediaSession) convertSong(it *queueItem, file string) (out, name string
 }
 
 // download fetches a song that has to be converted.
-func (m *mediaSession) download(link string, o *origin) (file string, err error) {
-	ctx, cancel := context.WithTimeout(m.ctx, downloading)
+func (m *mediaSession) download(ctx context.Context, link string, o *origin) (file string, err error) {
+	ctx, cancel := context.WithTimeout(ctx, downloading)
 	defer cancel()
 	resp, err := openLink(ctx, http.MethodGet, link, nil, o)
 	if err != nil {

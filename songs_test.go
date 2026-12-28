@@ -99,7 +99,7 @@ func TestAFileOpensNothingElse(t *testing.T) {
 				t.Fatal(err)
 			}
 			m := newMediaSession(newHelper(), device{}, asSources(file), 0, queueOptions{})
-			if out, _, err := m.convertSong(m.items[0], file); err == nil {
+			if out, _, err := m.convertSong(t.Context(), m.items[0], file); err == nil {
 				st, _ := os.Stat(out)
 				t.Errorf("converted to %d bytes", st.Size())
 			}
@@ -142,11 +142,11 @@ func TestAFailedDownloadLeavesNoFile(t *testing.T) {
 		return left
 	}
 	for _, path := range []string{"/stated", "/endless", "/broken", "/refused"} {
-		if _, err := m.download(srv.URL+path, &origin{}); err == nil || len(files()) > 0 {
+		if _, err := m.download(t.Context(), srv.URL+path, &origin{}); err == nil || len(files()) > 0 {
 			t.Errorf("%s: %v, left %v", path, err, files())
 		}
 	}
-	if file, err := m.download(srv.URL+"/ok", &origin{}); err != nil || len(files()) != 1 || files()[0] != file {
+	if file, err := m.download(t.Context(), srv.URL+"/ok", &origin{}); err != nil || len(files()) != 1 || files()[0] != file {
 		t.Errorf("%s %v, files %v", file, err, files())
 	}
 }

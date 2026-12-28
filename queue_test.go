@@ -26,9 +26,9 @@ import (
 func TestLookAhead(t *testing.T) {
 	m := newMediaSession(nil, device{}, []queueSource{{Source: "/a.jpg"}, {Source: "/b.jpg"}, {Source: "/c.mp4"}, {Source: "/d.jpg"}, {Source: "/e.mp4"}}, 0, queueOptions{})
 	order := func() (got []int) {
-		for i := m.nextToPrepare(); i >= 0; i = m.nextToPrepare() {
-			got = append(got, i)
-			m.items[i].status = "ready"
+		for it := m.nextToPrepare(); it != nil; it = m.nextToPrepare() {
+			got = append(got, slices.Index(m.items, it))
+			it.status = "ready"
 		}
 		return got
 	}
@@ -51,6 +51,40 @@ func TestLookAhead(t *testing.T) {
 	m.items[0].status = "waiting"
 	if got := order(); len(got) != 1 || got[0] != 0 {
 		t.Errorf("loop from 4: %v", got)
+	}
+}
+
+// A conversion that has begun only gives way to something that is needed sooner.
+func TestWhenPreparingAnItemIsGivenUp(t *testing.T) {
+	for name, c := range map[string]struct {
+		index, preparing int // -1: an item that was removed
+		waiting          []int
+		want             bool
+	}{
+		"the current item":                           {0, 0, []int{1, 2, 3}, false},
+		"the next one, with the current one shown":   {0, 1, []int{3}, false},
+		"the next one, but the current one waits":    {0, 1, []int{0}, true},
+		"further away, and nothing waits":            {0, 3, nil, false},
+		"further away, and only others there wait":   {0, 3, []int{2, 4}, false},
+		"further away, and the next one waits":       {0, 3, []int{1}, true},
+		"one behind, and the current one waits":      {4, 3, []int{4}, true},
+		"one that was removed, and nothing waits":    {0, -1, nil, true},
+		"one that was removed, and another one does": {0, -1, []int{1}, true},
+	} {
+		m := newMediaSession(nil, device{}, asSources("/a.mp4", "/b.mp4", "/c.mp4", "/d.mp4", "/e.mp4"), c.index, queueOptions{})
+		for i, it := range m.items {
+			if it.status = "ready"; slices.Contains(c.waiting, i) {
+				it.status = "waiting"
+			}
+		}
+		it := newQueueItem(queueSource{Source: "/a.mp4"})
+		if c.preparing >= 0 {
+			it = m.items[c.preparing]
+		}
+		it.status = "preparing"
+		if got := m.holdsUp(it); got != c.want {
+			t.Errorf("%s: given up %v", name, got)
+		}
 	}
 }
 

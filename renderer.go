@@ -248,8 +248,8 @@ func (m *mediaSession) keepVolume() {
 }
 
 // prepareRelay makes a link ready: the device gets it from the file server.
-func (m *mediaSession) prepareRelay(it *queueItem) error {
-	ct, err := linkType(m.ctx, it.source, &it.origin)
+func (m *mediaSession) prepareRelay(ctx context.Context, it *queueItem) error {
+	ct, err := linkType(ctx, it.source, &it.origin)
 	if err != nil {
 		it.code = "loadFailed"
 		return err
@@ -264,12 +264,12 @@ func (m *mediaSession) prepareRelay(it *queueItem) error {
 	case ok:
 		media.url = m.server().relay(fmt.Sprintf("%p%s", it, extByType(ct)), it.source, ct, &it.origin)
 	case strings.HasPrefix(ct, "audio/"), ct == "application/ogg":
-		file, err := m.download(it.source, &it.origin)
+		file, err := m.download(ctx, it.source, &it.origin)
 		if err != nil {
 			it.code = "loadFailed"
 			return err
 		}
-		out, name, err := m.convertSong(it, file)
+		out, name, err := m.convertSong(ctx, it, file)
 		os.Remove(file)
 		if err != nil {
 			return err
@@ -313,7 +313,7 @@ func extByType(ct string) string {
 
 // fitRenderer checks a prepared file against what the device plays, and
 // converts a song that it doesn't.
-func (m *mediaSession) fitRenderer(it *queueItem, file, ct string) (string, string, error) {
+func (m *mediaSession) fitRenderer(ctx context.Context, it *queueItem, file, ct string) (string, string, error) {
 	if name, ok := m.renderer.accepts(ct); ok {
 		return file, name, nil
 	}
@@ -326,7 +326,7 @@ func (m *mediaSession) fitRenderer(it *queueItem, file, ct string) (string, stri
 			return "", "", unsupported
 		}
 	}
-	return m.convertSong(it, file)
+	return m.convertSong(ctx, it, file)
 }
 
 // didl describes an item to the device, for its display.

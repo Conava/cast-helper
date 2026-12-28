@@ -58,6 +58,8 @@ type mediaSession struct {
 	requestID int64
 	loadReq   int64 // the LOAD whose answer names the media session
 	working   bool  // the preparing goroutine runs
+	preparing *queueItem
+	dropIt    context.CancelFunc // ends preparing it
 	prep      sync.WaitGroup
 	srv       *server
 	video     *queueItem // what the YouTube app plays, nil in the media app
@@ -309,9 +311,7 @@ func (m *mediaSession) run() (code string, err error) {
 	defer func() {
 		m.mu.Lock()
 		for _, it := range m.all {
-			for _, f := range it.files {
-				os.Remove(f)
-			}
+			it.removeFiles()
 		}
 		m.mu.Unlock()
 	}()
@@ -852,6 +852,9 @@ func requestIDOf(p []byte) int64 {
 // time: the current one first, then the next video or the next two photos.
 func (m *mediaSession) prepareAhead() {
 	m.mu.Lock()
+	if m.preparing != nil && m.holdsUp(m.preparing) {
+		m.dropIt()
+	}
 	if m.working || m.ctx.Err() != nil || m.srv == nil && !m.hasLinks() {
 		m.mu.Unlock()
 		return
@@ -863,36 +866,48 @@ func (m *mediaSession) prepareAhead() {
 		defer m.prep.Done()
 		for {
 			m.mu.Lock()
-			i := m.nextToPrepare()
-			if i < 0 || m.ctx.Err() != nil {
+			it := m.nextToPrepare()
+			if it == nil || m.ctx.Err() != nil {
 				m.working = false
 				m.mu.Unlock()
 				return
 			}
-			it := m.items[i]
+			ctx, cancel := context.WithCancel(m.ctx)
 			it.status = "preparing"
+			m.preparing, m.dropIt = it, cancel
 			m.mu.Unlock()
 			m.h.emitState()
 
-			err := m.prepare(it)
+			err := m.prepare(ctx, it)
+			dropped := err != nil && ctx.Err() != nil
+			cancel()
 			m.mu.Lock()
-			if err != nil {
+			m.preparing = nil
+			var miss *missingError
+			switch {
+			case dropped:
+				it.status, it.code, it.progress = "waiting", "", 0
+			case err == nil:
+				it.status = "ready"
+			default:
 				it.status, it.err = "failed", err
-				var miss *missingError
-				switch {
-				case errors.As(err, &miss):
+				if errors.As(err, &miss) {
 					it.code = "missingDependency"
-				case it.code == "":
+				} else if it.code == "" {
 					it.code = "unsupportedFile"
 				}
-			} else {
-				it.status = "ready"
+			}
+			if err != nil || !slices.Contains(m.items, it) {
+				it.removeFiles()
 			}
 			m.mu.Unlock()
+			m.h.emitState()
+			if dropped {
+				continue
+			}
 			if err != nil {
 				log.Printf("preparing %q: %v", it.title, err) // a link can be a secret
 			}
-			m.h.emitState()
 			select {
 			case m.ready <- it:
 			case <-m.ctx.Done():
@@ -900,6 +915,32 @@ func (m *mediaSession) prepareAhead() {
 			}
 		}
 	}()
+}
+
+// holdsUp says whether preparing it is of no use any more: it left the queue, or
+// another item that is needed sooner waits for it. Called with mu held.
+func (m *mediaSession) holdsUp(it *queueItem) bool {
+	for _, other := range m.lookAhead() {
+		switch {
+		case other == it:
+			return false
+		case other.status == "waiting":
+			return true
+		}
+	}
+	return !slices.Contains(m.items, it)
+}
+
+// removeFiles deletes what was prepared. A ready item has to be prepared again
+// then. Called with mu held.
+func (it *queueItem) removeFiles() {
+	for _, f := range it.files {
+		os.Remove(f)
+	}
+	if len(it.files) > 0 && it.status == "ready" {
+		it.status = "waiting"
+	}
+	it.files = nil
 }
 
 // artURL is where the device fetches an item's cover from the client: a link
@@ -968,9 +1009,9 @@ func (m *mediaSession) afterEnd() int {
 	return i
 }
 
-// nextToPrepare picks the first waiting item in the look-ahead window.
+// lookAhead lists the items to have prepared, the one needed first in front.
 // Called with mu held.
-func (m *mediaSession) nextToPrepare() int {
+func (m *mediaSession) lookAhead() (near []*queueItem) {
 	n := len(m.items)
 	for ahead := 0; ahead <= 2 && ahead < n; ahead++ {
 		i := m.index + ahead
@@ -980,15 +1021,22 @@ func (m *mediaSession) nextToPrepare() int {
 			}
 			i %= n
 		}
-		it := m.items[i]
-		if ahead == 2 && it.kind != "image" {
+		if ahead == 2 && m.items[i].kind != "image" {
 			break // converting a video two ahead would compete with the current one
 		}
+		near = append(near, m.items[i])
+	}
+	return near
+}
+
+// nextToPrepare is nil when nothing waits. Called with mu held.
+func (m *mediaSession) nextToPrepare() *queueItem {
+	for _, it := range m.lookAhead() {
 		if it.status == "waiting" {
-			return i
+			return it
 		}
 	}
-	return -1
+	return nil
 }
 
 // prune frees the prepared copies of items left well behind, so a long
@@ -1004,11 +1052,8 @@ func (m *mediaSession) prune() {
 			behind := (m.index - i + n) % n
 			far = behind > 2 && behind < n-2
 		}
-		if far && it.status == "ready" && len(it.files) > 0 {
-			for _, f := range it.files {
-				os.Remove(f)
-			}
-			it.files, it.status = nil, "waiting"
+		if far && it.status == "ready" {
+			it.removeFiles()
 		}
 	}
 }
@@ -1044,16 +1089,10 @@ func (m *mediaSession) edit(srcs []queueSource, index int) bool {
 			m.all = append(m.all, items[i])
 		}
 	}
-	// A dropped item still preparing is cleaned up when the session ends.
+	// One still preparing is cleaned up once that ends.
 	for _, it := range unused {
-		if it == nil || it.status == "preparing" {
-			continue
-		}
-		for _, f := range it.files {
-			os.Remove(f)
-		}
-		if len(it.files) > 0 {
-			it.files, it.status = nil, "waiting"
+		if it != nil && it.status != "preparing" {
+			it.removeFiles()
 		}
 	}
 	markYouTube(items, m.video)
@@ -1079,12 +1118,12 @@ func (m *mediaSession) setItemProgress(it *queueItem) func(float64) {
 
 // prepare makes one item ready to load: its URL on the file server, after
 // any conversion the device needs.
-func (m *mediaSession) prepare(it *queueItem) error {
+func (m *mediaSession) prepare(ctx context.Context, it *queueItem) error {
 	if it.kind == "link" && m.relays(it.source) {
-		return m.prepareRelay(it)
+		return m.prepareRelay(ctx, it)
 	}
 	if it.kind == "link" {
-		media := mediaInfo{url: it.source, contentType: remoteType(m.ctx, it.source, &it.origin), title: it.title,
+		media := mediaInfo{url: it.source, contentType: remoteType(ctx, it.source, &it.origin), title: it.title,
 			artist: it.artist, album: it.album, coverURL: m.artURL(it)}
 		m.mu.Lock()
 		it.media = media
@@ -1097,12 +1136,12 @@ func (m *mediaSession) prepare(it *queueItem) error {
 	var file, ct string
 	var err error
 	if it.kind == "image" {
-		file, ct, err = m.prepareImage(it)
+		file, ct, err = m.prepareImage(ctx, it)
 	} else {
-		file, ct, err = m.prepareVideo(it)
+		file, ct, err = m.prepareVideo(ctx, it)
 	}
 	if err == nil && m.dev.upnp != nil {
-		file, ct, err = m.fitRenderer(it, file, ct)
+		file, ct, err = m.fitRenderer(ctx, it, file, ct)
 	}
 	if err != nil {
 		return err
@@ -1146,7 +1185,7 @@ func (m *mediaSession) prepare(it *queueItem) error {
 
 // prepareVideo converts what the device can't play, remuxes MKV so it can
 // seek, and passes everything else through untouched.
-func (m *mediaSession) prepareVideo(it *queueItem) (string, string, error) {
+func (m *mediaSession) prepareVideo(ctx context.Context, it *queueItem) (string, string, error) {
 	file, ct := it.source, typeByExt(it.source)
 	if it.kind == "video" {
 		v, err := probeVideo(file)
@@ -1159,7 +1198,7 @@ func (m *mediaSession) prepareVideo(it *queueItem) (string, string, error) {
 			if err := need("convert"); err != nil {
 				return "", "", err
 			}
-			out, err := convertVideo(m.ctx, file, v, m.setItemProgress(it))
+			out, err := convertVideo(ctx, file, v, m.setItemProgress(it))
 			if out != "" {
 				it.files = append(it.files, out, out+".part")
 			}
@@ -1170,7 +1209,7 @@ func (m *mediaSession) prepareVideo(it *queueItem) (string, string, error) {
 		if err := need("mkv"); err != nil {
 			return "", "", err
 		}
-		out, err := remuxMKV(m.ctx, file, "auto", -1)
+		out, err := remuxMKV(ctx, file, "auto", -1)
 		if out != "" {
 			it.files = append(it.files, out, out+".part")
 		}
@@ -1184,7 +1223,7 @@ func (m *mediaSession) prepareVideo(it *queueItem) (string, string, error) {
 
 // prepareImage decodes HEIC and shrinks photos larger than 4K, which the
 // device would otherwise download and scale itself, slowly.
-func (m *mediaSession) prepareImage(it *queueItem) (string, string, error) {
+func (m *mediaSession) prepareImage(ctx context.Context, it *queueItem) (string, string, error) {
 	file := it.source
 	if isHEIC(file) {
 		if !m.opts.ConvertVideos {
@@ -1198,7 +1237,7 @@ func (m *mediaSession) prepareImage(it *queueItem) (string, string, error) {
 			return "", "", err
 		}
 		it.files = append(it.files, out)
-		ctx, cancel := context.WithTimeout(m.ctx, 30*time.Second)
+		ctx, cancel := context.WithTimeout(ctx, 30*time.Second)
 		defer cancel()
 		tool := heifTool()
 		if b, err := exec.CommandContext(ctx, tool, "-q", "90", file, out).CombinedOutput(); err != nil {
@@ -1221,7 +1260,7 @@ func (m *mediaSession) prepareImage(it *queueItem) (string, string, error) {
 	it.files = append(it.files, out)
 	// videoflip applies the camera's orientation tag; the caps let videoscale
 	// pick the largest size within 4K that keeps the aspect ratio.
-	err = runGst(m.ctx, "filesrc name=src ! decodebin ! videoflip video-direction=auto ! videoconvert ! videoscale ! "+
+	err = runGst(ctx, "filesrc name=src ! decodebin ! videoflip video-direction=auto ! videoconvert ! videoscale ! "+
 		"video/x-raw,width=[1,3840],height=[1,2160],pixel-aspect-ratio=1/1 ! jpegenc quality=90 snapshot=true ! filesink name=sink",
 		map[string]map[string]string{"src": {"location": file}, "sink": {"location": out}}, nil)
 	if err != nil {
