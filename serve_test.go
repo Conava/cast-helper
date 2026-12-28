@@ -13,10 +13,16 @@ import (
 	"syscall"
 	"testing"
 	"time"
+
+	"github.com/godbus/dbus/v5"
 )
 
 // The test binary runs main when asked, so attach can start serve from it.
 func TestMain(m *testing.M) {
+	// No test may reach the desktop it runs on: a portal dialog would open, or a
+	// player show up. One that needs a bus starts its own.
+	os.Setenv("DBUS_SESSION_BUS_ADDRESS", "unix:path=/nonexistent")
+	os.Setenv("DBUS_SYSTEM_BUS_ADDRESS", "unix:path=/nonexistent")
 	if mode := os.Getenv("CAST_HELPER_TEST_MAIN"); mode != "" {
 		if len(os.Args) < 2 || os.Args[1] != "serve" { // attach starts serve
 			os.Args = []string{os.Args[0], mode}
@@ -186,4 +192,15 @@ func TestAttachStartsAServerWhenTheStartLockFails(t *testing.T) {
 	in.Close()
 	cmd.Wait()
 	waitGone(t, filepath.Join(dir, "cast-helper.sock"))
+}
+
+func TestTheDesktopIsOutOfReach(t *testing.T) {
+	if conn, err := dbus.ConnectSessionBus(); err == nil {
+		conn.Close()
+		t.Error("reached a session bus")
+	}
+	if conn, err := dbus.ConnectSystemBus(); err == nil {
+		conn.Close()
+		t.Error("reached a system bus")
+	}
 }
