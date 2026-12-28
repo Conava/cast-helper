@@ -257,6 +257,7 @@ func TestACastThatTakesTooLongToEndKeepsTheSlot(t *testing.T) {
 				w := newSlotTest(t)
 				first, firstEvents := slotClient("first")
 				second, secondEvents := slotClient("second")
+				w.h.clients[second] = true
 				w.start("a", first)
 				if how == "start" {
 					w.stop()
@@ -274,6 +275,7 @@ func TestACastThatTakesTooLongToEndKeepsTheSlot(t *testing.T) {
 				if got := w.shows(); got != "a first" {
 					t.Errorf("shows %s, want the cast that still ends", got)
 				}
+				w.sawLast(secondEvents)
 				if got := secondEvents.errors(); !slices.Equal(got, []string{"busy"}) || len(firstEvents.errors()) > 0 {
 					t.Errorf("the client got %v, the other one %v", got, firstEvents.errors())
 				}
