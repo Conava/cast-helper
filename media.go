@@ -7,7 +7,6 @@ import (
 	"encoding/hex"
 	"encoding/json"
 	"fmt"
-	"io"
 	"log"
 	"maps"
 	"net"
@@ -213,10 +212,10 @@ var (
 	unreachableAfter = 10 * time.Second // that the device asked for nothing at all
 )
 
-// server serves only the files added to it, under a random path prefix, and
-// only to the TV.
+// server serves only the files and links added to it, under a random path
+// prefix, and only to the device.
 type server struct {
-	fetched atomic.Bool // the TV has asked for something
+	fetched atomic.Bool // the device has asked for something
 	ln      net.Listener
 	http    *http.Server
 	closed  atomic.Bool
@@ -225,6 +224,8 @@ type server struct {
 	routes  map[string]http.HandlerFunc
 	header  http.Header     // sent with everything
 	broken  map[string]bool // names whose last answer broke off or failed
+	relays  chan struct{}   // one for each request to the server of a link
+	stop    context.CancelFunc
 }
 
 func (s *server) note(name string, broken bool) {
@@ -248,17 +249,34 @@ func newServer(addr, tvIP string, header http.Header) (*server, error) {
 	}
 	b := make([]byte, 16)
 	rand.Read(b)
-	s := &server{ln: ln, prefix: "/" + hex.EncodeToString(b) + "/", routes: map[string]http.HandlerFunc{}, broken: map[string]bool{}, header: header}
+	ctx, stop := context.WithCancel(context.Background())
+	s := &server{ln: ln, prefix: "/" + hex.EncodeToString(b) + "/", routes: map[string]http.HandlerFunc{}, broken: map[string]bool{},
+		header: header, relays: make(chan struct{}, maxRelays), stop: stop}
 	// No limit on an answer: a device that pauses stops reading.
-	s.http = &http.Server{Handler: s, ReadHeaderTimeout: serverHeaderTime, IdleTimeout: 2 * time.Minute, ErrorLog: log.New(io.Discard, "", 0)}
+	s.http = &http.Server{Handler: s, ReadHeaderTimeout: serverHeaderTime, IdleTimeout: 2 * time.Minute, ErrorLog: log.New(serverLog{}, "", 0),
+		BaseContext: func(net.Listener) context.Context { return ctx }}
 	go s.http.Serve(deviceOnly{ln, tvIP})
 	return s, nil
 }
 
+// serverLog keeps what a device does wrong out of the log, but not a crash.
+type serverLog struct{}
+
+func (serverLog) Write(p []byte) (int, error) {
+	if bytes.Contains(p, []byte("panic serving")) {
+		log.Printf("%s", p)
+	} else {
+		debugf("%s", p)
+	}
+	return len(p), nil
+}
+
 // close ends the running answers and kept connections too, since a device could
-// go on reading a link that way.
+// go on reading a link that way. An answer doesn't always notice that its
+// connection is gone, so their context ends as well.
 func (s *server) close() {
 	s.closed.Store(true)
+	s.stop()
 	s.http.Close()
 	s.ln.Close()
 }

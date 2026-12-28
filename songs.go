@@ -153,7 +153,7 @@ func (m *mediaSession) download(link string, o *origin) (file string, err error)
 		return "", err
 	}
 	n, err := io.Copy(f, io.LimitReader(resp.Body, limit+1))
-	err = errors.Join(linkError(err), f.Close())
+	err = errors.Join(err, f.Close())
 	if err == nil && n > limit {
 		err = tooLarge
 	}

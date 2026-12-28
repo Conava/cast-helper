@@ -130,6 +130,8 @@ func (p linkProblem) Error() string { return string(p) }
 const (
 	errFurtherIn = linkProblem("the link now leads to an address on this computer or in the home network")
 	errRedirects = linkProblem("too many redirects")
+	errNoAnswer  = linkProblem("the server of the link doesn't answer")
+	errSilent    = linkProblem("the server of the link stopped sending")
 	errNoAddress = linkProblem("the link isn't a valid address")
 	errUnclear   = linkProblem("the server of the link sent something that can't be read")
 )
@@ -280,7 +282,6 @@ var relayClient = func() *http.Client {
 	t.DisableCompression = true // the device needs the size of what it gets
 	t.DisableKeepAlives = true  // a kept connection would skip dialLink
 	t.DialContext = dialLink
-	t.ResponseHeaderTimeout = 15 * time.Second
 	t.Proxy = func(req *http.Request) (*url.URL, error) {
 		proxy, err := proxyFor(req)
 		t := req.Context().Value(trailKey{}).(*trail)
@@ -306,41 +307,75 @@ var relayClient = func() *http.Client {
 	}}
 }()
 
+// Tests shorten both.
+var (
+	answerTime = 9 * time.Second // a Sonos speaker gives up after about 10 s
+	silentTime = time.Minute     // of a server in the middle of a file
+)
+
+// openLink sends a request for a link. The body of the answer has to be closed.
 func openLink(ctx context.Context, method, link string, ask http.Header, o *origin) (*http.Response, error) {
+	ctx, cancel := context.WithCancelCause(ctx)
+	wait := time.AfterFunc(answerTime, func() { cancel(errNoAnswer) })
 	t := o.trail()
-	req, err := http.NewRequestWithContext(context.WithValue(ctx, trailKey{}, t), method, link, nil)
-	if err != nil || req.URL.Host == "" {
-		return nil, errNoAddress
-	}
-	for _, k := range []string{"Range", "If-Range"} {
-		if v := ask.Get(k); v != "" {
-			req.Header.Set(k, v)
+	resp, err := func() (*http.Response, error) {
+		req, err := http.NewRequestWithContext(context.WithValue(ctx, trailKey{}, t), method, link, nil)
+		if err != nil || req.URL.Host == "" {
+			return nil, errNoAddress
+		}
+		for _, k := range []string{"Range", "If-Range"} {
+			if v := ask.Get(k); v != "" {
+				req.Header.Set(k, v)
+			}
+		}
+		return relayClient.Do(req)
+	}()
+	wait.Stop()
+	if err == nil {
+		if err = o.answered(t.first); err != nil {
+			resp.Body.Close()
 		}
 	}
-	resp, err := relayClient.Do(req)
 	if err != nil {
+		if ctx.Err() != nil {
+			err = context.Cause(ctx)
+		}
+		cancel(nil)
 		return nil, linkError(err)
 	}
-	if err := o.answered(t.first); err != nil {
-		resp.Body.Close()
-		return nil, err
-	}
+	resp.Body = &upstream{body: resp.Body, ctx: ctx, cancel: cancel}
 	return resp, nil
 }
 
-// upstream notes a stream that ends before its end.
+// upstream is the body of a link's answer. It ends when its server falls silent,
+// which only the time of a read shows: a device that pauses blocks the writes.
 type upstream struct {
-	io.Reader
-	err error
+	body   io.ReadCloser
+	ctx    context.Context
+	cancel context.CancelCauseFunc
+	err    error // why it ended before its end
 }
 
 func (u *upstream) Read(p []byte) (int, error) {
-	n, err := u.Reader.Read(p)
+	silent := time.AfterFunc(silentTime, func() { u.cancel(errSilent) })
+	n, err := u.body.Read(p)
+	silent.Stop()
 	if err != nil && err != io.EOF {
+		if u.ctx.Err() != nil {
+			err = context.Cause(u.ctx)
+		}
+		err = linkError(err)
 		u.err = err
 	}
 	return n, err
 }
+
+func (u *upstream) Close() error {
+	u.cancel(nil)
+	return u.body.Close()
+}
+
+const maxRelays = 16 // requests for links at the same time; a device needs a few
 
 // relay serves a link under name. Without a contentType it is a cover, which has
 // to be an image.
@@ -348,6 +383,13 @@ func (s *server) relay(name, link, contentType string, o *origin) string {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	s.routes[s.prefix+name] = func(w http.ResponseWriter, r *http.Request) {
+		select {
+		case s.relays <- struct{}{}:
+			defer func() { <-s.relays }()
+		default:
+			http.Error(w, "too many requests at once", http.StatusServiceUnavailable)
+			return
+		}
 		resp, err := openLink(r.Context(), http.MethodGet, link, r.Header, o)
 		if err != nil {
 			if r.Context().Err() == nil {
@@ -378,11 +420,13 @@ func (s *server) relay(name, link, contentType string, o *origin) string {
 				return
 			}
 			s.note(name, false)
-			body := &upstream{Reader: resp.Body}
-			io.Copy(w, body)
-			if body.err != nil && r.Context().Err() == nil {
-				debugf("relay %s: %v", name, linkError(body.err))
-				s.note(name, true)
+			http.NewResponseController(w).Flush() // the device may not wait for a slow stream's first bytes
+			io.Copy(w, resp.Body)
+			if err := resp.Body.(*upstream).err; err != nil {
+				if r.Context().Err() == nil {
+					debugf("relay %s: %v", name, err)
+					s.note(name, true)
+				}
 				panic(http.ErrAbortHandler) // so that the device doesn't take it for the end
 			}
 		default:
