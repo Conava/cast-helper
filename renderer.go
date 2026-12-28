@@ -50,6 +50,8 @@ var (
 	stuckTime  = time.Minute      // the same while the device says it is loading
 	// How long a device may be silent, such as while Wi-Fi changes access points.
 	lostAfter = 30 * time.Second
+	// The same before it played anything. One that wakes up can answer nothing yet.
+	wakeTime = 8 * time.Second
 	// How long a command waits to know whether the device went on to the next song.
 	catchUpTime = time.Second
 )
@@ -486,7 +488,7 @@ func (l *rendererLoop) end(code string, err error) {
 }
 
 // answered keeps count of requests the device didn't answer. One that never
-// got its first item is given up on sooner.
+// played anything is given up on sooner.
 func (l *rendererLoop) answered(err error) bool {
 	if err == nil || refused(err) {
 		l.misses, l.lastHeard = 0, time.Now()
@@ -494,7 +496,8 @@ func (l *rendererLoop) answered(err error) bool {
 	}
 	if l.m.ctx.Err() == nil {
 		l.misses++
-		if l.touched && !l.played && l.misses >= startMisses || time.Since(l.lastHeard) >= lostAfter {
+		silent := time.Since(l.lastHeard)
+		if l.touched && !l.played && l.misses >= startMisses && silent >= wakeTime || silent >= lostAfter {
 			l.end("deviceLost", err)
 		}
 	}

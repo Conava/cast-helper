@@ -22,6 +22,7 @@ func init() {
 	ssdp.from = func() []netip.Prefix { return nil }
 	rendererPoll = 20 * time.Millisecond
 	settleTime = 50 * time.Millisecond
+	wakeTime = 100 * time.Millisecond
 }
 
 // setFor changes one of the package's settings for a test.

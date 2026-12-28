@@ -212,6 +212,20 @@ func TestHowLongADeviceMayBeSilent(t *testing.T) {
 			t.Error("it isn't given up, though it was silent for as long as it may be")
 		}
 
+		// Before anything played, it is shorter.
+		l.over, l.touched, l.played = false, true, false
+		l.answered(nil)
+		for range 2 * startMisses {
+			if l.answered(lost); l.over {
+				t.Fatal("given up at once, though it may only wake up")
+			}
+		}
+		time.Sleep(wakeTime)
+		if l.answered(lost); !l.over {
+			t.Error("a start waits too long")
+		}
+		l.played = true
+
 		// An order it takes its time for isn't silence.
 		l.over = false
 		l.answered(nil)
@@ -241,6 +255,21 @@ func TestADeviceThatNeverSaysWhereItIsStays(t *testing.T) {
 		t.Errorf("ended with %q, though it answers other questions", cast.code)
 	default:
 	}
+}
+
+func TestADeviceThatWakesUp(t *testing.T) {
+	setFor(t, &wakeTime, time.Minute)
+	f := newFakeRenderer(t, "TV", false)
+	f.hangup = true // its address answers, and its server isn't there yet
+	cast := castTo(t, f, queueOptions{}, 0, song(t, "a.mp3"))
+	time.Sleep(20 * rendererPoll)
+	select {
+	case <-cast.ended:
+		t.Fatalf("given up at once with %q", cast.code)
+	default:
+	}
+	f.set(func() { f.hangup = false })
+	cast.playing(t, 0)
 }
 
 type roundTrip func(*http.Request) (*http.Response, error)
