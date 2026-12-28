@@ -160,12 +160,9 @@ func (h *helper) hideLocked(renderers, casts []device) {
 	}
 }
 
-// tvPair is the AirPlay entry and the DLNA renderer of a TV without Chromecast.
-// They belong together when there is exactly one of each at an address: on a
-// bridge or a computer with several, nothing says which do. While only one is
-// found, it still stands for the TV as long as it is alone at that address and
-// the other isn't found anywhere else. So the TV keeps the AirPlay id that
-// clients remember, and another device that gets its address later doesn't.
+// tvPair is the AirPlay entry and the DLNA renderer of one TV, known to belong
+// together because each was alone at its address. While only one is found, it
+// keeps the AirPlay id that clients remember.
 type tvPair struct{ airplay, renderer, host, name, model string }
 
 // maxPairs is far more than there are TVs in a home.

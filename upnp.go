@@ -66,11 +66,9 @@ const (
 	rereadAfter  = 6           // rounds, for a description that rarely changes
 	forgetAfter  = 3           // rounds without an answer
 
-	// Whoever answers a search picks the host and path that are read next, so
-	// the reads of new addresses are counted in each round. The first two of a
-	// host have their own limit, which every host of a usual home network fits
-	// in: answers for made up hosts can't use up those of a real device. Answers
-	// in the name of the device itself can, until it has been read once.
+	// Whoever answers a search picks what is read next, so new addresses are
+	// counted per round. The first two of a host have their own limit, so made up
+	// hosts can't use up those of a real one.
 	maxEarlyReads = 512
 	maxLateReads  = 128
 	maxHostReads  = maxPerHost + 8
