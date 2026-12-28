@@ -149,7 +149,7 @@ type pendingSession struct {
 const maxEarly = 100
 
 func (p *pendingSession) keepLocked(c command) {
-	if len(p.early) == maxEarly {
+	if len(p.early) >= maxEarly { // a move can bring more
 		log.Printf("dropped %s: too many commands before the cast began", c.Cmd)
 		return
 	}

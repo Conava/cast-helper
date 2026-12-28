@@ -911,3 +911,12 @@ func TestAMoveTakesWhatIsHeldForAnItem(t *testing.T) {
 		})
 	}
 }
+
+// A move can bring more than the limit already.
+func TestAWaitingCastDoesntKeepCommandsWithoutEnd(t *testing.T) {
+	p := &pendingSession{early: make([]command, maxEarly+1)}
+	p.keepLocked(command{Cmd: "pause"})
+	if n := len(p.early); n != maxEarly+1 {
+		t.Errorf("%d commands wait", n)
+	}
+}
