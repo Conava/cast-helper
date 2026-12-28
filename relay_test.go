@@ -437,3 +437,95 @@ func TestAChromecastThatCantReachARelayedLink(t *testing.T) {
 		t.Errorf("no end, state %v", m.status())
 	}
 }
+
+func TestErrorsDontHoldTheLink(t *testing.T) {
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path == "/odd" {
+			c, _, _ := w.(http.Hijacker).Hijack()
+			io.WriteString(c, "HTTP/1.1 200 OK\r\nLocation https://cdn.example/SECRET\r\n\r\n")
+			c.Close()
+			return
+		}
+		w.Header().Set("Location", r.URL.Query().Get("to"))
+		w.WriteHeader(http.StatusFound)
+	}))
+	defer srv.Close()
+	for name, link := range map[string]string{
+		"a redirect that can't be read":   srv.URL + "/?to=" + url.QueryEscape("https://cdn.example/Song 100%.mp3?Signature=SECRET"),
+		"without a server":                srv.URL + "/?to=" + url.QueryEscape("/Song 100%.mp3?Signature=SECRET"),
+		"a redirect to no web server":     srv.URL + "/?to=" + url.QueryEscape("ftp://user:SECRET@h/"),
+		"a broken header":                 srv.URL + "/odd",
+		"a password in place of the port": "http://user:SECRET#1@h.example/x.mp3",
+		"a link without a server":         "https:///stream?token=SECRET",
+		"a server that is off":            "http://user:SECRET@127.0.0.1:1/?token=SECRET",
+	} {
+		t.Run(name, func(t *testing.T) {
+			if _, err := linkType(t.Context(), link, &origin{}); err == nil || strings.Contains(err.Error(), "SECRET") {
+				t.Errorf("got %v", err)
+			}
+		})
+	}
+}
+
+func TestCommandsAreLoggedWithoutLinks(t *testing.T) {
+	for _, line := range []string{
+		`{"cmd":"play","url":"https://h/a?name=\"x\"&token=SECRET"}`,
+		`{"cmd":"play","url":"https:\/\/h\/a?token=SECRET"}`,
+		`{"cmd":"play","url":"\u0068ttps://h/a?token=SECRET"}`,
+		`{"cmd":"play","URL":"rtsp://u:SECRET@cam/x"}`,
+		`{"cmd":"play","url":"h/a?token=SECRET"}`,
+		`{"cmd":"play","path":"smb://u:SECRET@nas/x"}`,
+		`{"cmd":"queue","items":[{"url":"h/SECRET"},{"path":"/a","art":"h/SECRET","title":"\u0068ttps://h/SECRET"}]}`,
+		`{"cmd":"play","url":"h/a?token=SECRET`,
+		`{"cmd":"play","port":"x","url":"h/SECRET"}`,
+		`{"cmd":"pair","pin":"SECRET","port":"x"}`,
+	} {
+		if got := string(loggedCommand([]byte(line))); strings.Contains(got, "SECRET") {
+			t.Errorf("%s is logged as %s", line, got)
+		}
+	}
+	if got := string(loggedCommand([]byte(`{"cmd":"queue","items":[{"path":"/music/a.mp3"},{"url":"http://h/b"}],"index":12345678901234567890}`))); got != `{"cmd":"queue","index":12345678901234567890,"items":[{"path":"/music/a.mp3"},{"url":"<link>"}]}` {
+		t.Errorf("logged %s", got)
+	}
+	if got := loggedCommand([]byte(`{"cmd":"` + strings.Repeat("x", 5000) + `"}`)); len(got) != maxLogged {
+		t.Errorf("logged %d bytes", len(got))
+	}
+	for _, c := range [][2]string{{"", "HTTPS://user:SECRET@h/a"}, {"", "rtsp://user:SECRET@h/a"}, {"smb://user:SECRET@h/a", ""}} {
+		if _, err := source(c[0], c[1]); err == nil || strings.Contains(err.Error(), "SECRET") {
+			t.Errorf("%v: %v", c, err)
+		}
+	}
+}
+
+func TestAReceiverMessageHasNoLinksInTheLog(t *testing.T) {
+	logs := &syncBuffer{}
+	orig := log.Writer()
+	log.SetOutput(logs)
+	t.Cleanup(func() { log.SetOutput(orig) })
+	var st playerStatus
+	st.update([]byte(`{"type":"QUEUE_CHANGE","media":"https://h/a?q=\"x\"&token=SECRET"}`))
+	if got := logs.String(); strings.Contains(got, "SECRET") || !strings.Contains(got, "QUEUE_CHANGE") {
+		t.Errorf("log: %s", got)
+	}
+}
+
+func TestADeviceCantWriteLinesIntoTheLog(t *testing.T) {
+	logs := &syncBuffer{}
+	orig, was := log.Writer(), debug.Load()
+	log.SetOutput(logs)
+	debug.Store(true)
+	t.Cleanup(func() { log.SetOutput(orig); debug.Store(was) })
+	s, err := newServer("127.0.0.1:0", "", nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer s.close()
+	resp, err := http.Get(s.url("x%0A12:00:00 a forged line"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	resp.Body.Close()
+	if got := logs.String(); strings.Contains(got, "\n12:00:00") || !strings.Contains(got, "a forged line") {
+		t.Errorf("log: %q", got)
+	}
+}

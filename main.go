@@ -54,7 +54,7 @@ type command struct {
 	Level    float64 `json:"level"`
 	Path     string  `json:"path"`
 	URL      string  `json:"url"`
-	Port     int     `json:"port"` // file server port, 0 for any
+	Port     int     `json:"port"` // file server port, 0 tries 47830 first
 	Pin      string  `json:"pin"`  // AirPlay pairing PIN or password
 	Position float64 `json:"position"`
 	Size     int     `json:"size"` // thumbnail width
@@ -80,17 +80,18 @@ type commandItem struct {
 	queueSource
 }
 
-// source is the path or link of a play command or queue item.
+// source is the path or link of a play command or queue item. Its errors don't
+// repeat what it got, which can be a link with a login.
 func source(path, link string) (string, error) {
 	if link != "" {
 		link = strings.TrimSpace(link)
 		if !isLink(link) {
-			return "", fmt.Errorf("not an http(s) link: %q", link)
+			return "", errors.New("not an http(s) link")
 		}
 		return link, nil
 	}
 	if !filepath.IsAbs(path) {
-		return "", fmt.Errorf("not an absolute path: %q", path)
+		return "", errors.New("not an absolute path")
 	}
 	return path, nil
 }
@@ -276,8 +277,8 @@ func (h *helper) serveClient(c *client, r io.Reader) {
 		// Bug reports include this log: pair carries a PIN, start the portal's restore token.
 		if cmd.Cmd == "pair" || cmd.Cmd == "start" {
 			debugf("command from %s: %s", cmp.Or(c.owner.ID, "client"), cmd.Cmd)
-		} else {
-			debugf("command from %s: %s", cmp.Or(c.owner.ID, "client"), loggedCommand(sc.Bytes()))
+		} else if debug.Load() {
+			log.Printf("command from %s: %s", cmp.Or(c.owner.ID, "client"), loggedCommand(sc.Bytes()))
 		}
 		h.handle(cmd, c)
 	}

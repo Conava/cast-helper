@@ -318,7 +318,7 @@ func (s *server) addBytes(name string, data []byte, contentType string) string {
 
 func (s *server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	host, _, _ := net.SplitHostPort(r.RemoteAddr)
-	debugf("http %s %s %s range=%q", host, r.Method, path.Base(r.URL.Path), r.Header.Get("Range"))
+	debugf("http %s %s %q range=%q", host, r.Method, path.Base(r.URL.Path), r.Header.Get("Range"))
 	if s.closed.Load() { // accepted while it closed
 		panic(http.ErrAbortHandler)
 	}

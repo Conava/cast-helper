@@ -1,9 +1,11 @@
 package main
 
 import (
+	"bytes"
 	"cmp"
 	"context"
 	"crypto/tls"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"io"
@@ -11,6 +13,7 @@ import (
 	"net/http"
 	"net/netip"
 	"net/url"
+	"path/filepath"
 	"regexp"
 	"slices"
 	"strings"
@@ -452,11 +455,49 @@ func isMediaType(ct string) bool {
 	return mediaType.MatchString(ct) && ct != "application/octet-stream" && ct != "application/json"
 }
 
-var loggedLink = regexp.MustCompile(`(?i)https?:[^"]*`)
+var loggedLink = regexp.MustCompile(`(?i)https?:(?:\\.|[^"\\])*`)
 
 // withoutLinks is JSON for the log without its links, which can carry a login
 // or a signature.
 func withoutLinks(b []byte) []byte { return loggedLink.ReplaceAll(b, []byte("<link>")) }
 
-// loggedCommand is a command line for the log, cut short.
-func loggedCommand(line []byte) []byte { return withoutLinks(line[:min(len(line), maxLogged)]) }
+// loggedCommand is a command line for the log, cut short. It is decoded for
+// that, since JSON can spell a link in many ways and a client can send
+// something that isn't quite one.
+func loggedCommand(line []byte) []byte {
+	var c any
+	in := json.NewDecoder(bytes.NewReader(line))
+	in.UseNumber()
+	if in.Decode(&c) != nil {
+		return fmt.Appendf(nil, "%d bytes", len(line))
+	}
+	hideSecrets(c)
+	var out bytes.Buffer
+	enc := json.NewEncoder(&out)
+	enc.SetEscapeHTML(false)
+	enc.Encode(c)
+	line = bytes.TrimSpace(withoutLinks(out.Bytes()))
+	return line[:min(len(line), maxLogged)]
+}
+
+func hideSecrets(v any) {
+	switch v := v.(type) {
+	case []any:
+		for _, e := range v {
+			hideSecrets(e)
+		}
+	case map[string]any:
+		for k, e := range v {
+			text, _ := e.(string)
+			switch strings.ToLower(k) {
+			case "url", "path", "art":
+				if text != "" && !filepath.IsAbs(text) {
+					v[k] = "<link>"
+				}
+			case "pin", "restoretoken":
+				v[k] = "<secret>"
+			}
+			hideSecrets(e)
+		}
+	}
+}
