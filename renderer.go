@@ -527,6 +527,9 @@ type rendererLoop struct {
 	started bool    // it was seen playing it
 	start   startup // until then
 	hold    bool    // pause what plays next as soon as it does
+	holds   int     // tries of that
+	loud    bool    // an order to stop it got lost
+	photo   bool    // what it was given last is one
 
 	confirmed bool      // it named our address as what it plays
 	vague     bool      // it goes on naming an old address after a change
@@ -807,7 +810,9 @@ func (l *rendererLoop) take(g *given, at float64) {
 	m.st = playerStatus{SessionID: m.requestID, PlayerState: "BUFFERING", CurrentTime: at, at: now}
 	m.loaded = g.item
 	m.mu.Unlock()
-	l.playing, l.next, l.started, l.confirmed, l.checked, l.seeks = g, nil, false, false, false, 0
+	m.orders.forget("seek")
+	l.playing, l.next, l.photo = g, nil, g.photo
+	l.started, l.confirmed, l.checked, l.seeks, l.holds = false, false, false, 0, 0
 	l.start, l.settled = startup{began: now}, now.Add(settleTime)
 }
 
@@ -1108,7 +1113,7 @@ func (l *rendererLoop) poll() {
 	if !ok {
 		return
 	}
-	l.m.orders.again()
+	defer l.m.orders.again() // once it is known whether the song is still the same
 	if l.polls++; l.polls%5 == 0 {
 		l.pollVolume()
 	}
@@ -1258,8 +1263,10 @@ func (l *rendererLoop) follow(r report) {
 		case moving:
 			changed = l.moveToStart() || changed
 		case l.hold:
-			l.hold = false
+			l.holds++
 			l.pause(command{Cmd: "pause"})
+			l.hold = l.hold && l.holds < 5 // some refuse it right after the start
+			changed = true
 		}
 	}
 	if changed {
@@ -1363,6 +1370,12 @@ func (l *rendererLoop) seek(to float64) error {
 	return nil
 }
 
+// newItem drops what was meant for the item shown until now.
+func (l *rendererLoop) newItem() {
+	l.hold = false
+	l.m.orders.forget(forOneItem...)
+}
+
 // step goes delta items on, as far as there are any.
 func (l *rendererLoop) step(delta int) {
 	m := l.m
@@ -1382,7 +1395,7 @@ func (l *rendererLoop) step(delta int) {
 	m.index = from
 	m.mu.Unlock()
 	if to >= 0 {
-		l.hold = false
+		l.newItem()
 		l.show(to)
 	}
 }
@@ -1394,7 +1407,7 @@ func (l *rendererLoop) command(c command) {
 		l.step(c.Index)
 	case "jump":
 		if c.Index >= 0 && c.Index < len(m.items) {
-			l.hold = false
+			l.newItem()
 			l.show(c.Index)
 		}
 	case "edit":
@@ -1403,7 +1416,7 @@ func (l *rendererLoop) command(c command) {
 		m.refuseYouTube()
 		m.mu.Unlock()
 		if other {
-			l.hold = false
+			l.newItem()
 			l.show(m.index)
 			return
 		}
@@ -1447,7 +1460,7 @@ func (l *rendererLoop) pause(c command) {
 	pause := c.Cmd == "pause"
 	_, at := m.position()
 	song := l.playing != nil && !l.playing.photo
-	if song && l.started {
+	if song && l.started && (l.pending == nil || l.state != "") { // else an ended song would play again
 		args := []string{"Pause"}
 		if !pause {
 			args = []string{"Play", "Speed", "1"}
@@ -1456,7 +1469,9 @@ func (l *rendererLoop) pause(c command) {
 			if !refused(err) {
 				m.orders.miss(c)
 			}
-			return
+			if l.pending == nil {
+				return
+			}
 		}
 	}
 	// What isn't there yet is paused as soon as it plays.

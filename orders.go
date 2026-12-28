@@ -75,7 +75,7 @@ func (o *orders) add(c command, items int) {
 		kept = append(kept, c)
 	}
 	o.waiting = kept
-	o.missed = slices.DeleteFunc(o.missed, func(w command) bool { return ofKind(forTheShow)(c) || slices.Contains(replaces, w.Cmd) })
+	o.missed = slices.DeleteFunc(o.missed, ofKind(replaces))
 	o.wake()
 }
 
@@ -119,15 +119,26 @@ func (o *orders) miss(c command) {
 	if c.Cmd != "seek" {
 		same = []string{"pause", "resume"}
 	}
-	if !slices.ContainsFunc(o.waiting, ofKind(append(same, forTheShow...))) {
+	if !slices.ContainsFunc(o.waiting, ofKind(same)) {
 		o.missed = append(slices.DeleteFunc(o.missed, ofKind(same)), c)
 	}
 }
 
-// again puts what the device didn't get back in line, now that it answers.
+// again puts what the device didn't get back in line, now that it answers. While
+// the item can still change, that waits: it was meant for the one shown now.
 func (o *orders) again() {
 	o.mu.Lock()
 	defer o.mu.Unlock()
+	if slices.ContainsFunc(o.waiting, ofKind(forTheShow)) {
+		return
+	}
 	o.waiting, o.missed = append(o.missed, o.waiting...), nil
 	o.wake()
+}
+
+// forget drops what the device didn't get for an item that isn't shown any more.
+func (o *orders) forget(kinds ...string) {
+	o.mu.Lock()
+	defer o.mu.Unlock()
+	o.missed = slices.DeleteFunc(o.missed, ofKind(kinds))
 }
