@@ -448,6 +448,7 @@ type rendererLoop struct {
 	started bool    // it was seen playing it
 	start   startup // until then
 	holds   int     // tries to pause it as soon as it plays
+	held    bool    // it was told to pause before it was seen playing
 	loud    bool    // an order to stop it got lost
 	photo   bool    // what it was given last is one
 
@@ -791,7 +792,7 @@ func (l *rendererLoop) take(g *given, at float64) {
 	m.mu.Unlock()
 	m.orders.forget("seek")
 	l.playing, l.next, l.photo = g, nil, g.photo
-	l.started, l.confirmed, l.checked, l.seeks, l.heldSeeks, l.holds = false, false, false, 0, 0, 0
+	l.started, l.confirmed, l.checked, l.seeks, l.heldSeeks, l.holds, l.held = false, false, false, 0, 0, 0, false
 	l.start, l.settled = startup{began: now}, now.Add(settleTime)
 }
 
@@ -861,7 +862,7 @@ func (l *rendererLoop) order(address bool) {
 	case l.playing.photo:
 		l.begin() // many show a photo and say they are stopped
 	case l.m.hold.Load() && s.repeats == 0:
-		l.do("Pause") // before it sounds; most take it only later, once it plays
+		l.held = !refused(l.do("Pause")) // before it sounds; most take it only later, once it plays
 	}
 }
 
@@ -902,6 +903,8 @@ func (l *rendererLoop) starting(r report, whose address) {
 		limit = stuckTime
 	}
 	switch {
+	case ours && r.state == "PAUSED" && l.held && !m.hold.Load() && waited < limit: // resumed since
+		l.held = !sent(l.do("Play", "Speed", "1"))
 	case ours && (r.state == "PLAYING" || r.state == "PAUSED"):
 		l.begin()
 		l.follow(r)

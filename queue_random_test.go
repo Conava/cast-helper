@@ -158,3 +158,83 @@ func moveInAnyOrder(t *testing.T, r *rand.Rand) {
 		}
 	}
 }
+
+// Over any mix of moves, the last pause or resume counts, on the device too.
+func TestAnyOrderOfPausesOverMovesEndsInStep(t *testing.T) {
+	isolate(t)
+	setFor(t, &unreachableAfter, time.Hour) // the fake TV fetches nothing
+	for seed := range int64(8) {
+		t.Run(fmt.Sprint("seed ", seed), func(t *testing.T) { pauseInAnyOrder(t, rand.New(rand.NewSource(seed))) })
+	}
+}
+
+func pauseInAnyOrder(t *testing.T, r *rand.Rand) {
+	renderers := map[string]*fakeRenderer{"dlna:Study": newFakeRenderer(t, "Study", false), "sonos:Attic": newFakeRenderer(t, "Attic", true)}
+	var found []device
+	for _, id := range []string{"dlna:Study", "sonos:Attic"} {
+		f := renderers[id]
+		f.duration, f.delay = 1000, time.Duration(r.Intn(20))*time.Millisecond
+		if r.Intn(2) == 0 { // it can only be paused or moved once it plays
+			f.after = func(action string) {
+				switch {
+				case action == "Play" && f.state == "PLAYING":
+					f.state, f.refuses["Pause"], f.refuses["Seek"] = "TRANSITIONING", "701", "701"
+				case action == "GetTransportInfo" && f.state == "TRANSITIONING":
+					f.state = "PLAYING"
+					delete(f.refuses, "Pause")
+					delete(f.refuses, "Seek")
+				}
+			}
+		}
+		found = append(found, f.device())
+	}
+	chromecast := func(id string) device {
+		return device{ID: id, Host: "localhost", Port: newFakeTV(t).port, Protocols: []string{"chromecast"}}
+	}
+	h, c, _ := castClient(t, chromecast("tv"), chromecast("tv2"))
+	h.setFound(t.Context(), "upnp", found, nil)
+	ids := []string{"tv", "dlna:Study", "tv2", "sonos:Attic"}
+	at, want := r.Intn(len(ids)), "PLAYING"
+	h.handle(command{Cmd: "queue", Device: ids[at], Items: []commandItem{{Path: song(t, "a.mp3").Source}}}, c)
+	var log []string
+	send := func(cmd command) {
+		log = append(log, fmt.Sprint(cmd.Cmd, " ", cmd.Position, cmd.Device))
+		h.handle(cmd, c)
+	}
+	for range 25 {
+		switch r.Intn(6) {
+		case 0:
+			want = "PAUSED"
+			send(command{Cmd: "pause"})
+		case 1:
+			want = "PLAYING"
+			send(command{Cmd: "resume"})
+		case 2:
+			send(command{Cmd: "seek", Position: float64(r.Intn(300))})
+		case 3:
+			at = (at + 1 + r.Intn(len(ids)-1)) % len(ids)
+			send(command{Cmd: "move", Device: ids[at]})
+		default:
+			time.Sleep(time.Duration(r.Intn(120)) * time.Millisecond)
+		}
+	}
+	f := renderers[ids[at]]
+	inStep := func() bool {
+		s := h.current()
+		if s == nil {
+			return false
+		}
+		st := s.status()
+		return st["device"] == ids[at] && st["phase"] == "casting" && st["playerState"] == want && st["paused"] == (want == "PAUSED") &&
+			(f == nil || f.has(func() bool { return playerStates[f.state] == want }))
+	}
+	for end := time.Now().Add(20 * time.Second); !inStep() || early(func() bool { return !inStep() }); time.Sleep(10 * time.Millisecond) {
+		if time.Now().After(end) {
+			var did []string
+			if f != nil {
+				did = f.did()
+			}
+			t.Fatalf("want %s on %s, state %v\n%q\n%v", want, ids[at], h.stateEvent()["session"], log, did)
+		}
+	}
+}

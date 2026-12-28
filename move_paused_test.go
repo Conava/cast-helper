@@ -277,3 +277,57 @@ func TestAPausedStartOnARendererThatOnlyMovesWhatPlays(t *testing.T) {
 		return st["playerState"] == "PLAYING" && f.has(func() bool { return f.pos == 40 })
 	})
 }
+
+// Play is pressed before the device was seen doing anything.
+func TestAResumeWhileAPausedStartLoads(t *testing.T) {
+	for name, slow := range map[string]string{"during the address": "SetAVTransportURI", "during the order to play": "Play", "right after the pause": "Pause"} {
+		t.Run(name, func(t *testing.T) {
+			f := newFakeRenderer(t, "Kitchen", false)
+			answer := make(chan struct{})
+			f.late[slow] = answer
+			cast := castTo(t, f, queueOptions{StartAt: 40, Paused: true}, 0, song(t, "a.mp3"))
+			cast.did(t, slow, 1)
+			cast.control(command{Cmd: "resume"})
+			close(answer)
+			cast.playing(t, 0)
+			cast.wait(t, "its position", func(map[string]any) bool {
+				return f.has(func() bool { return f.state == "PLAYING" && f.pos == 40 })
+			})
+		})
+	}
+}
+
+// The same without a move: the pause came while the song was converted.
+func TestAResumeWhileAPausedSongLoads(t *testing.T) {
+	f := newFakeRenderer(t, "Kitchen", false)
+	cast := castTo(t, f, queueOptions{}, 0, song(t, "a.mp3"), song(t, "b.mp3"))
+	cast.playing(t, 0)
+	cast.prepared(t, 1)
+	release := cast.holdBack(1)
+	cast.control(command{Cmd: "next"})
+	cast.converting(t)
+	cast.control(command{Cmd: "pause"})
+	cast.paused(t)
+	answer, refused := make(chan struct{}), 0
+	f.set(func() {
+		f.late["SetAVTransportURI"] = answer
+		f.after = func(action string) { // it takes a moment until it can go on
+			switch {
+			case action == "Pause":
+				f.refuses["Play"] = "701"
+			case action == "Play" && f.refuses["Play"] != "":
+				if refused++; refused == 2 {
+					delete(f.refuses, "Play")
+				}
+			}
+		}
+	})
+	release()
+	cast.did(t, "SetAVTransportURI", 2)
+	cast.control(command{Cmd: "resume"})
+	close(answer)
+	cast.playing(t, 1)
+	if !cast.has(1) {
+		t.Errorf("did %v", f.did())
+	}
+}
