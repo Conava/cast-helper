@@ -453,7 +453,7 @@ func TestAGroupOfManySpeakers(t *testing.T) {
 }
 
 func TestAGroupOfRoomsWithNamesInCyrillic(t *testing.T) {
-	rooms := []string{"Гостиная комната", "Большая кухня", "Детская комната", "Рабочий кабинет"}
+	rooms := []string{"Гостиная комната", "Большая кухня", "Детская комната", "Рабочий кабинет", "Спальня", "Коридор"}
 	var b strings.Builder
 	b.WriteString(`<ZoneGroups><ZoneGroup Coordinator="0">`)
 	for i, r := range rooms {
@@ -1052,31 +1052,33 @@ func TestAServerDescribesADeviceOnce(t *testing.T) {
 	if got := listed(); !slices.Equal(got, want) {
 		t.Errorf("listed %v", got)
 	}
-	if e := f.answered(first+"?1", 20); e.due(20) {
+	if e := f.answered(first+"?1", 22); e.due(22) {
 		t.Error("the copy is read again")
 	}
 
+	f.described(searchAnswer{location: first, dev: &upnpDevice{id: "a"}}, 19)
+
 	// The device now describes itself at another address of the same server.
-	f.answered(server+"/other.xml", 20)
-	f.endRound(20)
+	f.answered(server+"/other.xml", 22)
+	f.endRound(22)
 	if got := listed(); !slices.Equal(got, []string{first + "?1 a", server + "/other.xml b"}) {
 		t.Errorf("listed %v after the first address fell silent", got)
 	}
 
-	if e := f.at[first+"?1"]; !e.due(21) {
+	if e := f.at[first+"?1"]; !e.due(23) {
 		t.Error("the address that took over isn't read, though more may have changed")
 	}
 
 	// Another device answers at the address that stood for the first one.
-	f.answered(first+"?2", 21)
-	read(first+"?1", "c", 21)
-	if e := f.at[first+"?2"]; e == nil || e.copyOf != "" || !e.due(21) {
+	read(first+"?2", "a", 23)
+	read(first+"?1", "c", 23)
+	if e := f.at[first+"?2"]; e == nil || e.copyOf != "" || !e.due(23) {
 		t.Errorf("the other address of the first device: %+v", e)
 	}
-	read(first+"?1", "a", 21)
+	read(first+"?1", "a", 23)
 
 	// Another server on the same host is another matter: it could have restarted.
-	if check := read("http://192.168.1.9:1500/desc.xml", "a", 21); len(check) != 1 {
+	if check := read("http://192.168.1.9:1500/desc.xml", "a", 23); len(check) != 1 {
 		t.Errorf("checks %v", check)
 	}
 }
