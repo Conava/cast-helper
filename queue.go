@@ -370,12 +370,13 @@ type request struct {
 	extra map[string]any
 }
 
-// send issues a media command for the loaded media, or keeps it until that is
-// loaded.
+// send issues a media command for the current item, or keeps it until that is
+// loaded. What still plays until then pauses and goes on as well.
 func (m *mediaSession) send(typ string, extra map[string]any) {
 	m.mu.Lock()
 	c, tr, sid := m.cast, m.transport, m.st.SessionID
-	if sid == 0 {
+	waits, another := m.awaitsLoad(), m.loaded != m.items[m.index]
+	if waits {
 		cur := m.items[m.index]
 		m.early = slices.DeleteFunc(m.early, func(r request) bool {
 			return r.it != cur || r.typ == typ || r.typ == "PLAY" && typ == "PAUSE" || r.typ == "PAUSE" && typ == "PLAY"
@@ -385,7 +386,7 @@ func (m *mediaSession) send(typ string, extra map[string]any) {
 	m.requestID++
 	id := m.requestID
 	m.mu.Unlock()
-	if c == nil || sid == 0 {
+	if c == nil || sid == 0 || waits && !(another && (typ == "PAUSE" || typ == "PLAY")) {
 		return
 	}
 	req := map[string]any{"type": typ, "mediaSessionId": sid, "requestId": id}
@@ -395,17 +396,26 @@ func (m *mediaSession) send(typ string, extra map[string]any) {
 	c.send(tr, nsMedia, req)
 }
 
+// awaitsLoad says whether the device can't take commands for the current item
+// yet. Called with mu held.
+func (m *mediaSession) awaitsLoad() bool {
+	return m.loaded != m.items[m.index] || m.st.SessionID == 0 || m.st.PlayerState == "IDLE" && m.st.IdleReason == ""
+}
+
+// holds says whether a command for an item waits until that is loaded. Called
+// with mu held.
+func (m *mediaSession) holds(it *queueItem, typ string) bool {
+	return slices.ContainsFunc(m.early, func(r request) bool { return r.it == it && r.typ == typ })
+}
+
 // sendEarly issues what came before the current item was loaded.
 func (m *mediaSession) sendEarly() {
 	m.mu.Lock()
 	var now []request
-	if m.st.SessionID != 0 && m.st.PlayerState != "IDLE" && m.loaded == m.items[m.index] {
+	if !m.awaitsLoad() {
 		now, m.early = m.early, nil
 	}
 	now = slices.DeleteFunc(now, func(r request) bool { return r.it != m.loaded })
-	for _, r := range now {
-		m.paused = m.paused || r.typ == "PAUSE"
-	}
 	m.mu.Unlock()
 	for _, r := range now {
 		m.send(r.typ, r.extra)
@@ -962,8 +972,10 @@ func (m *mediaSession) load(it *queueItem) {
 	m.loadReq = id
 	start := m.startOf(it)
 	m.st, m.loaded, m.startItem = playerStatus{CurrentTime: start}, it, nil
-	m.subsOn = it.media.subURL != ""
-	if !it.photo() {
+	if !m.holds(it, "EDIT_TRACKS_INFO") {
+		m.subsOn = it.media.subURL != ""
+	}
+	if !it.photo() && !m.holds(it, "PAUSE") {
 		m.paused = false // a video or song plays as soon as it is loaded
 	}
 	c, tr, media := m.cast, m.transport, it.media
@@ -1129,6 +1141,7 @@ func (m *mediaSession) stepTo(delta int) int {
 func (m *mediaSession) showing(i int) *queueItem {
 	if i != m.index {
 		m.itemLeft = m.opts.Times
+		m.early = nil
 	}
 	m.index = i
 	it := m.items[i]

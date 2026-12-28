@@ -6,6 +6,7 @@ import (
 	"io"
 	"log"
 	"maps"
+	"net"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -770,18 +771,108 @@ func TestCommandsBeforeAnItemIsLoadedReachIt(t *testing.T) {
 	}
 }
 
-// Loading takes the hold off for a song, so the pause that comes after it has
-// to put it back.
-func TestAPauseDuringAConversionHolds(t *testing.T) {
+// What is loaded plays on while the next item is prepared, or converted. A
+// pause is for both, a seek only for the item that clients see.
+func TestCommandsWhileTheNextItemIsPrepared(t *testing.T) {
+	isolate(t)
+	tv := newFakeTV(t)
+	m := newMediaSession(newHelper(), device{ID: "tv", Host: "127.0.0.1", Port: tv.port, Protocols: []string{"chromecast"}}, asSources(linkA, linkB), 0, queueOptions{})
+	go m.run()
+	t.Cleanup(func() { m.Stop(); m.Wait(5 * time.Second) })
+	tvIs := func(state string, at float64) func() bool {
+		return func() bool {
+			m.mu.Lock()
+			defer m.mu.Unlock()
+			return m.st.PlayerState == state && m.st.CurrentTime == at
+		}
+	}
+	next := m.items[1]
+	status := func() string { m.mu.Lock(); defer m.mu.Unlock(); return next.status }
+	eventually(t, "both are ready", func() bool { return status() == "ready" && tvIs("PLAYING", 0)() })
+	m.mu.Lock()
+	next.status = "preparing" // stands for a long conversion
+	m.mu.Unlock()
+	m.control(command{Cmd: "next"})
+	m.control(command{Cmd: "pause"})
+	eventually(t, "the first one holds", tvIs("PAUSED", 0))
+	m.control(command{Cmd: "seek", Position: 30})
+	if early(tvIs("PLAYING", 30)) {
+		t.Error("the first one was moved")
+	}
+	m.mu.Lock()
+	next.status = "ready"
+	m.mu.Unlock()
+	m.ready <- next
+	eventually(t, "the next one is loaded", func() bool { _, loads := tv.log(); return loads[len(loads)-1] == "b.mp4" })
+	eventually(t, "its commands arrive", func() bool { m.mu.Lock(); defer m.mu.Unlock(); return m.loaded == next && len(m.early) == 0 })
+	if st := m.status(); st["paused"] != true || st["index"] != 1 {
+		t.Errorf("state %v", st)
+	}
+}
+
+// loadOn gives a session a connection that swallows everything.
+func loadOn(t *testing.T, m *mediaSession, it *queueItem) {
+	t.Helper()
+	here, there := net.Pipe()
+	t.Cleanup(func() { here.Close() })
+	go io.Copy(io.Discard, there)
+	m.cast = &castConn{conn: here}
+	m.load(it)
+}
+
+// Loading resets what the user chose for the item before it was loaded.
+func TestWhatIsHeldForAnItem(t *testing.T) {
+	photo := "http://127.0.0.1:1/a.jpg"
+	loaded := playerStatus{SessionID: 1, PlayerState: "BUFFERING"}
+	tracks := func(ids ...int) map[string]any { return map[string]any{"activeTrackIds": ids} }
+	for name, c := range map[string]struct {
+		source       string
+		do           func(m *mediaSession)
+		paused, subs bool
+	}{
+		"nothing":                        {linkA, func(m *mediaSession) {}, false, true},
+		"a pause":                        {linkA, func(m *mediaSession) { m.paused = true; m.send("PAUSE", nil) }, true, true},
+		"no pause of an earlier item":    {linkA, func(m *mediaSession) { m.paused = true }, false, true},
+		"a pause of a photo":             {photo, func(m *mediaSession) { m.paused = true; m.send("PAUSE", nil) }, true, true},
+		"a slideshow started after that": {photo, func(m *mediaSession) { m.paused = true; m.send("PAUSE", nil); m.paused = false }, false, true},
+		"subtitles off":                  {linkA, func(m *mediaSession) { m.subsOn = false; m.send("EDIT_TRACKS_INFO", tracks()) }, false, false},
+		"subtitles off and on again": {linkA, func(m *mediaSession) {
+			m.subsOn = false
+			m.send("EDIT_TRACKS_INFO", tracks())
+			m.subsOn = true
+			m.send("EDIT_TRACKS_INFO", tracks(1))
+		}, false, true},
+		"no pause of an item that was replaced": {linkA, func(m *mediaSession) { m.paused = true; m.send("PAUSE", nil); m.edit(asSources(linkB), 0) }, false, false},
+		"no pause of the round before":          {linkA, func(m *mediaSession) { m.paused = true; m.send("PAUSE", nil); m.showing(1); m.showing(0) }, false, true},
+	} {
+		t.Run(name, func(t *testing.T) {
+			m := newMediaSession(newHelper(), device{}, asSources(c.source, linkB), 0, queueOptions{Repeat: "show", Interval: 5})
+			m.items[0].media.subURL = "http://127.0.0.1:1/a.vtt"
+			c.do(m)
+			loadOn(t, m, m.items[0])
+			m.sendEarly()
+			m.st = loaded
+			m.sendEarly()
+			if m.paused != c.paused || m.subsOn != c.subs || len(m.early) > 0 {
+				t.Errorf("paused %v, subtitles %v, %d still to send", m.paused, m.subsOn, len(m.early))
+			}
+		})
+	}
+}
+
+// A Chromecast names the media before its player can take a command.
+func TestNothingIsSentToAPlayerThatHasNothingYet(t *testing.T) {
 	m := newMediaSession(newHelper(), device{}, asSources(linkA), 0, queueOptions{})
+	loadOn(t, m, m.items[0])
+	m.st = playerStatus{SessionID: 1, PlayerState: "IDLE"}
 	m.send("PAUSE", nil)
 	m.sendEarly()
-	if m.paused || len(m.early) != 1 {
-		t.Error("sent before the song was loaded")
+	if len(m.early) != 1 {
+		t.Error("the pause was sent")
 	}
-	m.loaded, m.st = m.items[0], playerStatus{SessionID: 1, PlayerState: "BUFFERING"}
+	m.st.PlayerState = "BUFFERING"
 	m.sendEarly()
-	if !m.paused || len(m.early) > 0 {
-		t.Errorf("held: %v, %d still to send", m.paused, len(m.early))
+	if len(m.early) > 0 {
+		t.Error("the pause wasn't sent")
 	}
 }
