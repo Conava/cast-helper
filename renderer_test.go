@@ -16,6 +16,7 @@ import (
 	"strings"
 	"sync"
 	"testing"
+	"testing/synctest"
 	"time"
 )
 
@@ -626,37 +627,32 @@ func TestMovingAMirrorToARendererKeepsIt(t *testing.T) {
 		for _, id := range []string{"dlna:Study", "sonos:Study"} {
 			for _, listed := range []bool{true, false} {
 				t.Run(fmt.Sprintf("%s to %s, listed: %v", name, id, listed), func(t *testing.T) {
-					isolate(t)
-					t.Setenv("DBUS_SYSTEM_BUS_ADDRESS", "unix:path=/nonexistent")
-					h := newHelper()
-					h.lookupSteps = 3
-					waitForSearches(t, h)
-					events := &testEvents{}
-					h.clients[newClient(events, nil)] = true
-					if listed {
-						h.devices[id] = device{ID: id, Protocols: []string{"dlna"}, upnp: &upnpDevice{}}
-					}
-					s := c.cast(h)
-					h.sess = s
-					h.move(id, nil)
-					t.Cleanup(h.shutdown)
-					if !c.kept {
-						if h.current() == s || slices.Contains(events.errors(), "launchRefused") {
-							t.Errorf("not moved, errors %v", events.errors())
+					synctest.Test(t, func(t *testing.T) {
+						var devs []device
+						if listed {
+							devs = []device{{ID: id, Protocols: []string{"dlna"}, upnp: &upnpDevice{}}}
 						}
-						return
-					}
-					refused := func() bool { return slices.Contains(events.errors(), "launchRefused") }
-					if listed {
-						if !refused() {
-							t.Error("not refused at once")
+						h := helperWithAStuckCast(t, c.cast, devs...)
+						events := &testEvents{}
+						h.clients[newClient(events, nil)] = true
+						s := h.current()
+						h.move(id, nil)
+						if !c.kept {
+							if h.current() == s || len(events.errors()) > 0 {
+								t.Errorf("not moved, errors %v", events.errors())
+							}
+							return
 						}
-					} else { // it could have AirPlay
-						eventually(t, "the refusal", refused)
-					}
-					if h.current() != s || toldToStop(s) || count(events.errors(), "launchRefused") != 1 {
-						t.Errorf("errors %v, stopped: %v", events.errors(), toldToStop(s))
-					}
+						if !listed && id == "dlna:Study" { // it could have AirPlay
+							if len(events.errors()) > 0 {
+								t.Error("refused before the search for it")
+							}
+							time.Sleep(10 * time.Second)
+						}
+						if h.current() != s || toldToStop(s) || !slices.Equal(events.errors(), []string{"launchRefused"}) {
+							t.Errorf("errors %v, stopped: %v", events.errors(), toldToStop(s))
+						}
+					})
 				})
 			}
 		}

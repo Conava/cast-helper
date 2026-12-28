@@ -17,6 +17,7 @@ import (
 	"os"
 	"slices"
 	"strconv"
+	"sync/atomic"
 	"testing"
 	"time"
 )
@@ -26,7 +27,7 @@ type mirrorTV struct {
 	port int
 	cast chan *castConn // the connection of each cast that got its answer
 
-	refuses bool          // to start the app
+	refuses atomic.Bool   // to start the app
 	closed  chan struct{} // each connection that ends
 }
 
@@ -79,7 +80,7 @@ func (tv *mirrorTV) serve(conn net.Conn, udpPort int) {
 		m, _ := parseCastMessage(body)
 		switch typeOf(m.payload) {
 		case "LAUNCH":
-			if tv.refuses {
+			if tv.refuses.Load() {
 				c.send(senderID, nsReceiver, map[string]any{"type": "LAUNCH_ERROR"})
 				continue
 			}
@@ -297,7 +298,7 @@ func TestAMirrorRightAfterAStopWaitsForTheLastOne(t *testing.T) {
 // A mirroring cast that the TV refuses, up to the end of its cleanup.
 func refusedCast(t *testing.T, opts castOptions, portalToken string) (*mirrorTV, *session, func() string) {
 	tv := startMirrorTV(t)
-	tv.refuses = true
+	tv.refuses.Store(true)
 	h, _ := castEvents(t, tv)
 	fakeEncoders(t, "", "nvh264enc")
 	null, err := os.Open(os.DevNull)

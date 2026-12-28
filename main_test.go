@@ -14,6 +14,7 @@ import (
 	"strings"
 	"sync"
 	"testing"
+	"testing/synctest"
 	"time"
 )
 
@@ -268,13 +269,13 @@ func TestLongCommandsAreCutInTheLog(t *testing.T) {
 	}
 }
 
-// castClient is a helper that knows one device, and a client of it.
-func castClient(t *testing.T, d device) (*helper, *client, *testEvents) {
+// castClient is a helper that knows some devices, and a client of it.
+func castClient(t *testing.T, devs ...device) (*helper, *client, *testEvents) {
 	h, events := newHelper(), &testEvents{}
 	waitForSearches(t, h)
 	c := newClient(events, nil)
 	h.clients[c] = true
-	h.setFound(t.Context(), "mdns", []device{d}, nil)
+	h.setFound(t.Context(), "mdns", devs, nil)
 	t.Cleanup(h.shutdown)
 	return h, c, events
 }
@@ -373,38 +374,54 @@ func TestAMovedMirrorKeepsItsOptions(t *testing.T) {
 
 // Clients follow the show by the kind, queue and index of the session.
 func TestAMovedCastThatWaitsShowsItsQueue(t *testing.T) {
+	queue := func(h *helper) activeSession {
+		return newMediaSession(h, device{ID: "tv", Name: "Living room"}, asSources(linkA, linkB), 1, queueOptions{Interval: 8})
+	}
+	mirror := func(h *helper) activeSession { return newSession(h, device{ID: "tv"}, castOptions{}) }
+	for name, c := range map[string]struct {
+		cast     func(*helper) activeSession
+		to, name string
+		kind     string
+	}{
+		"queue":                   {queue, "tv2", "Bedroom", "media"},
+		"queue to an unknown one": {queue, "unknown", "", "media"},
+		"mirror":                  {mirror, "tv2", "Bedroom", "mirror"},
+	} {
+		t.Run(name, func(t *testing.T) {
+			synctest.Test(t, func(t *testing.T) {
+				h := helperWithAStuckCast(t, c.cast, device{ID: "tv2", Name: "Bedroom", Protocols: []string{"chromecast"}})
+				h.move(c.to, nil)
+				st := h.stateEvent()["session"].(map[string]any)
+				if name, known := st["name"]; known != (c.name != "") || known && name != c.name {
+					t.Errorf("waits under the name %v, want %q", name, c.name)
+				}
+				if st["device"] != c.to || st["phase"] != "starting" || st["kind"] != c.kind {
+					t.Errorf("waits as %v", st)
+				}
+				if c.kind == "media" {
+					if queue, _ := st["queue"].([]map[string]any); st["index"] != 1 || st["interval"] != 8 || len(queue) != 2 || queue[1]["source"] != linkB {
+						t.Errorf("waits as %v", st)
+					}
+				}
+			})
+		})
+	}
+}
+
+// helperWithAStuckCast knows some devices and has a cast that never ends, so
+// the next one only waits. It never searches the network. For a synctest
+// bubble, which it leaves without anything still running.
+func helperWithAStuckCast(t *testing.T, cast func(*helper) activeSession, devs ...device) *helper {
 	h := newHelper()
 	h.stopDiscover, h.listShown = func() {}, true
-	h.setFound(t.Context(), "mdns", []device{{ID: "tv2", Name: "Bedroom", Protocols: []string{"chromecast"}}}, nil)
-	m := newMediaSession(h, device{ID: "tv", Name: "Living room"}, asSources(linkA, linkB), 1, queueOptions{Interval: 8})
-	mirror := newSession(h, device{ID: "tv"}, castOptions{})
-	for _, c := range []struct {
-		s        activeSession
-		to, name string
-	}{{m, "tv2", "Bedroom"}, {m, "unknown", ""}, {mirror, "tv2", "Bedroom"}} {
-		h.mu.Lock() // the cast of the last case can still be waiting
-		h.sess = c.s
-		h.running = &runningCast{c.s, owner{}, make(chan struct{})} // it takes its time to end
-		h.quitting = false
-		h.mu.Unlock()
-		m.told.Store(false)
-		h.move(c.to, nil)
-		st := h.stateEvent()["session"].(map[string]any)
-		if name, known := st["name"]; known != (c.name != "") || known && name != c.name {
-			t.Errorf("waits under the name %v, want %q", name, c.name)
-		}
-		if st["device"] != c.to || st["phase"] != "starting" {
-			t.Errorf("waits as %v", st)
-		}
-		if c.s == m {
-			if queue := st["queue"].([]map[string]any); st["kind"] != "media" || st["index"] != 1 || st["interval"] != 8 || len(queue) != 2 || queue[1]["source"] != linkB {
-				t.Errorf("waits as %v", st)
-			}
-		} else if st["kind"] != "mirror" {
-			t.Errorf("waits as %v", st)
-		}
+	h.setFound(t.Context(), "mdns", devs, nil)
+	s := cast(h)
+	h.sess, h.running = s, &runningCast{s, owner{}, make(chan struct{})}
+	t.Cleanup(func() {
 		h.stop()
-	}
+		time.Sleep(stopWait + time.Second) // what waits gives up by then
+	})
+	return h
 }
 
 func TestMovingAgainBeforeItPlaysKeepsThePosition(t *testing.T) {
@@ -426,7 +443,10 @@ func TestQuittingWaitsForACastThatIsStillStopping(t *testing.T) {
 			isolate(t)
 			t.Setenv("DBUS_SYSTEM_BUS_ADDRESS", "unix:path=/nonexistent") // tv2 is searched
 			tv := newFakeTV(t)
-			h, c, events := castClient(t, device{ID: "tv", Host: "127.0.0.1", Port: tv.port, Protocols: []string{"chromecast"}})
+			known := device{ID: "tv", Host: "127.0.0.1", Port: tv.port, Protocols: []string{"chromecast"}}
+			other := known
+			other.ID = "tv2"
+			h, c, events := castClient(t, known, other)
 			h.handle(command{Cmd: "play", Device: "tv", URL: linkA}, c)
 			events.has(t, `"playerState":"PLAYING"`)
 			first := h.current().(*mediaSession)
