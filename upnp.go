@@ -361,6 +361,14 @@ func stillBusy(err error) bool {
 	return errors.Is(err, context.DeadlineExceeded) && !(errors.As(err, &op) && op.Op == "dial")
 }
 
+// xmlText escapes the text of an element. Quotes stay as they are, since some
+// Samsung TVs refuse the description of a song when they are escaped.
+func xmlText(s string) string {
+	var b strings.Builder
+	xml.EscapeText(&b, []byte(s))
+	return strings.NewReplacer("&#34;", `"`, "&#39;", "'").Replace(b.String())
+}
+
 // call runs one action with pairs of argument names and values, and returns
 // what the device answered.
 func (s upnpService) call(ctx context.Context, action string, args ...string) (map[string]string, error) {
@@ -376,7 +384,7 @@ func (s upnpService) call(ctx context.Context, action string, args ...string) (m
 		`<s:Body><u:%s xmlns:u="%s">`, action, s.typ)
 	for i := 0; i+1 < len(args); i += 2 {
 		b.WriteString("<" + args[i] + ">")
-		xml.EscapeText(&b, []byte(args[i+1]))
+		b.WriteString(xmlText(args[i+1]))
 		b.WriteString("</" + args[i] + ">")
 	}
 	fmt.Fprintf(&b, `</u:%s></s:Body></s:Envelope>`, action)

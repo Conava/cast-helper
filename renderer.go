@@ -1,9 +1,7 @@
 package main
 
 import (
-	"bytes"
 	"context"
-	"encoding/xml"
 	"errors"
 	"fmt"
 	"log"
@@ -12,6 +10,7 @@ import (
 	"net/http"
 	"os"
 	"path"
+	"regexp"
 	"slices"
 	"strconv"
 	"strings"
@@ -78,6 +77,7 @@ func (m *mediaSession) newServer(ip string) (*server, error) {
 type renderer struct {
 	dev       *upnpDevice
 	sink      []string // the media types it plays, empty when it doesn't say
+	mp3       bool     // it names the profile MP3, which some need to be told
 	group     *groupVolume
 	volumeMax int
 	volumes   chan float64 // the newest wanted level
@@ -105,6 +105,7 @@ func (r *renderer) learn(ctx context.Context) error {
 			return err
 		}
 		r.sink = playableTypes(answer["Sink"])
+		r.mp3 = mp3Profile.MatchString(answer["Sink"])
 	}
 	if s, ok := r.dev.services[svcRendering]; ok && r.group == nil && s.scpd != "" {
 		if data, err := upnpGet(ctx, s.scpd); err == nil {
@@ -114,9 +115,14 @@ func (r *renderer) learn(ctx context.Context) error {
 	return nil
 }
 
+const maxTypes = 200 // of a device; real ones list about fifty
+
 // playableTypes reads the list of protocol infos, "http-get:*:audio/mpeg:*,…".
 func playableTypes(sink string) (types []string) {
-	for _, info := range strings.Split(sink, ",") {
+	for info := range strings.SplitSeq(sink, ",") {
+		if len(types) == maxTypes {
+			break
+		}
 		f := strings.Split(strings.TrimSpace(info), ":")
 		if len(f) < 3 || f[0] != "http-get" && f[0] != "*" {
 			continue
@@ -141,7 +147,7 @@ func maxVolume(scpd []byte) int {
 	}
 	if decodeXML(scpd, &doc) == nil {
 		for _, v := range doc.Variables {
-			if n, err := strconv.Atoi(strings.TrimSpace(v.Max)); v.Name == "Volume" && err == nil && n > 0 && n <= 1000 {
+			if n, err := strconv.Atoi(strings.TrimSpace(v.Max)); strings.TrimSpace(v.Name) == "Volume" && err == nil && n > 0 && n <= 1000 {
 				return n
 			}
 		}
@@ -371,14 +377,30 @@ func (m *mediaSession) fitRenderer(ctx context.Context, it *queueItem, file, ct 
 	return m.convertSong(ctx, it, file)
 }
 
+const (
+	dlnaPhoto = "DLNA.ORG_OP=01;DLNA.ORG_CI=0;DLNA.ORG_FLAGS=00F00000000000000000000000000000" // not streamed
+	dlnaMP3   = "DLNA.ORG_PN=MP3;"
+)
+
+var mp3Profile = regexp.MustCompile(`DLNA\.ORG_PN=MP3([;,]|$)`)
+
+// features is what DLNA has to say about a media type.
+func (r *renderer) features(ct string) string {
+	switch {
+	case strings.HasPrefix(ct, "image/"):
+		return dlnaPhoto
+	case r.mp3 && extByType(ct) == ".mp3":
+		return dlnaMP3 + dlnaFeatures
+	}
+	return dlnaFeatures
+}
+
 // didl describes an item to the device, for its display.
-func didl(media mediaInfo) string {
-	var b bytes.Buffer
+func (r *renderer) didl(media mediaInfo) string {
+	var b strings.Builder
 	tag := func(name, value string) {
 		if value != "" {
-			b.WriteString("<" + name + ">")
-			xml.EscapeText(&b, []byte(value))
-			b.WriteString("</" + name + ">")
+			b.WriteString("<" + name + ">" + xmlText(value) + "</" + name + ">")
 		}
 	}
 	b.WriteString(`<DIDL-Lite xmlns="urn:schemas-upnp-org:metadata-1-0/DIDL-Lite/" xmlns:dc="http://purl.org/dc/elements/1.1/" ` +
@@ -396,9 +418,7 @@ func didl(media mediaInfo) string {
 		class = "object.item.imageItem.photo"
 	}
 	tag("upnp:class", class)
-	b.WriteString(`<res protocolInfo="http-get:*:` + media.contentType + `:` + dlnaFeatures + `">`)
-	xml.EscapeText(&b, []byte(media.url))
-	b.WriteString("</res></item></DIDL-Lite>")
+	b.WriteString(`<res protocolInfo="http-get:*:` + media.contentType + `:` + r.features(media.contentType) + `">` + xmlText(media.url) + "</res></item></DIDL-Lite>")
 	return b.String()
 }
 
@@ -640,7 +660,7 @@ func (l *rendererLoop) load(it *queueItem) {
 	l.playing, l.next, l.started, l.confirmed, l.touched = it, nil, false, false, true
 	l.loadedAt, l.settled = time.Now(), time.Time{}
 
-	args := []string{"CurrentURI", media.url, "CurrentURIMetaData", didl(media)}
+	args := []string{"CurrentURI", media.url, "CurrentURIMetaData", l.r.didl(media)}
 	err := l.do("SetAVTransportURI", args...)
 	if err != nil && m.ctx.Err() == nil {
 		if refused(err) { // some only take it while stopped
@@ -926,7 +946,7 @@ func (l *rendererLoop) setNext() {
 	}
 	uri, meta := "", ""
 	if want != nil {
-		uri, meta = media.url, didl(media)
+		uri, meta = media.url, l.r.didl(media)
 	}
 	switch err := l.do("SetNextAVTransportURI", "NextURI", uri, "NextURIMetaData", meta); {
 	case refused(err):
