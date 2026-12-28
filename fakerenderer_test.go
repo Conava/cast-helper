@@ -19,7 +19,7 @@ import (
 
 // Tests never search the real network.
 func init() {
-	ssdpFrom = func() []netip.Addr { return nil }
+	ssdp.from = func() []netip.Prefix { return nil }
 	rendererPoll = 20 * time.Millisecond
 }
 
@@ -34,14 +34,16 @@ type fakeRenderer struct {
 	mu       sync.Mutex
 	sink     string // what GetProtocolInfo lists
 	delay    time.Duration
-	hangup   bool              // stops answering
-	onlyStop bool              // answers nothing but Stop
-	status   string            // CurrentTransportStatus, OK when empty
-	noDescs  int               // how often it fails to describe itself first
-	refuses  map[string]string // action -> error code
-	hideURI  bool              // doesn't report what it plays
-	staleURI string            // reports this instead
-	deaf     bool              // never fetches what it is given
+	hangup   bool                 // stops answering
+	onlyStop bool                 // answers nothing but Stop
+	status   string               // CurrentTransportStatus, OK when empty
+	noDescs  int                  // how often it fails to describe itself first
+	descs    int                  // how often it was asked to
+	hears    func(round int) bool // whether it answers the search, always when nil
+	refuses  map[string]string    // action -> error code
+	hideURI  bool                 // doesn't report what it plays
+	staleURI string               // reports this instead
+	deaf     bool                 // never fetches what it is given
 	state    string
 	uri      string
 	meta     string
@@ -81,6 +83,13 @@ func (f *fakeRenderer) did() []string {
 	f.mu.Lock()
 	defer f.mu.Unlock()
 	return slices.Clone(f.calls)
+}
+
+// asked is how often it was asked to describe itself.
+func (f *fakeRenderer) asked() int {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	return f.descs
 }
 
 func (f *fakeRenderer) device() device {
@@ -162,6 +171,7 @@ func (f *fakeRenderer) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 func (f *fakeRenderer) failsNow() bool {
 	f.mu.Lock()
 	defer f.mu.Unlock()
+	f.descs++
 	f.noDescs--
 	return f.noDescs >= 0
 }
@@ -259,21 +269,45 @@ func (f *fakeRenderer) finish(t *testing.T) {
 	})
 }
 
+// loopback is where tests search.
+var loopback = netip.MustParsePrefix("127.0.0.1/8")
+
+// searches counts the rounds of a search on loopback. Each has its own port.
+type searches struct {
+	mu     sync.Mutex
+	count  int
+	last   net.Addr
+	before func(to net.Addr)
+}
+
+// also makes others answer, ahead of the fakes.
+func (s *searches) also(answer func(to net.Addr)) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.before = answer
+}
+
+func (s *searches) rounds() int {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return s.count
+}
+
 // answerSearches makes the fakes answer a search on loopback instead of the
 // real network.
-func answerSearches(t *testing.T, fakes ...*fakeRenderer) {
+func answerSearches(t *testing.T, fakes ...*fakeRenderer) *searches {
 	t.Helper()
 	conn, err := net.ListenPacket("udp4", "127.0.0.1:0")
 	if err != nil {
 		t.Fatal(err)
 	}
-	addr, from, port, every := ssdpAddr, ssdpFrom, ssdpPort, ssdpEvery
-	ssdpAddr, ssdpPort, ssdpEvery = conn.LocalAddr().String(), 0, 200*time.Millisecond
-	ssdpFrom = func() []netip.Addr { return []netip.Addr{netip.MustParseAddr("127.0.0.1")} }
+	was := ssdp
+	ssdp = searchSettings{conn.LocalAddr().String(), 0, func() []netip.Prefix { return []netip.Prefix{loopback} }, 200 * time.Millisecond}
 	t.Cleanup(func() {
 		conn.Close()
-		ssdpAddr, ssdpFrom, ssdpPort, ssdpEvery = addr, from, port, every
+		ssdp = was
 	})
+	s := &searches{}
 	go func() {
 		buf := make([]byte, 2048)
 		for {
@@ -284,21 +318,28 @@ func answerSearches(t *testing.T, fakes ...*fakeRenderer) {
 			if !strings.HasPrefix(string(buf[:n]), "M-SEARCH * HTTP/1.1\r\n") {
 				continue
 			}
+			s.mu.Lock()
+			if s.last == nil || s.last.String() != from.String() {
+				s.count, s.last = s.count+1, from
+			}
+			round, before := s.count, s.before
+			s.mu.Unlock()
+			if before != nil {
+				before(from)
+			}
 			for _, f := range fakes {
 				f.mu.Lock()
-				silent := f.hangup
+				silent := f.hangup || f.hears != nil && !f.hears(round)
 				f.mu.Unlock()
 				if !silent {
-					fmt.Fprintf(packetTo{conn, from}, "HTTP/1.1 200 OK\r\nST: x\r\nLOCATION: %s\r\n\r\n", f.location())
+					conn.WriteTo(foundAt(f.location()), from)
 				}
 			}
 		}
 	}()
+	return s
 }
 
-type packetTo struct {
-	net.PacketConn
-	to net.Addr
+func foundAt(location string) []byte {
+	return fmt.Appendf(nil, "HTTP/1.1 200 OK\r\nST: x\r\nLOCATION: %s\r\n\r\n", location)
 }
-
-func (p packetTo) Write(b []byte) (int, error) { return p.WriteTo(b, p.to) }

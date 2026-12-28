@@ -168,8 +168,10 @@ type helper struct {
 	found        map[string][]device // the parts of devices, by how they were found
 	noCast       []string
 	stopDiscover context.CancelFunc
-	listShown    bool // some client shows the device list
-	lookups      int  // starts waiting for their device
+	searchAgain  chan struct{} // makes the search for renderers ask again at once
+	searchDone   chan struct{} // closed once that search has given back its port
+	listShown    bool          // some client shows the device list
+	lookups      int           // starts waiting for their device
 	sess         activeSession
 	owner        owner // the client that started sess
 	// The portal's restore tokens are single use: the newest one is kept for
@@ -494,7 +496,15 @@ func (h *helper) updateDiscoveryLocked() {
 	if wanted && h.stopDiscover == nil {
 		ctx, cancel := context.WithCancel(context.Background())
 		h.stopDiscover = cancel
-		go searchRenderers(ctx, func(devs []device) { h.setFound(ctx, "upnp", devs, nil) })
+		settings, again, last, done := ssdp, make(chan struct{}, 1), h.searchDone, make(chan struct{})
+		h.searchAgain, h.searchDone = again, done
+		go func() {
+			defer close(done)
+			if last != nil {
+				<-last
+			}
+			searchRenderers(ctx, settings, again, func(devs []device) { h.setFound(ctx, "upnp", devs, nil) })
+		}()
 		go func() {
 			err := discover(ctx, func(devs []device, noCast []string) { h.setFound(ctx, "mdns", devs, noCast) })
 			if err != nil && ctx.Err() == nil {
@@ -526,7 +536,9 @@ func (h *helper) lookup(id string) (device, bool) {
 		return d, true
 	}
 	h.lookups++
+	searching := h.stopDiscover != nil
 	h.updateDiscoveryLocked()
+	again := h.searchAgain
 	h.mu.Unlock()
 	defer func() {
 		h.mu.Lock()
@@ -534,7 +546,14 @@ func (h *helper) lookup(id string) (device, bool) {
 		h.updateDiscoveryLocked()
 		h.mu.Unlock()
 	}()
-	for range 30 {
+	for i := range 30 {
+		// A round of the search is longer than this wait, so don't leave it at that.
+		if i == 15 || i == 0 && searching {
+			select {
+			case again <- struct{}{}:
+			default:
+			}
+		}
 		time.Sleep(200 * time.Millisecond)
 		h.mu.Lock()
 		d, ok = h.devices[id]

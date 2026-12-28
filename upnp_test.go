@@ -1,20 +1,25 @@
 package main
 
 import (
+	"compress/gzip"
 	"context"
 	"encoding/json"
 	"errors"
 	"fmt"
 	"io"
+	"log"
 	"net"
 	"net/http"
 	"net/http/httptest"
 	"net/netip"
 	"net/url"
+	"os"
 	"reflect"
 	"slices"
+	"strconv"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 )
@@ -291,7 +296,7 @@ func FuzzDescription(f *testing.F) {
 }
 
 func TestSearchAnswers(t *testing.T) {
-	lan := netip.MustParseAddr("192.168.1.9")
+	lan, network := netip.MustParseAddr("192.168.1.9"), netip.MustParsePrefix("192.168.1.2/24")
 	for name, c := range map[string]struct {
 		from     netip.Addr
 		status   string
@@ -305,9 +310,10 @@ func TestSearchAnswers(t *testing.T) {
 		"https":             {lan, "200 OK", "https://192.168.1.9/desc.xml", false},
 		"nothing":           {lan, "200 OK", "", false},
 		"an error":          {lan, "500 No", descriptionURL, false},
+		"another network":   {netip.MustParseAddr("192.168.2.1"), "200 OK", "http://192.168.2.1/desc.xml", false},
 		"from the internet": {netip.MustParseAddr("93.184.216.34"), "200 OK", "http://93.184.216.34/desc.xml", false},
 	} {
-		_, ok := parseSearchAnswer([]byte("HTTP/1.1 "+c.status+"\r\nLocation: "+c.location+"\r\n\r\n"), c.from)
+		_, ok := parseSearchAnswer([]byte("HTTP/1.1 "+c.status+"\r\nLocation: "+c.location+"\r\n\r\n"), c.from, network)
 		if ok != c.want {
 			t.Errorf("%s: accepted %v, want %v", name, ok, c.want)
 		}
@@ -332,7 +338,7 @@ func TestSearchAnswers(t *testing.T) {
 		"one word":                {"HTTP/1.1", false},
 		"an endless address":      {"HTTP/1.1 200 OK\r\n" + where + strings.Repeat("a", maxUPnPLink) + "\r\n\r\n", false},
 	} {
-		if link, ok := parseSearchAnswer([]byte(c.answer), lan); ok != c.want || ok && link != descriptionURL {
+		if link, ok := parseSearchAnswer([]byte(c.answer), lan, network); ok != c.want || ok && link != descriptionURL {
 			t.Errorf("%s: got %q %v, want %v", name, link, ok, c.want)
 		}
 	}
@@ -345,16 +351,38 @@ func TestDeviceAnswersAreLimited(t *testing.T) {
 		switch r.URL.Path {
 		case "/huge":
 			io.Copy(w, io.LimitReader(zeros{}, 10<<20))
+		case "/compressed":
+			w.Header().Set("Content-Encoding", "gzip")
+			z := gzip.NewWriter(w)
+			defer z.Close()
+			io.Copy(z, io.LimitReader(zeros{}, 1<<30))
 		case "/away":
 			http.Redirect(w, r, elsewhere.URL, http.StatusFound)
+		case "/silent":
+			<-r.Context().Done()
+		case "/endless":
+			for r.Context().Err() == nil {
+				io.WriteString(w, " ")
+				w.(http.Flusher).Flush()
+				time.Sleep(50 * time.Millisecond)
+			}
 		}
 	}))
 	defer srv.Close()
-	for _, path := range []string{"/huge", "/away"} {
-		if b, err := upnpGet(t.Context(), srv.URL+path); err == nil {
-			t.Errorf("%s: read %d bytes", path, len(b))
-		}
+	ctx, cancel := context.WithTimeout(t.Context(), 60*time.Second)
+	defer cancel()
+	var asking sync.WaitGroup
+	for _, path := range []string{"/huge", "/compressed", "/away", "/silent", "/endless"} {
+		asking.Go(func() {
+			if b, err := upnpGet(ctx, srv.URL+path); err == nil {
+				t.Errorf("%s: read %d bytes", path, len(b))
+			}
+			if ctx.Err() != nil {
+				t.Errorf("%s: no limit in time", path)
+			}
+		})
 	}
+	asking.Wait()
 }
 
 type zeros struct{}
@@ -391,8 +419,9 @@ func TestSonosGroups(t *testing.T) {
 
 // deviceLists collects what a search reports.
 type deviceLists struct {
-	mu   sync.Mutex
-	last string
+	mu    sync.Mutex
+	lists []string
+	last  []device
 }
 
 func (l *deviceLists) add(devs []device) {
@@ -403,13 +432,44 @@ func (l *deviceLists) add(devs []device) {
 		b, _ := json.Marshal(map[string]any{"id": d.ID, "name": d.Name, "speakers": d.Speakers})
 		names = append(names, string(b))
 	}
-	l.last = strings.Join(names, " ")
+	l.lists, l.last = append(l.lists, strings.Join(names, " ")), devs
+}
+
+// all are the lists so far.
+func (l *deviceLists) all() []string {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	return slices.Clone(l.lists)
 }
 
 func (l *deviceLists) get() string {
+	if all := l.all(); len(all) > 0 {
+		return all[len(all)-1]
+	}
+	return ""
+}
+
+// at is the address a device is controlled at.
+func (l *deviceLists) at(id string) string {
 	l.mu.Lock()
 	defer l.mu.Unlock()
-	return l.last
+	for _, d := range l.last {
+		if d.ID == id {
+			return d.upnp.services[svcTransport].control
+		}
+	}
+	return ""
+}
+
+// startSearch searches until the test ends. again starts a round at once.
+func startSearch(t *testing.T) (lists *deviceLists, again chan struct{}) {
+	t.Helper()
+	ctx, cancel := context.WithCancel(t.Context())
+	lists, again = &deviceLists{}, make(chan struct{}, 1)
+	settings, done := ssdp, make(chan struct{})
+	go func() { searchRenderers(ctx, settings, again, lists.add); close(done) }()
+	t.Cleanup(func() { cancel(); <-done })
+	return lists, again
 }
 
 // A start waits 6 seconds for its device, less than a round of the search.
@@ -417,15 +477,9 @@ func TestADescriptionThatFailsOnceIsReadAgainInTheSameRound(t *testing.T) {
 	f := newFakeRenderer(t, "Study", false)
 	f.noDescs = 1
 	answerSearches(t, f)
-	ssdpEvery = 2 * time.Second
-	ctx, cancel := context.WithCancel(t.Context())
-	lists, done := &deviceLists{}, make(chan struct{})
-	go func() { searchRenderers(ctx, lists.add); close(done) }()
-	defer func() { cancel(); <-done }()
-	time.Sleep(time.Second)
-	if lists.get() == "" {
-		t.Error("not found")
-	}
+	ssdp.every = 5 * time.Second // it asks a second time after a tenth of that
+	lists, _ := startSearch(t)
+	eventually(t, "found in the first round", func() bool { return lists.get() != "" })
 }
 
 func TestSearchFindsRenderersAndSonosGroups(t *testing.T) {
@@ -434,10 +488,7 @@ func TestSearchFindsRenderersAndSonosGroups(t *testing.T) {
 	living.topology = `<ZoneGroupState><ZoneGroups>` + kitchen + joined + `</ZoneGroups></ZoneGroupState>`
 	hall.topology = living.topology
 	answerSearches(t, receiver, living, hall)
-	ctx, cancel := context.WithCancel(t.Context())
-	lists, done := &deviceLists{}, make(chan struct{})
-	go func() { searchRenderers(ctx, lists.add); close(done) }()
-	defer func() { cancel(); <-done }()
+	lists, _ := startSearch(t)
 
 	const study = `{"id":"dlna:Study-receiver","name":"Study receiver","speakers":0}`
 	both := `{"id":"sonos:Living-room","name":"Living room + Hallway","speakers":2}`
@@ -465,23 +516,9 @@ func TestSearchFindsRenderersAndSonosGroups(t *testing.T) {
 	receiver.set(func() { receiver.hangup = true })
 	hall.set(func() { hall.hangup = true })
 	eventually(t, "what is switched off goes away", list(`{"id":"sonos:Living-room","name":"Living room","speakers":1}`))
-	time.Sleep(2 * ssdpEvery)
+	time.Sleep(2 * ssdp.every)
 	if !list(`{"id":"sonos:Living-room","name":"Living room","speakers":1}`)() {
 		t.Errorf("list changed again: %s", lists.get())
-	}
-}
-
-// One host that answers for many devices must not keep the others out.
-func TestAHostCantFillTheSearch(t *testing.T) {
-	found := foundDevices{}
-	for i := range 200 {
-		found.answered(fmt.Sprintf("http://192.168.1.66/%d", i), 1)
-	}
-	if found.answered("http://192.168.1.9/desc.xml", 1) == nil {
-		t.Error("no room for another host")
-	}
-	if len(found) != maxPerHost+1 {
-		t.Errorf("%d descriptions kept", len(found))
 	}
 }
 
@@ -489,32 +526,15 @@ func TestAFailedGroupRequestKeepsTheGroup(t *testing.T) {
 	living, hall := newFakeRenderer(t, "Living room", true), newFakeRenderer(t, "Hallway", true)
 	living.topology = `<ZoneGroups>` + joined + `</ZoneGroups>`
 	hall.topology = living.topology
-	answerSearches(t, living, hall)
-	ctx, cancel := context.WithCancel(t.Context())
-	var mu sync.Mutex
-	var lists []string
-	done := make(chan struct{})
-	go func() {
-		searchRenderers(ctx, func(devs []device) {
-			mu.Lock()
-			defer mu.Unlock()
-			line := ""
-			for _, d := range devs {
-				line += d.Name + ";"
-			}
-			lists = append(lists, line)
-		})
-		close(done)
-	}()
-	get := func() []string { mu.Lock(); defer mu.Unlock(); return slices.Clone(lists) }
-	eventually(t, "the group", func() bool { return len(get()) > 0 })
+	rounds := answerSearches(t, living, hall).rounds
+	lists, _ := startSearch(t)
+	eventually(t, "the group", func() bool { return lists.get() != "" })
 	for _, f := range []*fakeRenderer{living, hall} {
 		f.set(func() { f.refuses["GetZoneGroupState"] = "501" })
 	}
-	time.Sleep(3 * ssdpEvery)
-	cancel()
-	<-done
-	if got := get(); !slices.Equal(got, []string{"Living room + Hallway;"}) {
+	end := rounds() + 3
+	eventually(t, "three rounds", func() bool { return rounds() > end })
+	if got := lists.all(); !slices.Equal(got, []string{`{"id":"sonos:Living-room","name":"Living room + Hallway","speakers":2}`}) {
 		t.Errorf("lists %q", got)
 	}
 }
@@ -530,28 +550,451 @@ func TestASpeakerWithoutAKnownGroupIsNotListed(t *testing.T) {
 	}
 }
 
-func TestNothingIsSentOnceTheSearchIsOff(t *testing.T) {
-	answerSearches(t)
-	conn, err := net.ListenPacket("udp4", "127.0.0.1:0")
+func TestADeviceMissesOneRound(t *testing.T) {
+	f := newFakeRenderer(t, "Study", false)
+	f.hears = func(round int) bool { return round != 3 }
+	rounds := answerSearches(t, f).rounds
+	lists, _ := startSearch(t)
+	eventually(t, "some rounds", func() bool { return rounds() >= 6 })
+	if got := lists.all(); len(got) != 1 || got[0] == "" {
+		t.Errorf("lists %q", got)
+	}
+}
+
+// twins are two devices with the same id. In the order of their addresses the
+// second comes first.
+func twins(t *testing.T) (first, second *fakeRenderer) {
+	first, second = newFakeRenderer(t, "Study", false), newFakeRenderer(t, "Study", false)
+	if first.location() < second.location() {
+		first, second = second, first
+	}
+	return first, second
+}
+
+func TestADeviceComesBackAtAnotherAddress(t *testing.T) {
+	old, now := twins(t)
+	now.hears = func(round int) bool { return round > 1 }
+	answerSearches(t, old, now)
+	ssdp.every = time.Hour // so that the old address isn't forgotten for its silence
+	lists, again := startSearch(t)
+	eventually(t, "the old address", func() bool { return strings.HasPrefix(lists.at("dlna:Study"), old.URL) })
+	old.set(func() { old.hangup = true })
+	old.Close()
+	again <- struct{}{}
+	eventually(t, "the new address", func() bool { return strings.HasPrefix(lists.at("dlna:Study"), now.URL) })
+}
+
+func TestTheFirstOfTwoDevicesWithOneIdCounts(t *testing.T) {
+	real, copied := twins(t)
+	copied.hears = func(round int) bool { return round > 1 }
+	other := newFakeRenderer(t, "Other", false)
+	other.hears = func(int) bool { return real.asked() > 1 } // once the first one was checked
+	answerSearches(t, real, copied, other)
+	ssdp.every = 5 * time.Second
+	lists, again := startSearch(t)
+	eventually(t, "the first one", func() bool { return lists.get() != "" })
+	again <- struct{}{}
+	eventually(t, "another device", func() bool { return strings.Contains(lists.get(), "Other") })
+	if at := lists.at("dlna:Study"); !strings.HasPrefix(at, real.URL) || len(lists.all()) != 2 {
+		t.Errorf("controlled at %s, want %s; lists %q", at, real.URL, lists.all())
+	}
+}
+
+func TestWhichAddressOfADeviceStays(t *testing.T) {
+	dev := func(id string) *upnpDevice { return &upnpDevice{id: id} }
+	at := func(l string) string { return "http://192.168.1.9:" + l + "/" }
+	read := func(f foundDevices, l, id string, round int) []*foundDevice {
+		return f.described(searchAnswer{location: at(l), dev: dev(id)}, round)
+	}
+	order := func(f foundDevices) (l []string) {
+		for _, a := range f.listed() {
+			l = append(l, a.location)
+		}
+		return l
+	}
+	broken := searchAnswer{location: at("2"), err: errors.New("HTTP 404")}
+
+	f := foundDevices{}
+	for _, l := range []string{"2", "1"} {
+		f.answered(at(l), 1)
+	}
+	if check := read(f, "2", "a", 1); check != nil {
+		t.Errorf("checks %v for a new device", check)
+	}
+	if check := read(f, "1", "a", 1); len(check) != 1 || check[0].location != at("2") {
+		t.Errorf("checks %v when the id is found again", check)
+	}
+	if got := order(f); !slices.Equal(got, []string{at("2"), at("1")}) {
+		t.Errorf("order %v, want the first one first", got)
+	}
+	// Its answer to the next search is missing while the other one's isn't.
+	f.answered(at("1"), 2)
+	if check := f.endRound(2); len(check) != 1 || check[0].location != at("2") {
+		t.Errorf("checks %v after its silence", check)
+	}
+	if check := f.described(broken, 3); len(check) != 1 || len(f) != 2 {
+		t.Errorf("checks %v, keeps %v after one failure", check, order(f))
+	}
+	if f.described(broken, 3); !slices.Equal(order(f), []string{at("1")}) {
+		t.Errorf("keeps %v after two failures", order(f))
+	}
+	// One that is alone stays until it is silent for some rounds.
+	for range 5 {
+		f.described(searchAnswer{location: at("1"), err: broken.err}, 3)
+	}
+	if f.endRound(4); len(f) != 1 {
+		t.Error("gone after failures, though it answers searches")
+	}
+	if f.endRound(5); len(f) != 0 {
+		t.Error("kept though it is silent")
+	}
+
+	// Nobody at the old address: gone at once.
+	f = foundDevices{}
+	for _, l := range []string{"1", "2"} {
+		f.answered(at(l), 1)
+		read(f, l, "a", 1)
+	}
+	f.described(searchAnswer{location: at("1"), err: fmt.Errorf("get: %w", &net.OpError{Op: "dial", Err: errors.New("no route to host")})}, 1)
+	if !slices.Equal(order(f), []string{at("2")}) {
+		t.Errorf("keeps %v though nobody is at the first address", order(f))
+	}
+
+	// Taking over an id later doesn't give a device its place.
+	f = foundDevices{}
+	for _, l := range []string{"1", "2"} {
+		f.answered(at(l), 1)
+	}
+	read(f, "1", "other", 1)
+	read(f, "2", "a", 1)
+	if check := read(f, "1", "a", 7); len(check) != 1 || !slices.Equal(order(f), []string{at("2"), at("1")}) {
+		t.Errorf("order %v, checks %v", order(f), check)
+	}
+}
+
+func TestADeviceIsRenamed(t *testing.T) {
+	f := newFakeRenderer(t, "Study", false)
+	rounds := answerSearches(t, f).rounds
+	ssdp.every = 100 * time.Millisecond
+	lists, _ := startSearch(t)
+	eventually(t, "found", func() bool { return lists.get() != "" })
+	f.set(func() { f.noDescs = 1 << 20 }) // keeps its name while it doesn't describe itself
+	end := rounds() + 2*rereadAfter
+	eventually(t, "some rounds", func() bool { return rounds() >= end })
+	if got := lists.all(); len(got) != 1 {
+		t.Errorf("lists %q", got)
+	}
+	f.set(func() { f.name, f.udn, f.noDescs = "Office", "uuid:Study", 0 })
+	eventually(t, "the new name", func() bool { return strings.Contains(lists.get(), "Office") })
+}
+
+// Media servers and routers answer too, and are of no use here.
+func TestDescriptionsAreNotReadInEveryRound(t *testing.T) {
+	for _, services := range []string{"", service("AVTransport", "/av")} {
+		var reads, atFive atomic.Int32
+		f := &fakeRenderer{Server: httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			reads.Add(1)
+			io.WriteString(w, describeDevice("A", "uuid:1", services))
+		}))}
+		defer f.Close()
+		f.hears = func(round int) bool {
+			if round == 5 {
+				atFive.CompareAndSwap(0, reads.Load())
+			}
+			return true
+		}
+		answerSearches(t, f)
+		ssdp.every = 100 * time.Millisecond
+		startSearch(t)
+		eventually(t, "five rounds", func() bool { return atFive.Load() > 0 })
+		if n := atFive.Load(); n != 1 {
+			t.Errorf("read %d times in 4 rounds", n)
+		}
+	}
+}
+
+// crowd makes many devices on several hosts answer. Without a handler nothing
+// is there to describe them, as when the sender of an answer is made up.
+func crowd(t *testing.T, hosts, each int, handler http.Handler) (answer func(to net.Addr)) {
+	t.Helper()
+	port := "9"
+	var ports []string
+	var conns []net.PacketConn
+	for i := range hosts {
+		ip := fmt.Sprintf("127.0.1.%d", i+1)
+		if handler != nil {
+			ln, err := net.Listen("tcp4", ip+":0")
+			if err != nil {
+				t.Fatal(err)
+			}
+			srv := &httptest.Server{Listener: ln, Config: &http.Server{Handler: handler}}
+			srv.Start()
+			t.Cleanup(srv.Close)
+			_, port, _ = net.SplitHostPort(ln.Addr().String())
+		}
+		conn, err := net.ListenPacket("udp4", ip+":0")
+		if err != nil {
+			t.Fatal(err)
+		}
+		t.Cleanup(func() { conn.Close() })
+		conns = append(conns, conn)
+		ports = append(ports, port)
+	}
+	return func(to net.Addr) {
+		for i, conn := range conns {
+			for j := range each {
+				conn.WriteTo(foundAt(fmt.Sprintf("http://127.0.1.%d:%s/%d", i+1, ports[i], j)), to)
+			}
+		}
+	}
+}
+
+func TestMadeUpAnswersDontKeepADeviceOut(t *testing.T) {
+	f := newFakeRenderer(t, "Study", false)
+	s := answerSearches(t, f)
+	s.also(crowd(t, maxUnread/maxPerHost+2, maxPerHost, nil))
+	lists, _ := startSearch(t)
+	eventually(t, "the device", func() bool { return lists.get() != "" })
+}
+
+func TestTheSearchHasALimit(t *testing.T) {
+	handler := http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		io.WriteString(w, describeDevice("A", "uuid:"+strings.ReplaceAll(r.Host+r.URL.Path, "/", "."), service("AVTransport", "/av")))
+	})
+	s := answerSearches(t)
+	s.also(crowd(t, maxRenderers/maxPerHost+2, maxPerHost, handler))
+	lists, _ := startSearch(t)
+	size := func() int { return strings.Count(lists.get(), `"id"`) }
+	eventually(t, "a full list", func() bool { return size() >= maxRenderers })
+	end := s.rounds() + 2
+	eventually(t, "two more rounds", func() bool { return s.rounds() >= end })
+	if n := size(); n != maxRenderers {
+		t.Errorf("%d devices, want %d", n, maxRenderers)
+	}
+}
+
+// One host that answers for many devices must not keep the others out, nor
+// answers in its name keep out its own.
+func TestAHostCantFillTheSearch(t *testing.T) {
+	found := foundDevices{}
+	answer := func(host string, n int) *foundDevice {
+		e := found.answered(fmt.Sprintf("http://%s/%d", host, n), 1)
+		if e != nil {
+			e.asking = true
+		}
+		return e
+	}
+	for i := range 200 {
+		answer("192.168.1.66", i)
+	}
+	if len(found) != maxPerHost {
+		t.Errorf("%d descriptions kept", len(found))
+	}
+	if answer("192.168.1.9", 0) == nil {
+		t.Error("no room for another host")
+	}
+	for i := range 200 {
+		answer(fmt.Sprintf("192.168.2.%d", i), 0)
+	}
+	if len(found) != maxUnread || answer("192.168.1.10", 0) != nil {
+		t.Errorf("%d descriptions waiting", len(found))
+	}
+	found.described(searchAnswer{location: "http://192.168.1.66/3", err: errors.New("HTTP 404")}, 1)
+	if answer("192.168.1.66", 300) == nil || found["http://192.168.1.66/3"] != nil || len(found) != maxUnread {
+		t.Error("the one that failed keeps its place")
+	}
+	found.described(searchAnswer{location: "http://192.168.2.5/0", err: errors.New("HTTP 404")}, 1)
+	if answer("192.168.1.66", 301) != nil || answer("192.168.1.10", 0) == nil {
+		t.Error("the place of the one that failed goes to a host with many instead of a new one")
+	}
+}
+
+func TestAnErrorOfADeviceIsShortInTheLog(t *testing.T) {
+	logged := &syncBuffer{}
+	log.SetOutput(logged)
+	debug.Store(true)
+	t.Cleanup(func() { log.SetOutput(os.Stderr); debug.Store(false) })
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		io.WriteString(w, "<"+strings.Repeat("A", 200<<10)+"/>")
+	}))
+	defer srv.Close()
+	answerSearches(t, &fakeRenderer{Server: srv})
+	startSearch(t)
+	eventually(t, "a line in the log", func() bool { return strings.Contains(logged.String(), srv.URL) })
+	if n := len(logged.String()); n > 4*maxLogged {
+		t.Errorf("%d KB logged", n>>10)
+	}
+}
+
+// listener receives what a search sends instead of a device.
+func listener(t *testing.T) *net.UDPConn {
+	t.Helper()
+	conn, err := net.ListenUDP("udp4", net.UDPAddrFromAddrPort(netip.AddrPortFrom(loopback.Addr(), 0)))
 	if err != nil {
 		t.Fatal(err)
 	}
-	defer conn.Close()
-	ssdpAddr, ssdpEvery = conn.LocalAddr().String(), time.Second
+	t.Cleanup(func() { conn.Close() })
+	ssdp.addr = conn.LocalAddr().String()
+	return conn
+}
+
+// next is the port the next message comes from.
+func next(t *testing.T, conn *net.UDPConn) int {
+	t.Helper()
+	conn.SetReadDeadline(time.Now().Add(20 * time.Second))
+	_, from, err := conn.ReadFromUDPAddrPort(make([]byte, 2048))
+	if err != nil {
+		t.Fatal(err)
+	}
+	return int(from.Port())
+}
+
+func TestNothingIsSentOnceTheSearchIsOff(t *testing.T) {
+	answerSearches(t)
+	conn := listener(t)
+	ssdp.every = time.Second
 	ctx, cancel := context.WithCancel(t.Context())
-	wait := search(ctx, make(chan searchAnswer))
-	buf := make([]byte, 2048)
-	conn.SetReadDeadline(time.Now().Add(5 * time.Second))
+	wait := search(ctx, ssdp, ssdp.from(), make(chan searchAnswer))
 	for range ssdpTargets {
-		if _, _, err := conn.ReadFrom(buf); err != nil {
-			t.Fatal(err)
-		}
+		next(t, conn)
 	}
 	cancel()
 	wait()
 	conn.SetReadDeadline(time.Now().Add(300 * time.Millisecond))
+	buf := make([]byte, 2048)
 	if n, _, err := conn.ReadFrom(buf); err == nil {
 		t.Errorf("sent again: %q", buf[:n])
+	}
+}
+
+// Firewalls let in the answers to this one port only.
+func TestTheSearchUsesItsPort(t *testing.T) {
+	answerSearches(t)
+	conn := listener(t)
+	ssdp.every = time.Hour
+	usual := listener(t) // a port that is free once this is closed
+	ssdp.addr, ssdp.port = conn.LocalAddr().String(), usual.LocalAddr().(*net.UDPAddr).Port
+	usual.Close()
+	for range 200 { // the port is free again after each wait
+		ctx, cancel := context.WithCancel(t.Context())
+		wait := search(ctx, ssdp, ssdp.from(), make(chan searchAnswer))
+		for range ssdpTargets {
+			if port := next(t, conn); port != ssdp.port {
+				t.Fatalf("searched from port %d, want %d", port, ssdp.port)
+			}
+		}
+		cancel()
+		wait()
+	}
+
+	taken, err := net.ListenPacket("udp4", net.JoinHostPort("127.0.0.1", strconv.Itoa(ssdp.port)))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer taken.Close()
+	ctx, cancel := context.WithCancel(t.Context())
+	wait := search(ctx, ssdp, ssdp.from(), make(chan searchAnswer))
+	defer wait()
+	defer cancel()
+	next(t, conn)
+}
+
+// A device list that is closed and opened again, or closed right before a start.
+func TestASearchWaitsForThePortOfTheLastOne(t *testing.T) {
+	t.Setenv("DBUS_SYSTEM_BUS_ADDRESS", "unix:path=/nonexistent")
+	answerSearches(t)
+	starts, release := make(chan int, 100), make(chan struct{})
+	n := 0
+	ssdp.from = func() []netip.Prefix { // only one search at a time may call this
+		n++
+		starts <- n
+		<-release
+		return nil
+	}
+	h := newHelper()
+	c := newClient(io.Discard, nil)
+	h.clients[c] = true
+	h.setDiscovery(c, true)
+	<-starts
+	h.setDiscovery(c, false)
+	h.setDiscovery(c, true)
+	time.Sleep(100 * time.Millisecond)
+	if len(starts) > 0 {
+		t.Error("searched before the last search had ended")
+	}
+	close(release)
+	<-starts
+	h.setDiscovery(c, false)
+	<-h.searchDone
+}
+
+func TestNetworksToSearch(t *testing.T) {
+	const up = net.FlagUp | net.FlagMulticast
+	cidr := func(list ...string) (addrs []net.Addr) {
+		for _, s := range list {
+			ip, n, err := net.ParseCIDR(s)
+			if err != nil {
+				t.Fatal(err)
+			}
+			addrs = append(addrs, &net.IPNet{IP: ip, Mask: n.Mask})
+		}
+		return addrs
+	}
+	for name, c := range map[string]struct {
+		flags net.Flags
+		addrs []net.Addr
+		want  string
+	}{
+		"a home network":             {up | net.FlagBroadcast, cidr("192.168.1.2/24", "fe80::1/64", "2001:db8::1/64"), "[192.168.1.2/24]"},
+		"two networks":               {up, cidr("169.254.7.7/16", "192.168.1.2/24", "10.0.0.2/8"), "[169.254.7.7/16 192.168.1.2/24 10.0.0.2/8]"},
+		"two addresses in a network": {up, cidr("192.168.1.2/24", "192.168.1.3/24"), "[192.168.1.2/24]"},
+		"an address on the internet": {up, cidr("93.184.216.34/24"), "[]"},
+		"switched off":               {net.FlagMulticast, cidr("192.168.1.2/24"), "[]"},
+		"no multicast":               {net.FlagUp, cidr("192.168.1.2/24"), "[]"},
+		"a tunnel":                   {up | net.FlagPointToPoint, cidr("10.8.0.2/24"), "[]"},
+		"this computer only":         {up | net.FlagLoopback, cidr("127.0.0.1/8"), "[]"},
+	} {
+		if got := fmt.Sprint(networksOf(c.flags, c.addrs)); got != c.want {
+			t.Errorf("%s: %s, want %s", name, got, c.want)
+		}
+	}
+}
+
+// Rounds are too long to wait for the next one in the next tests.
+func TestANetworkThatComesBackIsSearchedAtOnce(t *testing.T) {
+	answerSearches(t, newFakeRenderer(t, "Study", false))
+	var online atomic.Bool
+	asked := make(chan struct{}, 100)
+	ssdp.every = time.Hour
+	ssdp.from = func() []netip.Prefix {
+		on := online.Load()
+		asked <- struct{}{}
+		if on {
+			return []netip.Prefix{loopback}
+		}
+		return nil
+	}
+	lists, _ := startSearch(t)
+	<-asked
+	online.Store(true)
+	eventually(t, "found", func() bool { return lists.get() != "" })
+}
+
+// It asks right away and once more, for a device that is just starting.
+func TestALookupDoesntWaitForTheNextRound(t *testing.T) {
+	t.Setenv("DBUS_SYSTEM_BUS_ADDRESS", "unix:path=/nonexistent")
+	f := newFakeRenderer(t, "Study", false)
+	f.hears = func(round int) bool { return round > 2 }
+	rounds := answerSearches(t, f).rounds
+	ssdp.every = time.Hour
+	h := newHelper()
+	c := newClient(io.Discard, nil)
+	h.clients[c] = true
+	h.setDiscovery(c, true)
+	defer h.setDiscovery(c, false)
+	eventually(t, "a search", func() bool { return rounds() == 1 })
+	if d, ok := h.lookup("dlna:Study"); !ok {
+		t.Errorf("got %v", d)
 	}
 }
 

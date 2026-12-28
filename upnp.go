@@ -8,6 +8,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"maps"
 	"net"
 	"net/http"
 	"net/netip"
@@ -30,11 +31,11 @@ import (
 // and every answer has a size and a time limit.
 
 const (
-	upnpTimeout = 5 * time.Second
-	maxUPnPBody = 256 << 10
-	// A round of the search has at most this many devices.
+	upnpTimeout  = 5 * time.Second
+	maxUPnPBody  = 256 << 10
 	maxRenderers = 64
-	maxPerHost   = 16 // so that one can't take all of them, but a bridge fits
+	maxUnread    = 64 // devices that answered, but whose description isn't read
+	maxPerHost   = 16 // of both, so that one can't take all of them, but a bridge fits
 	maxUPnPName  = 100
 	maxUPnPLink  = 2 << 10
 
@@ -47,14 +48,28 @@ const (
 
 // The search. Its answers come from a port of the device to the one it was
 // sent from, so firewalls don't see them as answers: a fixed port can be opened.
-var (
-	ssdpAddr  = "239.255.255.250:1900"
-	ssdpPort  = 47831
-	ssdpFrom  = lanAddresses
-	ssdpEvery = 10 * time.Second
+type searchSettings struct {
+	addr  string
+	port  int
+	from  func() []netip.Prefix // this computer's address in each network to search
+	every time.Duration         // how long a round takes
+}
+
+var ssdp = searchSettings{addr: "239.255.255.250:1900", port: 47831, from: lanNetworks, every: 10 * time.Second}
+
+const (
+	networkCheck = time.Second // how often the networks are compared
+	rereadAfter  = 6           // rounds, for a description that rarely changes
+	forgetAfter  = 3           // rounds without an answer
 )
 
-var ssdpTargets = []string{"urn:schemas-upnp-org:device:MediaRenderer:1", "urn:schemas-upnp-org:device:ZonePlayer:1"}
+// Newer devices should answer a search for an older version, but not all do.
+var ssdpTargets = []string{
+	"urn:schemas-upnp-org:device:MediaRenderer:1",
+	"urn:schemas-upnp-org:device:MediaRenderer:2",
+	"urn:schemas-upnp-org:device:MediaRenderer:3",
+	"urn:schemas-upnp-org:device:ZonePlayer:1",
+}
 
 // upnpDevice is one renderer or speaker from its description.
 type upnpDevice struct {
@@ -355,33 +370,43 @@ func (s upnpService) call(ctx context.Context, action string, args ...string) (m
 	return out, nil
 }
 
-// lanAddresses are this computer's IPv4 addresses on networks that can have
+// lanNetworks are this computer's IPv4 addresses on networks that can have
 // renderers.
-func lanAddresses() (addrs []netip.Addr) {
+func lanNetworks() (networks []netip.Prefix) {
 	ifaces, _ := net.Interfaces()
 	for _, i := range ifaces {
-		if i.Flags&net.FlagUp == 0 || i.Flags&net.FlagMulticast == 0 || i.Flags&(net.FlagLoopback|net.FlagPointToPoint) != 0 {
+		addrs, _ := i.Addrs()
+		networks = append(networks, networksOf(i.Flags, addrs)...)
+	}
+	return networks
+}
+
+// networksOf picks one address for each network of an interface.
+func networksOf(flags net.Flags, addrs []net.Addr) (networks []netip.Prefix) {
+	if flags&net.FlagUp == 0 || flags&net.FlagMulticast == 0 || flags&(net.FlagLoopback|net.FlagPointToPoint) != 0 {
+		return nil
+	}
+	for _, a := range addrs {
+		p, err := netip.ParsePrefix(a.String())
+		if err != nil || !p.Addr().Is4() || !onLAN(p.Addr()) {
 			continue
 		}
-		list, _ := i.Addrs()
-		for _, a := range list {
-			if p, err := netip.ParsePrefix(a.String()); err == nil && p.Addr().Is4() && onLAN(p.Addr()) {
-				addrs = append(addrs, p.Addr())
-				break
-			}
+		if !slices.ContainsFunc(networks, func(o netip.Prefix) bool { return o.Masked() == p.Masked() }) {
+			networks = append(networks, p)
 		}
 	}
-	return addrs
+	return networks
 }
 
 func onLAN(a netip.Addr) bool { return a.IsPrivate() || a.IsLinkLocalUnicast() || a.IsLoopback() }
 
 // parseSearchAnswer returns where the device that sent an answer describes
-// itself. It has to be on that device. Many answers aren't proper HTTP, so only
+// itself. It has to be on that device, and the device on the network that was
+// searched, since the sender of a UDP packet can be made up. Many answers aren't proper HTTP, so only
 // the two lines that count are read.
-func parseSearchAnswer(data []byte, from netip.Addr) (location string, ok bool) {
+func parseSearchAnswer(data []byte, from netip.Addr, network netip.Prefix) (location string, ok bool) {
 	first, headers, _ := strings.Cut(string(data), "\n")
-	if status := strings.Fields(first); len(status) < 2 || !strings.HasPrefix(status[0], "HTTP/") || status[1] != "200" || !onLAN(from) {
+	if status := strings.Fields(first); len(status) < 2 || !strings.HasPrefix(status[0], "HTTP/") || status[1] != "200" || !onLAN(from) || !network.Contains(from) {
 		return "", false
 	}
 	for line := range strings.Lines(headers) {
@@ -397,30 +422,63 @@ type searchAnswer struct {
 	dev      *upnpDevice // nil for an answer whose description isn't read yet
 	group    *sonosGroup
 	err      error
+	unusable bool // err is about what the description says
 }
 
 type foundDevice struct {
 	searchAnswer
+	order  int // when it was first read with this id
 	round  int // the last one it answered in
-	read   int // the last one its description was read in
+	read   int // the last one its description was read in, usable or not
 	tries  int // to read it in this round
+	fails  int // to read it since it last worked
 	asking bool
+}
+
+// due says whether the description is to be read after an answer. Sonos groups
+// change often, the rest hardly ever.
+func (e *foundDevice) due(round int) bool {
+	if e.asking || e.tries >= 3 {
+		return false
+	}
+	return e.read == 0 || round-e.read >= rereadAfter || e.dev != nil && e.dev.sonos && e.read != round
 }
 
 type foundDevices map[string]*foundDevice // by the address of the description
 
 // answered notes that a device answered in a round, nil when there is no room.
+// Answers can be made up, so those that led nowhere make room for new ones.
 func (f foundDevices) answered(location string, round int) *foundDevice {
 	e := f[location]
 	if e == nil {
-		same := 0
-		for l := range f {
-			if hostOf(l) == hostOf(location) {
-				same++
+		unread, onHost := 0, 0
+		failed, failedOnHost := "", ""
+		host := hostOf(location)
+		for l, o := range f {
+			same := hostOf(l) == host
+			if same {
+				onHost++
+			}
+			if o.dev != nil {
+				continue
+			}
+			unread++
+			if !o.asking {
+				failed = l
+				if same {
+					failedOnHost = l
+				}
 			}
 		}
-		if len(f) >= maxRenderers || same >= maxPerHost {
+		full, replace := unread >= maxUnread, failed
+		if onHost >= maxPerHost {
+			full, replace = true, failedOnHost
+		}
+		if full && replace == "" {
 			return nil
+		}
+		if full {
+			delete(f, replace)
 		}
 		e = &foundDevice{searchAnswer: searchAnswer{location: location}}
 		f[location] = e
@@ -429,6 +487,84 @@ func (f foundDevices) answered(location string, round int) *foundDevice {
 		e.round, e.tries = round, 0
 	}
 	return e
+}
+
+// described takes in a description that was read, and returns the entries to
+// read again because of it: a device can come back at another address, and a
+// broken one can have the id of another. The one found first counts for as long
+// as it still answers.
+func (f foundDevices) described(a searchAnswer, round int) (check []*foundDevice) {
+	e := f[a.location]
+	if e == nil {
+		return nil // gone meanwhile
+	}
+	e.asking = false
+	if a.err == nil && e.dev == nil && len(f.listed()) >= maxRenderers {
+		a.err, a.unusable = errors.New("too many devices"), true
+	}
+	if a.unusable {
+		e.read = round
+	}
+	if a.err != nil {
+		debugf("renderers: %s: %.*v", a.location, maxLogged, a.err)
+		e.fails++
+		if len(f.others(e)) == 0 {
+			return nil // it stays until it no longer answers searches
+		}
+		var op *net.OpError
+		if e.fails > 1 || errors.As(a.err, &op) && op.Op == "dial" {
+			delete(f, a.location)
+			return nil
+		}
+		return []*foundDevice{e}
+	}
+	if e.dev == nil || e.dev.id != a.dev.id {
+		e.order = 0
+		for _, o := range f {
+			e.order = max(e.order, o.order+1)
+		}
+		e.dev = a.dev
+		check = f.others(e)
+	}
+	if a.group == nil {
+		a.group = e.group // it didn't say, so nothing is known to have changed
+	}
+	e.dev, e.group, e.read, e.fails = a.dev, a.group, round, 0
+	return check
+}
+
+// others are the entries with the same id at other addresses.
+func (f foundDevices) others(e *foundDevice) (others []*foundDevice) {
+	for _, o := range f {
+		if o != e && e.dev != nil && o.dev != nil && o.dev.id == e.dev.id {
+			others = append(others, o)
+		}
+	}
+	return others
+}
+
+// endRound forgets what hasn't answered for a while, and returns the entries
+// that were silent while another address of theirs answered.
+func (f foundDevices) endRound(round int) (check []*foundDevice) {
+	for l, e := range f {
+		if round-e.round >= forgetAfter {
+			delete(f, l)
+		} else if e.round != round && slices.ContainsFunc(f.others(e), func(o *foundDevice) bool { return o.round == round }) {
+			check = append(check, e)
+		}
+	}
+	return check
+}
+
+// listed are the entries with a description, the one found first at the front.
+func (f foundDevices) listed() (known []searchAnswer) {
+	entries := slices.SortedFunc(maps.Values(f), func(a, b *foundDevice) int { return cmp.Compare(a.order, b.order) })
+	for _, e := range entries {
+		if e.dev != nil {
+			known = append(known, e.searchAnswer)
+		}
+	}
+	return known
 }
 
 func hostOf(link string) string {
@@ -440,73 +576,72 @@ func hostOf(link string) string {
 }
 
 // searchRenderers reports the renderers and speakers on the network on every
-// change until ctx ends.
-func searchRenderers(ctx context.Context, onChange func([]device)) {
+// change until ctx ends. again starts a new round at once.
+func searchRenderers(ctx context.Context, s searchSettings, again <-chan struct{}, onChange func([]device)) {
 	found := foundDevices{}
 	answers := make(chan searchAnswer, maxRenderers)
 	last := []device{}
 	report := func() {
-		var known []searchAnswer
-		for _, e := range found {
-			if e.dev != nil {
-				known = append(known, e.searchAnswer)
-			}
-		}
-		if devs := renderers(known); !reflect.DeepEqual(devs, last) {
+		if devs := renderers(found.listed()); !reflect.DeepEqual(devs, last) {
 			last = devs
 			onChange(devs)
 		}
 	}
-	for round := 1; ctx.Err() == nil; round++ {
-		roundCtx, cancel := context.WithTimeout(ctx, ssdpEvery)
-		wait := search(roundCtx, answers)
-		for roundCtx.Err() == nil {
+	var reading sync.WaitGroup
+	defer reading.Wait()
+	read := func(entries ...*foundDevice) {
+		for _, e := range entries {
+			if e.asking {
+				continue
+			}
+			e.asking = true
+			e.tries++
+			location := e.location
+			reading.Go(func() {
+				a := describe(ctx, location)
+				select {
+				case answers <- a:
+				case <-ctx.Done():
+				}
+			})
+		}
+	}
+	for round := 1; ctx.Err() == nil; {
+		from := s.from()
+		roundCtx, cancel := context.WithTimeout(ctx, s.every)
+		wait := search(roundCtx, s, from, answers)
+		check := time.NewTicker(networkCheck)
+		cut := false
+		for roundCtx.Err() == nil && !cut {
 			select {
 			case <-roundCtx.Done():
+			case <-again:
+				cut = true
+			case <-check.C:
+				cut = !slices.Equal(s.from(), from)
 			case a := <-answers:
 				if a.dev == nil && a.err == nil {
-					e := found.answered(a.location, round)
-					if e == nil {
-						continue
-					}
-					// Sonos groups change, other descriptions don't.
-					if !e.asking && e.read != round && e.tries < 3 && (e.dev == nil || e.dev.sonos) {
-						e.asking = true
-						e.tries++
-						go func() {
-							a := describe(ctx, a.location)
-							select {
-							case answers <- a:
-							case <-ctx.Done():
-							}
-						}()
+					if e := found.answered(a.location, round); e != nil && e.due(round) {
+						read(e)
 					}
 					continue
 				}
-				e := found[a.location]
-				if e == nil {
-					continue // gone meanwhile
-				}
-				e.asking = false
-				if a.err != nil {
-					debugf("renderers: %s: %v", a.location, a.err)
-					continue
-				}
-				if a.group == nil {
-					a.group = e.group // it didn't say, so nothing is known to have changed
-				}
-				e.dev, e.group, e.read = a.dev, a.group, round
+				read(found.described(a, round)...)
 				report()
 			}
 		}
+		check.Stop()
 		cancel()
 		wait()
-		for loc, e := range found {
-			if round-e.round >= 3 {
-				delete(found, loc)
+		if cut { // too short to tell who is gone
+			for _, e := range found {
+				e.tries = 0
 			}
+			continue
 		}
+		read(found.endRound(round)...)
 		report()
+		round++
 	}
 }
 
@@ -517,52 +652,56 @@ func describe(ctx context.Context, location string) searchAnswer {
 		a.err = err
 		return a
 	}
-	if a.dev, a.err = parseDescription(location, data); a.err == nil && a.dev.sonos {
+	if a.dev, a.err = parseDescription(location, data); a.err != nil {
+		a.unusable = true
+	} else if a.dev.sonos {
 		a.group = readGroup(ctx, a.dev)
 	}
 	return a
 }
 
-// search asks from every network and passes the answers on until ctx ends. wait
+// search asks in every network and passes the answers on until ctx ends. wait
 // returns once its ports are free again.
-func search(ctx context.Context, answers chan<- searchAnswer) (wait func()) {
-	var reading sync.WaitGroup
-	to, err := net.ResolveUDPAddr("udp4", ssdpAddr)
+func search(ctx context.Context, s searchSettings, networks []netip.Prefix, answers chan<- searchAnswer) (wait func()) {
+	var running sync.WaitGroup
+	to, err := net.ResolveUDPAddr("udp4", s.addr)
 	if err != nil {
-		return reading.Wait
+		return running.Wait
 	}
-	for _, from := range ssdpFrom() {
+	for _, network := range networks {
 		// The address picks the network the search goes out on.
-		conn, err := net.ListenUDP("udp4", &net.UDPAddr{IP: from.AsSlice(), Port: ssdpPort})
+		ip := network.Addr().AsSlice()
+		conn, err := net.ListenUDP("udp4", &net.UDPAddr{IP: ip, Port: s.port})
 		if err != nil {
-			conn, err = net.ListenUDP("udp4", &net.UDPAddr{IP: from.AsSlice()})
+			debugf("renderers: searching from another port, which a firewall may block: %v", err)
+			conn, err = net.ListenUDP("udp4", &net.UDPAddr{IP: ip})
 		}
 		if err != nil {
 			debugf("renderers: %v", err)
 			continue
 		}
-		go func() {
+		running.Go(func() {
 			defer conn.Close()
 			for range 2 { // UDP gets lost
 				for _, target := range ssdpTargets {
-					conn.WriteToUDP(fmt.Appendf(nil, "M-SEARCH * HTTP/1.1\r\nHOST: %s\r\nMAN: \"ssdp:discover\"\r\nMX: 1\r\nST: %s\r\n\r\n", ssdpAddr, target), to)
+					conn.WriteToUDP(fmt.Appendf(nil, "M-SEARCH * HTTP/1.1\r\nHOST: %s\r\nMAN: \"ssdp:discover\"\r\nMX: 1\r\nST: %s\r\n\r\n", s.addr, target), to)
 				}
 				select {
 				case <-ctx.Done():
 					return
-				case <-time.After(ssdpEvery / 10):
+				case <-time.After(s.every / 10):
 				}
 			}
 			<-ctx.Done()
-		}()
-		reading.Go(func() {
+		})
+		running.Go(func() {
 			buf := make([]byte, 8<<10)
 			for {
 				n, from, err := conn.ReadFromUDPAddrPort(buf)
 				if err != nil {
 					return
 				}
-				location, ok := parseSearchAnswer(buf[:n], from.Addr().Unmap())
+				location, ok := parseSearchAnswer(buf[:n], from.Addr().Unmap(), network)
 				if !ok {
 					continue
 				}
@@ -573,18 +712,25 @@ func search(ctx context.Context, answers chan<- searchAnswer) (wait func()) {
 			}
 		})
 	}
-	return reading.Wait
+	return running.Wait
 }
 
 // renderers turns the descriptions into the entries of the device list, one
-// per group of Sonos speakers.
+// per group of Sonos speakers. Of several with the same id only the first counts.
 func renderers(found []searchAnswer) []device {
-	slices.SortFunc(found, func(a, b searchAnswer) int { return strings.Compare(a.location, b.location) })
 	devs := []device{}
+	seen := map[string]bool{}
 	for _, f := range found {
 		d := device{Name: f.dev.name, Model: f.dev.model, Protocol: "dlna", Host: f.dev.host, upnp: f.dev}
 		if f.dev.sonos {
 			d.Protocol = "sonos"
+		}
+		d.ID, d.Protocols = d.Protocol+":"+f.dev.id, []string{d.Protocol}
+		if seen[d.ID] {
+			continue
+		}
+		seen[d.ID] = true
+		if f.dev.sonos {
 			_, grouped := f.dev.services[svcTopology]
 			switch g := f.group; {
 			case g == nil && grouped, g != nil && g.coordinator != f.dev.id:
@@ -593,10 +739,7 @@ func renderers(found []searchAnswer) []device {
 				d.Name, d.Speakers = g.name, g.speakers
 			}
 		}
-		d.ID, d.Protocols = d.Protocol+":"+f.dev.id, []string{d.Protocol}
-		if !slices.ContainsFunc(devs, func(o device) bool { return o.ID == d.ID }) {
-			devs = append(devs, d)
-		}
+		devs = append(devs, d)
 	}
 	return devs
 }

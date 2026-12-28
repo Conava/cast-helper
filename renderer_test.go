@@ -510,8 +510,6 @@ func TestCastingToAFoundRenderer(t *testing.T) {
 		out.Close()
 		<-served
 		h.shutdown()
-		eventually(t, "the search ends", func() bool { h.mu.Lock(); defer h.mu.Unlock(); return h.stopDiscover == nil })
-		time.Sleep(2 * ssdpEvery)
 	})
 	events.has(t, `"event":"state"`)
 	io.WriteString(out, `{"cmd":"discover","on":true}`+"\n")
