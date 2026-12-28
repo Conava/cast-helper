@@ -31,7 +31,6 @@ import (
 // and every answer has a size and a time limit.
 
 const (
-	upnpTimeout  = 5 * time.Second
 	maxUPnPBody  = 256 << 10
 	maxDescBody  = 64 << 10 // smaller, as many descriptions are read at once
 	maxRenderers = 64
@@ -44,6 +43,11 @@ const (
 	svcConnection  = "ConnectionManager"
 	svcTopology    = "ZoneGroupTopology"
 	svcGroupVolume = "GroupRenderingControl"
+)
+
+var (
+	upnpTimeout  = 5 * time.Second  // for questions
+	orderTimeout = 30 * time.Second // some answer an order only once they have looked at the file
 )
 
 // The search. Its answers come from a port of the device to the one it was
@@ -98,7 +102,6 @@ var serviceType = regexp.MustCompile(`^urn:schemas-upnp-org:service:(\w+):[1-9]$
 // upnpClient ignores proxies and redirects, which could lead off the device.
 // Some renderers mishandle kept connections.
 var upnpClient = &http.Client{
-	Timeout:       upnpTimeout,
 	CheckRedirect: func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse },
 	Transport: &http.Transport{
 		DisableKeepAlives:      true,
@@ -129,6 +132,8 @@ func upnpGet(ctx context.Context, link string) ([]byte, error) {
 }
 
 func upnpRead(ctx context.Context, link string, limit int64) ([]byte, error) {
+	ctx, cancel := context.WithTimeout(ctx, upnpTimeout)
+	defer cancel()
 	req, err := http.NewRequestWithContext(ctx, http.MethodGet, link, nil)
 	if err != nil {
 		return nil, err
@@ -349,9 +354,22 @@ func refused(err error) bool {
 	return errors.As(err, &e)
 }
 
+// stillBusy tells a device that has a request but didn't answer in time from one
+// that can't be reached.
+func stillBusy(err error) bool {
+	var op *net.OpError
+	return errors.Is(err, context.DeadlineExceeded) && !(errors.As(err, &op) && op.Op == "dial")
+}
+
 // call runs one action with pairs of argument names and values, and returns
 // what the device answered.
 func (s upnpService) call(ctx context.Context, action string, args ...string) (map[string]string, error) {
+	limit := upnpTimeout
+	if strings.Contains(s.typ, ":"+svcTransport+":") && !strings.HasPrefix(action, "Get") {
+		limit = orderTimeout
+	}
+	ctx, cancel := context.WithTimeout(ctx, limit)
+	defer cancel()
 	var b bytes.Buffer
 	fmt.Fprintf(&b, `<?xml version="1.0" encoding="utf-8"?>`+
 		`<s:Envelope xmlns:s="http://schemas.xmlsoap.org/soap/envelope/" s:encodingStyle="http://schemas.xmlsoap.org/soap/encoding/">`+
