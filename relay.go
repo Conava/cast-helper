@@ -562,14 +562,14 @@ func isSong(ct string) bool {
 
 // addressLists are the types of playlists and manifests. The device can't open
 // the links in them, or would have to get those with their logins.
-var addressLists = []string{"mpegurl", "dash+xml", "sstr+xml", "pls", "xspf", "realaudio", "x-ms-asx", "x-ms-wax", "x-ms-wvx", "x-ms-wmx", "ms-wpl", "smil"}
+var addressLists = []string{"mpegurl", "dash+xml", "sstr+xml", "pls", "xspf", "x-ms-asx", "x-ms-wax", "x-ms-wvx", "x-ms-wmx", "ms-wpl", "smil"}
 
 func listsAddresses(ct string) bool {
 	return slices.ContainsFunc(addressLists, func(list string) bool { return strings.Contains(ct, list) })
 }
 
 // listStarts are how the text of such a list begins, whatever type it is sent as.
-var listStarts = []string{"#ext", "[playlist]", "<asx", "<smil", "<mpd", "<playlist", "<?xml", "http://", "https://"}
+var listStarts = []string{"#ext", "[playlist]", "<asx", "<smil", "<mpd", "<playlist", "<?xml", "[reference]", "http://", "https://", "rtsp://", "pnm://"}
 
 func startsAList(head []byte) bool {
 	text := strings.ToLower(strings.TrimLeft(string(head), "\ufeff \t\r\n"))

@@ -762,7 +762,7 @@ func TestSegmentedLinksAreRefused(t *testing.T) {
 	}
 	defer s.close()
 	for _, path := range []string{"/a?ct=application/vnd.apple.mpegurl", "/a?ct=audio/x-mpegurl", "/a.m3u8?ct=text/plain", "/a?ct=application/dash%2Bxml", "/a.mpd?ct=application/xml", "/a.mpd",
-		"/a?ct=audio/x-pls", "/a?ct=audio/pls", "/a?ct=audio/x-pn-realaudio", "/a.m3u8?ct=audio/mpeg", "/a.mpd?ct=audio/mp4",
+		"/a?ct=audio/x-pls", "/a?ct=audio/pls", "/a.m3u8?ct=audio/mpeg", "/a.mpd?ct=audio/mp4",
 		"/a?ct=audio/x-scpls", "/a.mp3?ct=audio/x-scpls", "/a?ct=application/xspf%2Bxml", "/a?ct=video/x-ms-asx", "/a?ct=audio/x-ms-wax", "/a?ct=video/x-ms-wvx", "/a?ct=application/vnd.ms-wpl", "/a?ct=application/smil%2Bxml"} {
 		for _, dev := range []device{{ID: "tv", Host: "10.0.0.5"}, {ID: "tv", Host: "10.0.0.5", upnp: &upnpDevice{}}} {
 			m := newMediaSession(newHelper(), dev, asSources(up+path), 0, queueOptions{})
@@ -1083,11 +1083,11 @@ func TestAPlaylistSentAsASong(t *testing.T) {
 	dlna, tv := &mediaSession{dev: device{upnp: &upnpDevice{}}}, &mediaSession{}
 	for head, list := range map[string]bool{
 		"#EXTM3U\n#EXTINF:1,a": true, "\ufeff#EXTM3U\n": true, "\r\n#EXTINF:1,a": true, "[Playlist]\nFile1=http": true, "<ASX version": true, "<smil>": true,
-		`<?xml version="1.0"?>`: true, "<MPD xmlns": true, "https://radio.example/live?t=SECRET": true,
-		"ID3\x04\x00": false, "fLaC\x00": false, "RIFF....WAVEfmt ": false, "OggS": false, "\xff\xfb\x90": false, "\x00\x00\x00\x20ftypM4A ": false, "": false,
+		`<?xml version="1.0"?>`: true, "rtsp://radio.example/live.ra": true, "pnm://radio.example/live": true, "[Reference]\r\nRef1=http": true, "<MPD xmlns": true, "https://radio.example/live?t=SECRET": true,
+		"ID3\x04\x00": false, ".ra\xfd\x00": false, ".RMF\x00": false, "fLaC\x00": false, "RIFF....WAVEfmt ": false, "OggS": false, "\xff\xfb\x90": false, "\x00\x00\x00\x20ftypM4A ": false, "": false,
 	} {
 		for _, m := range []*mediaSession{dlna, tv} {
-			_, err := m.relayedType("http://h/a", linkInfo{contentType: "audio/mpeg", size: 10, head: []byte(head)})
+			_, err := m.relayedType("http://h/a", linkInfo{contentType: "audio/x-pn-realaudio", size: 10, head: []byte(head)})
 			if list && err != errAddressList || !list && err != nil {
 				t.Errorf("%q: %v", head, err)
 			}
