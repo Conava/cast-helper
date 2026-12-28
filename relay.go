@@ -16,6 +16,7 @@ import (
 	"path/filepath"
 	"regexp"
 	"slices"
+	"strconv"
 	"strings"
 	"sync"
 	"syscall"
@@ -128,12 +129,13 @@ type linkProblem string
 func (p linkProblem) Error() string { return string(p) }
 
 const (
-	errFurtherIn = linkProblem("the link now leads to an address on this computer or in the home network")
-	errRedirects = linkProblem("too many redirects")
-	errNoAnswer  = linkProblem("the server of the link doesn't answer")
-	errSilent    = linkProblem("the server of the link stopped sending")
-	errNoAddress = linkProblem("the link isn't a valid address")
-	errUnclear   = linkProblem("the server of the link sent something that can't be read")
+	errFurtherIn   = linkProblem("the link now leads to an address on this computer or in the home network")
+	errRedirects   = linkProblem("too many redirects")
+	errNoAnswer    = linkProblem("the server of the link doesn't answer")
+	errAddressList = linkProblem("playlists and the parts of a segmented stream can't be passed on")
+	errSilent      = linkProblem("the server of the link stopped sending")
+	errNoAddress   = linkProblem("the link isn't a valid address")
+	errUnclear     = linkProblem("the server of the link sent something that can't be read")
 )
 
 // linkError keeps links out of an error. net/http puts the link itself into its
@@ -415,6 +417,9 @@ func (s *server) relay(name, link, contentType string, o *origin) string {
 		}
 		switch resp.StatusCode {
 		case http.StatusOK, http.StatusPartialContent, http.StatusRequestedRangeNotSatisfiable:
+			if resp.ContentLength < 0 && s.header != nil {
+				hd.Set("Transfer-Encoding", "identity") // many TVs can't read chunks
+			}
 			w.WriteHeader(resp.StatusCode)
 			if r.Method == http.MethodHead {
 				return
@@ -451,19 +456,19 @@ func untyped(ct string) bool {
 	return ct == "" || ct == "application/octet-stream" || ct == "binary/octet-stream"
 }
 
-func pathType(link string) string {
+func pathOf(link string) string {
 	u, err := url.Parse(link)
 	if err != nil {
 		return ""
 	}
-	return typeByExt(u.Path)
+	return u.Path
 }
 
 // imageType is the type of a cover, "" when its server sends something else.
 func imageType(link string, h http.Header) string {
 	ct := sentType(h)
 	if untyped(ct) {
-		ct = pathType(link)
+		ct = typeByExt(pathOf(link))
 	}
 	if !strings.HasPrefix(ct, "image/") {
 		return ""
@@ -471,32 +476,90 @@ func imageType(link string, h http.Header) string {
 	return ct
 }
 
-// linkType asks the server of a link for its media type, since a stream
-// address rarely ends in one.
-func linkType(ctx context.Context, link string, o *origin) (ct string, err error) {
+// linkInfo is what the server of a link says about it.
+type linkInfo struct {
+	contentType string
+	size        int64 // -1 when it doesn't say
+	radio       bool
+	head        []byte // the first bytes
+}
+
+// askLink asks the server of a link for its media type, since a stream address
+// rarely ends in one, and for a look at the start.
+func askLink(ctx context.Context, link string, o *origin) (l linkInfo, err error) {
 	ctx, cancel := context.WithTimeout(ctx, 15*time.Second)
 	defer cancel()
-	resp, err := openLink(ctx, http.MethodGet, link, http.Header{"Range": {"bytes=0-0"}}, o)
+	resp, err := openLink(ctx, http.MethodGet, link, http.Header{"Range": {fmt.Sprintf("bytes=0-%d", headSize-1)}}, o)
 	if err != nil {
-		return "", err
+		return l, err
 	}
-	resp.Body.Close()
-	if resp.StatusCode != http.StatusOK && resp.StatusCode != http.StatusPartialContent {
-		return "", fmt.Errorf("the server of the link answered HTTP %d", resp.StatusCode)
+	defer resp.Body.Close()
+	l = linkInfo{contentType: sentType(resp.Header), size: -1}
+	switch resp.StatusCode {
+	case http.StatusOK:
+		l.size = resp.ContentLength
+	case http.StatusPartialContent:
+		_, total, _ := strings.Cut(resp.Header.Get("Content-Range"), "/")
+		if n, err := strconv.ParseInt(total, 10, 64); err == nil {
+			l.size = n
+		}
+	default:
+		return l, fmt.Errorf("the server of the link answered HTTP %d", resp.StatusCode)
 	}
-	if ct = sentType(resp.Header); isMediaType(ct) {
-		return ct, nil
+	for k := range resp.Header { // Icy-Name and others, from SHOUTcast and Icecast
+		l.radio = l.radio || strings.HasPrefix(k, "Icy-")
 	}
-	if byExt := pathType(link); byExt != "" {
-		return byExt, nil
-	}
-	return "", fmt.Errorf("the server of the link sends %q", cleanText(ct))
+	l.head = make([]byte, headSize)
+	n, _ := io.ReadFull(resp.Body, l.head)
+	l.head = l.head[:n]
+	return l, nil
 }
 
 var mediaType = regexp.MustCompile(`^(audio|video|image|application)/[a-z0-9][a-z0-9.+-]*$`)
 
 func isMediaType(ct string) bool {
 	return mediaType.MatchString(ct) && ct != "application/octet-stream" && ct != "application/json"
+}
+
+// playable leaves the types under application/ that are songs.
+func playable(ct string) bool {
+	return isMediaType(ct) && (isSong(ct) || !strings.HasPrefix(ct, "application/"))
+}
+
+func isSong(ct string) bool {
+	return strings.HasPrefix(ct, "audio/") || ct == "application/ogg" || ct == "application/flac" || ct == "application/x-flac"
+}
+
+// addressLists are the types of playlists and manifests. The device can't open
+// the links in them, or would have to get those with their logins.
+var addressLists = []string{"mpegurl", "dash+xml", "sstr+xml", "scpls", "xspf", "x-ms-asx", "x-ms-wax", "x-ms-wvx", "x-ms-wmx", "ms-wpl", "smil"}
+
+func listsAddresses(ct string) bool {
+	return slices.ContainsFunc(addressLists, func(list string) bool { return strings.Contains(ct, list) })
+}
+
+// relayedType is the media type a device is told for a link.
+func (m *mediaSession) relayedType(link string, l linkInfo) (string, error) {
+	sent, byExt := l.contentType, typeByExt(pathOf(link))
+	if !playable(sent) {
+		sent = ""
+	}
+	ct := cmp.Or(sent, byExt)
+	if m.dev.upnp == nil { // told the same as for a link it opens itself, see remoteType
+		ct = cmp.Or(byExt, sent)
+		if ct == "" && untyped(l.contentType) {
+			ct = "video/mp4"
+		}
+	}
+	switch {
+	case listsAddresses(l.contentType) || listsAddresses(ct):
+		return "", errAddressList
+	case ct == "":
+		return "", fmt.Errorf("the server of the link sends %q", cleanText(l.contentType))
+	case m.dev.upnp != nil:
+		ct = exactType(ct, pathOf(link), l.head)
+	}
+	return ct, nil
 }
 
 var loggedLink = regexp.MustCompile(`(?i)https?:(?:\\.|[^"\\])*`)

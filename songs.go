@@ -2,18 +2,17 @@ package main
 
 import (
 	"context"
+	"encoding/binary"
 	"errors"
 	"fmt"
 	"io"
 	"net/http"
-	"net/url"
 	"os"
+	"path"
+	"slices"
 	"strings"
 	"syscall"
 	"time"
-	"unsafe"
-
-	"github.com/ebitengine/purego"
 )
 
 // Songs a DLNA or Sonos device can't play, converted to a format it can. The
@@ -36,7 +35,16 @@ const (
 	spaceKept = 500 << 20 // free space a conversion leaves
 )
 
-const downloading = 3 * time.Minute // ends an endless stream too
+// How long a song may take to download. Tests shorten both.
+var (
+	downloading = 3 * time.Minute
+	unknownWait = 30 * time.Second // without a stated length, which a stream without an end hasn't either
+)
+
+const (
+	errTooSlow  = linkProblem("the song takes too long to download")
+	errTooLarge = linkProblem("the song is too large to download")
+)
 
 var maxDownload float64 = 500 << 20 // of a link
 
@@ -72,18 +80,21 @@ func freeSpace(dir string) float64 {
 	return float64(st.Bavail) * float64(st.Bsize)
 }
 
-var discovererInfoDuration func(info uintptr) uint64
+var (
+	discovererInfoDuration  func(info uintptr) uint64
+	discovererAudioRate     func(stream uintptr) uint32
+	discovererAudioChannels func(stream uintptr) uint32
+)
 
-var loadDuration = loadOnce(func() error {
+var loadSound = loadOnce(func() error {
 	if err := loadDiscoverer(); err != nil {
 		return err
 	}
-	lib, err := purego.Dlopen("libgstpbutils-1.0.so.0", purego.RTLD_NOW|purego.RTLD_GLOBAL)
-	if err != nil {
-		return err
-	}
-	purego.RegisterLibFunc(&discovererInfoDuration, lib, "gst_discoverer_info_get_duration")
-	return nil
+	return loadSymbols(map[string]map[string]any{"libgstpbutils-1.0.so.0": {
+		"gst_discoverer_info_get_duration":          &discovererInfoDuration,
+		"gst_discoverer_audio_info_get_sample_rate": &discovererAudioRate,
+		"gst_discoverer_audio_info_get_channels":    &discovererAudioChannels,
+	}})
 })
 
 // convertSong converts a file for the device, and returns the name the device
@@ -96,7 +107,7 @@ func (m *mediaSession) convertSong(ctx context.Context, it *queueItem, file stri
 	if err != nil {
 		return "", "", err
 	}
-	f, name, err := m.renderer.pickFormat(songSeconds(file), freeSpace(dir))
+	f, name, err := m.renderer.pickFormat(probeSound(file).seconds, freeSpace(dir))
 	if err != nil {
 		return "", "", fmt.Errorf("%s: %w", m.dev.Name, err)
 	}
@@ -118,9 +129,9 @@ func (m *mediaSession) convertSong(ctx context.Context, it *queueItem, file stri
 	return out, name, err
 }
 
-// download fetches a song that has to be converted.
-func (m *mediaSession) download(ctx context.Context, link string, o *origin) (file string, err error) {
-	ctx, cancel := context.WithTimeout(ctx, downloading)
+// download fetches a song that can't be passed on as it is.
+func (m *mediaSession) download(ctx context.Context, link string, o *origin, wait time.Duration) (file string, err error) {
+	ctx, cancel := context.WithTimeoutCause(ctx, wait, errTooSlow)
 	defer cancel()
 	resp, err := openLink(ctx, http.MethodGet, link, nil, o)
 	if err != nil {
@@ -134,10 +145,9 @@ func (m *mediaSession) download(ctx context.Context, link string, o *origin) (fi
 	if err != nil {
 		return "", err
 	}
-	tooLarge := errors.New("the song is too large to convert")
 	limit := int64(min(maxDownload, freeSpace(dir)-spaceKept))
 	if limit <= 0 || resp.ContentLength > limit {
-		return "", tooLarge
+		return "", errTooLarge
 	}
 	out, err := newCacheFile("download")
 	if err != nil {
@@ -153,33 +163,89 @@ func (m *mediaSession) download(ctx context.Context, link string, o *origin) (fi
 		return "", err
 	}
 	n, err := io.Copy(f, io.LimitReader(resp.Body, limit+1))
-	err = errors.Join(err, f.Close())
+	if closed := f.Close(); err == nil {
+		err = closed
+	}
 	if err == nil && n > limit {
-		err = tooLarge
+		err = errTooLarge
 	}
 	return out, err
 }
 
-// songSeconds is a song's length, 0 when it can't be told.
-func songSeconds(file string) float64 {
-	if loadDuration() != nil {
-		return 0
+// sound is what is known about a song, 0 for what isn't.
+type sound struct {
+	seconds        float64
+	rate, channels int
+}
+
+// tooFine says whether a Sonos speaker refuses a song for its quality.
+func (m *mediaSession) tooFine(s sound) bool {
+	return m.dev.upnp.sonos && (s.rate > 48000 || s.channels > 2)
+}
+
+func probeSound(file string) (s sound) {
+	if loadSound() != nil {
+		return s
 	}
-	defer useGst()()
-	var gerr *gError
-	d := discovererNew(uint64(10*time.Second), unsafe.Pointer(&gerr))
-	if d == 0 {
-		return 0
+	probeFile(file, func(info uintptr) {
+		if ns := discovererInfoDuration(info); ns <= uint64(1000*time.Hour) { // GStreamer's "unknown" is the largest number
+			s.seconds = time.Duration(ns).Seconds()
+		}
+		if streams := discovererAudioStreams(info); streams != nil {
+			s.rate, s.channels = int(discovererAudioRate(streams.data)), int(discovererAudioChannels(streams.data))
+			discovererListFree(streams)
+		}
+	})
+	return s
+}
+
+const headSize = 64 // enough for exactType and headSound
+
+func headOf(file string) []byte {
+	f, err := os.Open(file)
+	if err != nil {
+		return nil
 	}
-	defer gObjectUnref(d)
-	info := discovererDiscoverURI(d, (&url.URL{Scheme: "file", Path: file}).String(), unsafe.Pointer(&gerr))
-	if info == 0 {
-		return 0
+	defer f.Close()
+	b := make([]byte, headSize)
+	n, _ := io.ReadFull(f, b)
+	return b[:n]
+}
+
+func headHas(head []byte, at int, text string) bool {
+	return len(head) >= at+len(text) && string(head[at:at+len(text)]) == text
+}
+
+// exactType tells formats apart that share a name but not every device: Opus
+// from Vorbis in an Ogg file, and AAC in an MP4 file from AAC as it is.
+func exactType(ct, name string, head []byte) string {
+	is := func(format string) bool { return slices.Contains(namesOf(format), ct) }
+	adts := len(head) > 1 && head[0] == 0xff && head[1]&0xf6 == 0xf0
+	switch {
+	case is("audio/ogg") && headHas(head, 28, "OpusHead"):
+		return "audio/opus"
+	case is("audio/aac") && headHas(head, 4, "ftyp"):
+		return "audio/mp4"
+	case is("audio/mp4") && (adts || strings.EqualFold(path.Ext(name), ".aac") && !headHas(head, 4, "ftyp")):
+		return "audio/aac"
 	}
-	defer gObjectUnref(info)
-	ns := discovererInfoDuration(info)
-	if ns > uint64(1000*time.Hour) { // GStreamer's "unknown" is the largest number
-		return 0
+	return ct
+}
+
+// headSound reads the quality from the start of a FLAC, WAV or Ogg Vorbis file.
+func headSound(head []byte) (s sound) {
+	if len(head) < 44 {
+		return s
 	}
-	return time.Duration(ns).Seconds()
+	le := binary.LittleEndian
+	switch {
+	case headHas(head, 0, "fLaC"):
+		packed := binary.BigEndian.Uint32(head[18:])
+		s.rate, s.channels = int(packed>>12), int(packed>>9&7)+1
+	case headHas(head, 8, "WAVEfmt "):
+		s.rate, s.channels = int(le.Uint32(head[24:])), int(le.Uint16(head[22:]))
+	case headHas(head, 28, "\x01vorbis"):
+		s.rate, s.channels = int(le.Uint32(head[40:])), int(head[39])
+	}
+	return s
 }

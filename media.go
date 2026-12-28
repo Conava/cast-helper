@@ -32,7 +32,7 @@ func isLink(s string) bool {
 // remoteType names a link's media type from its extension, else from the
 // server's answer; the receiver needs it to pick a player.
 func remoteType(ctx context.Context, link string, o *origin) string {
-	if t := pathType(link); t != "" {
+	if t := typeByExt(pathOf(link)); t != "" {
 		return t
 	}
 	ctx, cancel := context.WithTimeout(ctx, 5*time.Second)

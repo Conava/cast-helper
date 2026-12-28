@@ -121,6 +121,9 @@ func playableTypes(sink string) (types []string) {
 			continue
 		}
 		t, _, _ := strings.Cut(strings.ToLower(strings.TrimSpace(f[2])), ";")
+		if strings.Contains(strings.ToLower(f[2]), "opus") && slices.Contains(namesOf("audio/ogg"), t) {
+			t = "audio/opus" // "audio/ogg;codecs=opus"
+		}
 		if (t == "*" || t == "*/*" || strings.HasSuffix(t, "/*") || isMediaType(t)) && !slices.Contains(types, t) {
 			types = append(types, t)
 		}
@@ -149,33 +152,43 @@ func maxVolume(scpd []byte) int {
 var sameType = [][]string{
 	{"audio/mpeg", "audio/mp3", "audio/x-mp3", "audio/mpeg3", "audio/x-mpeg"},
 	{"audio/flac", "audio/x-flac", "application/flac", "application/x-flac"},
-	{"audio/mp4", "audio/m4a", "audio/x-m4a", "audio/aac", "audio/x-aac", "audio/mp4a-latm"},
+	{"audio/mp4", "audio/m4a", "audio/x-m4a", "audio/mp4a-latm"},
+	{"audio/aac", "audio/x-aac", "audio/aacp", "audio/vnd.dlna.adts"},
 	{"audio/ogg", "application/ogg", "audio/x-ogg"},
+	{"audio/opus", "audio/x-opus"},
 	{"audio/wav", "audio/x-wav", "audio/wave", "audio/vnd.wave"},
 	{"video/x-matroska", "video/x-mkv"},
 	{"video/mp2t", "video/vnd.dlna.mpeg-tts"},
 	{"image/jpeg", "image/jpg"},
 }
 
+// namesOf lists the names of a media type, with ct first.
+func namesOf(ct string) []string {
+	for _, same := range sameType {
+		if slices.Contains(same, ct) {
+			return append([]string{ct}, same...)
+		}
+	}
+	return []string{ct}
+}
+
 // accepts finds the name the device has for a media type, if it plays it. A
 // device that lists nothing gets everything, and so does a Chromecast.
 func (r *renderer) accepts(ct string) (string, bool) {
+	common := ct
+	if ct == "audio/opus" { // in a file, which is Ogg
+		common = "audio/ogg"
+	}
 	if r == nil || len(r.sink) == 0 {
-		return ct, true
+		return common, true
 	}
-	names := []string{ct}
-	for _, same := range sameType {
-		if slices.Contains(same, ct) {
-			names = append(names, same...)
-		}
-	}
-	for _, name := range names {
+	for _, name := range namesOf(ct) {
 		if slices.Contains(r.sink, name) {
 			return name, true
 		}
 	}
 	kind, _, _ := strings.Cut(ct, "/")
-	return ct, slices.ContainsFunc(r.sink, func(t string) bool { return t == "*" || t == "*/*" || t == kind+"/*" })
+	return common, slices.ContainsFunc(r.sink, func(t string) bool { return t == "*" || t == "*/*" || t == kind+"/*" })
 }
 
 // takes says whether the device lists a media type. A nil renderer does not.
@@ -249,35 +262,55 @@ func (m *mediaSession) keepVolume() {
 
 // prepareRelay makes a link ready: the device gets it from the file server.
 func (m *mediaSession) prepareRelay(ctx context.Context, it *queueItem) error {
-	ct, err := linkType(ctx, it.source, &it.origin)
+	l, err := askLink(ctx, it.source, &it.origin)
 	if err != nil {
 		it.code = "loadFailed"
 		return err
 	}
-	if strings.Contains(ct, "mpegurl") || strings.Contains(ct, "dash+xml") {
-		it.code = "unsupportedLink"
-		return errors.New("the parts of a segmented stream can't be passed on")
+	ct, err := m.relayedType(it.source, l)
+	if err != nil {
+		it.code = "loadFailed"
+		if err == errAddressList {
+			it.code = "unsupportedLink"
+		}
+		return err
 	}
-	ct, ok := m.renderer.accepts(ct)
-	media := mediaInfo{contentType: ct, title: it.title}
+	name, ok := m.renderer.accepts(ct)
+	media := mediaInfo{contentType: name, title: it.title}
 	switch {
-	case ok:
-		media.url = m.server().relay(fmt.Sprintf("%p%s", it, extByType(ct)), it.source, ct, &it.origin)
-	case strings.HasPrefix(ct, "audio/"), ct == "application/ogg":
-		file, err := m.download(ctx, it.source, &it.origin)
+	case !ok && !isSong(ct):
+		return fmt.Errorf("%s doesn't play %s", m.dev.Name, ct)
+	case !ok && l.radio:
+		it.code = "unsupportedLink"
+		return fmt.Errorf("%s doesn't play %s, and a stream without an end can't be converted", m.dev.Name, ct)
+	case m.dev.upnp != nil && isSong(ct) && !l.radio && (!ok || l.size < 0 || m.tooFine(headSound(l.head))):
+		// A song without a stated length may be a stream without an end. Speakers
+		// need the length, so it is only passed on as it is when it takes long.
+		wait := downloading
+		if ok && l.size < 0 {
+			wait = unknownWait
+		}
+		file, err := m.download(ctx, it.source, &it.origin, wait)
+		if ok && l.size < 0 && (err == errTooSlow || err == errTooLarge) {
+			break
+		}
 		if err != nil {
 			it.code = "loadFailed"
 			return err
 		}
-		out, name, err := m.convertSong(ctx, it, file)
-		os.Remove(file)
+		it.files = append(it.files, file)
+		out, name, err := m.fitRenderer(ctx, it, file, ct)
 		if err != nil {
 			return err
 		}
+		if out != file {
+			os.Remove(file)
+		}
 		media.contentType = name
-		media.url = m.server().add(fmt.Sprintf("%p%s", it, path.Ext(out)), out, name)
-	default:
-		return fmt.Errorf("%s doesn't play %s", m.dev.Name, ct)
+		media.url = m.server().add(fmt.Sprintf("%p%s", it, extByType(name)), out, name)
+	}
+	if media.url == "" {
+		media.url = m.server().relay(fmt.Sprintf("%p%s", it, extByType(name)), it.source, name, &it.origin)
 	}
 	m.describeSong(it, &media)
 	m.mu.Lock()
@@ -302,11 +335,17 @@ func (m *mediaSession) describeSong(it *queueItem, media *mediaInfo) {
 }
 
 func extByType(ct string) string {
+	names := namesOf(ct)
 	for _, ext := range []string{".mp3", ".flac", ".m4a", ".ogg", ".wav", ".mp4", ".webm", ".mkv", ".jpg", ".png"} {
-		known := typeByExt(ext)
-		if known == ct || slices.ContainsFunc(sameType, func(same []string) bool { return slices.Contains(same, known) && slices.Contains(same, ct) }) {
+		if slices.Contains(names, typeByExt(ext)) {
 			return ext
 		}
+	}
+	switch {
+	case slices.Contains(names, "audio/aac"):
+		return ".aac"
+	case slices.Contains(names, "audio/opus"):
+		return ".opus"
 	}
 	return ""
 }
@@ -314,14 +353,16 @@ func extByType(ct string) string {
 // fitRenderer checks a prepared file against what the device plays, and
 // converts a song that it doesn't.
 func (m *mediaSession) fitRenderer(ctx context.Context, it *queueItem, file, ct string) (string, string, error) {
-	if name, ok := m.renderer.accepts(ct); ok {
+	ct = exactType(ct, file, headOf(file))
+	name, ok := m.renderer.accepts(ct)
+	if ok && !(m.dev.upnp.sonos && isSong(ct) && m.tooFine(probeSound(file))) {
 		return file, name, nil
 	}
 	unsupported := fmt.Errorf("%s doesn't play %s", m.dev.Name, ct)
 	if it.kind == "image" {
 		return "", "", unsupported
 	}
-	if it.kind != "audio" { // a WebM file can be a song
+	if !isSong(ct) { // a WebM file can be a song
 		if v, _ := probeVideo(file); v.width > 0 {
 			return "", "", unsupported
 		}

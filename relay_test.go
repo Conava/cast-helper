@@ -35,13 +35,13 @@ func TestARedirectDoesntPassTheLinkOn(t *testing.T) {
 		http.Redirect(w, r, target.URL, http.StatusFound)
 	}))
 	defer server.Close()
-	if ct, err := linkType(t.Context(), server.URL+"/stream?t=secret", &origin{}); err != nil || ct != "audio/mpeg" {
-		t.Fatalf("%q %v", ct, err)
+	if l, err := askLink(t.Context(), server.URL+"/stream?t=secret", &origin{}); err != nil || l.contentType != "audio/mpeg" {
+		t.Fatalf("%q %v", l.contentType, err)
 	}
 	if referer != "" {
 		t.Errorf("the next server got %q", referer)
 	}
-	if _, err := linkType(t.Context(), server.URL+"/loop", &origin{}); err == nil {
+	if _, err := askLink(t.Context(), server.URL+"/loop", &origin{}); err == nil {
 		t.Error("followed a loop to an answer")
 	}
 }
@@ -158,10 +158,10 @@ func TestALinkIsntRedirectedFurtherIn(t *testing.T) {
 	} {
 		t.Run(name, func(t *testing.T) {
 			// A connection from before must not serve as a way around.
-			if _, err := linkType(t.Context(), here, &origin{}); err != nil {
+			if _, err := askLink(t.Context(), here, &origin{}); err != nil {
 				t.Fatal(err)
 			}
-			_, err := linkType(t.Context(), c.hops[0]+"/?to="+strings.Join(c.hops[1:], "&to="), &origin{})
+			_, err := askLink(t.Context(), c.hops[0]+"/?to="+strings.Join(c.hops[1:], "&to="), &origin{})
 			if (err == nil) != c.ok {
 				t.Errorf("got %v", err)
 			}
@@ -219,7 +219,7 @@ func TestALinksNameDoesntMoveFurtherIn(t *testing.T) {
 			t.Errorf("the device got a page of this computer from %s", path.Base(link))
 		}
 	}
-	if _, err := m.download(t.Context(), link, &it.origin); err == nil {
+	if _, err := m.download(t.Context(), link, &it.origin, time.Minute); err == nil {
 		t.Error("downloaded a page of this computer")
 	}
 	if err := m.prepare(t.Context(), it); err == nil {
@@ -381,7 +381,7 @@ func TestRedirectsThroughAProxy(t *testing.T) {
 	} {
 		t.Run(name, func(t *testing.T) {
 			asked = nil
-			_, err := linkType(t.Context(), "http://"+c.from+"/?to="+url.QueryEscape(c.to), &origin{})
+			_, err := askLink(t.Context(), "http://"+c.from+"/?to="+url.QueryEscape(c.to), &origin{})
 			if (err == nil) != c.ok {
 				t.Errorf("got %v", err)
 			}
@@ -407,8 +407,8 @@ func TestLinksThatNeedTheRelay(t *testing.T) {
 	defer here.Close()
 	for _, name := range []string{"0.0.0.0", "LocalHost.", "player.localhost"} {
 		link := strings.Replace(here.URL, "127.0.0.1", name, 1)
-		if ct, err := linkType(t.Context(), link, &origin{}); ct != "audio/mpeg" {
-			t.Errorf("%s: %q %v", name, ct, err)
+		if l, err := askLink(t.Context(), link, &origin{}); l.contentType != "audio/mpeg" {
+			t.Errorf("%s: %q %v", name, l.contentType, err)
 		}
 	}
 }
@@ -444,7 +444,7 @@ func TestErrorsDontHoldTheLink(t *testing.T) {
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		if r.URL.Path == "/odd" {
 			c, _, _ := w.(http.Hijacker).Hijack()
-			io.WriteString(c, "HTTP/1.1 200 OK\r\nLocation https://cdn.example/SECRET\r\n\r\n")
+			io.WriteString(c, "HTTP/1.1 200 OK\r\nLocation SECRET\r\n\r\n")
 			c.Close()
 			return
 		}
@@ -462,7 +462,7 @@ func TestErrorsDontHoldTheLink(t *testing.T) {
 		"a server that is off":            "http://user:SECRET@127.0.0.1:1/?token=SECRET",
 	} {
 		t.Run(name, func(t *testing.T) {
-			if _, err := linkType(t.Context(), link, &origin{}); err == nil || strings.Contains(err.Error(), "SECRET") {
+			if _, err := askLink(t.Context(), link, &origin{}); err == nil || strings.Contains(err.Error(), "SECRET") {
 				t.Errorf("got %v", err)
 			}
 		})
@@ -576,5 +576,210 @@ func TestTheQueueGoesOnPastALinkWithoutAnEnd(t *testing.T) {
 				t.Errorf("errors %v", got)
 			}
 		})
+	}
+}
+
+// typedServer answers with the type in the query.
+func typedServer(t *testing.T, body string) string {
+	up := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header()["Content-Type"] = nil // no guess
+		if ct := r.URL.Query().Get("ct"); ct != "" {
+			w.Header().Set("Content-Type", ct)
+		}
+		io.WriteString(w, body)
+	}))
+	t.Cleanup(up.Close)
+	return up.URL
+}
+
+func TestTypesOfRelayedLinks(t *testing.T) {
+	up := typedServer(t, "content")
+	for path, want := range map[string]struct{ chromecast, renderer string }{
+		"/a?ct=audio/mpeg%3Bq=1":             {"audio/mpeg", "audio/mpeg"},
+		"/film.mov?ct=video/quicktime":       {"video/mp4", "video/quicktime"},
+		"/a.m4a?ct=audio/x-m4a":              {"audio/mp4", "audio/x-m4a"},
+		"/film?ct=application/octet-stream":  {"video/mp4", ""},
+		"/film?ct=binary/octet-stream":       {"video/mp4", ""},
+		"/film":                              {"video/mp4", ""},
+		"/a.mp3?ct=application/octet-stream": {"audio/mpeg", "audio/mpeg"},
+		"/a.mp3?ct=text/html":                {"audio/mpeg", "audio/mpeg"},
+		"/a?ct=text/html":                    {"", ""},
+		"/a?ct=application/pdf":              {"", ""},
+		"/a?ct=application/ogg":              {"application/ogg", "application/ogg"},
+		"/a.aac?ct=audio/mp4":                {"audio/mp4", "audio/aac"},
+		"/a.aac":                             {"audio/mp4", "audio/aac"},
+	} {
+		for proto, want := range map[string]string{"chromecast": want.chromecast, "dlna": want.renderer} {
+			m := &mediaSession{}
+			if proto == "dlna" {
+				m.dev.upnp = &upnpDevice{}
+			}
+			l, err := askLink(t.Context(), up+path, &origin{})
+			if err != nil {
+				t.Fatal(err)
+			}
+			got, err := m.relayedType(up+path, l)
+			if got != want || (err != nil) != (want == "") {
+				t.Errorf("%s for %s: %q %v, want %q", path, proto, got, err, want)
+			}
+			// The same link by an address the Chromecast opens itself.
+			if direct := remoteType(t.Context(), up+path, &origin{}); proto == "chromecast" && want != "" && direct != want {
+				t.Errorf("%s: %q when it isn't passed on", path, direct)
+			}
+		}
+	}
+}
+
+// The addresses in a playlist can have a login, and those of a segmented stream
+// lead nowhere from the file server.
+func TestSegmentedLinksAreRefused(t *testing.T) {
+	isolate(t)
+	up := typedServer(t, "[playlist]\nFile1=https://radio.example/live?login=SECRET\n")
+	s, err := newServer("127.0.0.1:0", "", nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer s.close()
+	for _, path := range []string{"/a?ct=application/vnd.apple.mpegurl", "/a?ct=audio/x-mpegurl", "/a.m3u8?ct=text/plain", "/a?ct=application/dash%2Bxml", "/a.mpd?ct=application/xml", "/a.mpd",
+		"/a?ct=audio/x-scpls", "/a.mp3?ct=audio/x-scpls", "/a?ct=application/xspf%2Bxml", "/a?ct=video/x-ms-asx", "/a?ct=audio/x-ms-wax", "/a?ct=video/x-ms-wvx", "/a?ct=application/vnd.ms-wpl", "/a?ct=application/smil%2Bxml"} {
+		for _, dev := range []device{{ID: "tv", Host: "10.0.0.5"}, {ID: "tv", Host: "10.0.0.5", upnp: &upnpDevice{}}} {
+			m := newMediaSession(newHelper(), dev, asSources(up+path), 0, queueOptions{})
+			m.srv = s
+			if err := m.prepare(t.Context(), m.items[0]); err == nil || m.items[0].code != "unsupportedLink" {
+				t.Errorf("%s: %v, code %q", path, err, m.items[0].code)
+			}
+		}
+	}
+}
+
+func TestALinkItsServerRefuses(t *testing.T) {
+	up := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) { http.Error(w, "no", http.StatusForbidden) }))
+	defer up.Close()
+	f := newFakeRenderer(t, "Study", false)
+	cast := castTo(t, f, queueOptions{}, 0, queueSource{Source: up.URL + "/a.mp3"})
+	if code := cast.waitEnd(t); code != "loadFailed" || len(f.did()) > 0 {
+		t.Errorf("ended with %q, the device did %v", code, f.did())
+	}
+}
+
+func TestARelayedLinkHasTheDevicesNameForIt(t *testing.T) {
+	up := typedServer(t, "flac")
+	f := newFakeRenderer(t, "Study", false)
+	cast := castTo(t, f, queueOptions{}, 0, queueSource{Source: up + "/stream?ct=audio/flac"})
+	cast.playing(t, 0)
+	cast.wait(t, "fetch", func(map[string]any) bool { f.mu.Lock(); defer f.mu.Unlock(); return len(f.fetched) == 1 })
+	f.set(func() {
+		if !strings.HasSuffix(f.uri, ".flac") || !strings.Contains(f.meta, "http-get:*:audio/x-flac:") || f.fetched[0].contentType != "audio/x-flac" || f.fetched[0].features != dlnaFeatures {
+			t.Errorf("told %s %s, fetched %+v", f.uri, f.meta, f.fetched[0])
+		}
+	})
+}
+
+func TestTheFileServerSaysThatItStreams(t *testing.T) {
+	for _, dlna := range []bool{true, false} {
+		m := &mediaSession{dev: device{Host: "127.0.0.1"}}
+		want := ""
+		if dlna {
+			m.dev.upnp, want = &upnpDevice{}, "Streaming"
+		}
+		s, err := m.newServer("127.0.0.1")
+		if err != nil {
+			t.Fatal(err)
+		}
+		resp, err := http.Get(s.addBytes("a.mp3", []byte("sound"), "audio/mpeg"))
+		if err != nil {
+			t.Fatal(err)
+		}
+		resp.Body.Close()
+		s.close()
+		if got := resp.Header.Get("transferMode.dlna.org"); got != want {
+			t.Errorf("DLNA %v: transferMode %q", dlna, got)
+		}
+	}
+}
+
+// radioServer sends without an end, or breaks off, and never says how much.
+func radioServer(t *testing.T) string {
+	up := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if strings.HasPrefix(r.URL.Path, "/icy") {
+			w.Header()["icy-name"] = []string{"Radio"}
+		}
+		w.Header().Set("Content-Type", "audio/"+path.Ext(r.URL.Path)[1:])
+		w.Write([]byte("sound"))
+		w.(http.Flusher).Flush()
+		if strings.Contains(r.URL.Path, "broken") {
+			panic(http.ErrAbortHandler)
+		}
+		for !strings.Contains(r.URL.Path, "song") && r.Context().Err() == nil {
+			w.Write(make([]byte, 100))
+			w.(http.Flusher).Flush()
+			time.Sleep(2 * time.Millisecond)
+		}
+	}))
+	t.Cleanup(up.Close)
+	return up.URL
+}
+
+// Speakers need the length of a song, and many TVs can't read a stream in chunks.
+func TestLinksWithoutALength(t *testing.T) {
+	up := radioServer(t)
+	was := unknownWait
+	unknownWait = 200 * time.Millisecond
+	t.Cleanup(func() { unknownWait = was })
+	for name, c := range map[string]struct {
+		path, code string
+		length     int64
+	}{
+		"a song":                                 {path: "/song.mpeg", length: 5},
+		"a radio station":                        {path: "/icy.mpeg", length: -1},
+		"a radio station that doesn't say so":    {path: "/live.mpeg", length: -1},
+		"a radio station in a format to convert": {path: "/icy.ogg", code: "unsupportedLink"},
+		"a song that breaks off":                 {path: "/broken.mpeg", code: "loadFailed"},
+	} {
+		t.Run(name, func(t *testing.T) {
+			f := newFakeRenderer(t, "Study", false)
+			f.deaf = true // the test fetches
+			cast := castTo(t, f, queueOptions{}, 0, queueSource{Source: up + c.path})
+			if c.code != "" {
+				if code := cast.waitEnd(t); code != c.code {
+					t.Errorf("ended with %q", code)
+				}
+				return
+			}
+			cast.playing(t, 0)
+			resp, err := http.Get(f.uri)
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer resp.Body.Close()
+			b := make([]byte, 5)
+			io.ReadFull(resp.Body, b)
+			if resp.ContentLength != c.length || len(resp.TransferEncoding) > 0 || string(b) != "sound" {
+				t.Errorf("%d bytes, encoded %v, starts with %q", resp.ContentLength, resp.TransferEncoding, b)
+			}
+			if left, _ := filepath.Glob(filepath.Join(os.Getenv("XDG_CACHE_HOME"), "dms", "cast", "[0-9]*")); (len(left) > 0) != (c.length > 0) {
+				t.Errorf("files %v", left)
+			}
+		})
+	}
+}
+
+func TestAStreamWithoutALengthBreaksOff(t *testing.T) {
+	up := radioServer(t)
+	for _, header := range []http.Header{nil, {"X": {"dlna"}}} {
+		s, err := newServer("127.0.0.1:0", "", header)
+		if err != nil {
+			t.Fatal(err)
+		}
+		link := s.relay("a.mp3", up+"/broken.mpeg", "audio/mpeg", &origin{})
+		resp, err := http.Get(link)
+		if err == nil {
+			_, err = io.Copy(io.Discard, resp.Body)
+			resp.Body.Close()
+		}
+		s.close()
+		if !s.brokeOff(link) || header == nil && err == nil {
+			t.Errorf("ended with %v, broke off: %v", err, s.brokeOff(link))
+		}
 	}
 }

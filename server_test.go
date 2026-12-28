@@ -225,7 +225,7 @@ func TestALinksServerThatFallsSilent(t *testing.T) {
 	if resp.StatusCode != http.StatusBadGateway || !s.brokeOff(link) {
 		t.Errorf("at the start: %s, broke off: %v", resp.Status, s.brokeOff(link))
 	}
-	if _, err := linkType(t.Context(), up+"/mute", &origin{}); err != errNoAnswer {
+	if _, err := askLink(t.Context(), up+"/mute", &origin{}); err != errNoAnswer {
 		t.Errorf("asked for its type: %v", err)
 	}
 }

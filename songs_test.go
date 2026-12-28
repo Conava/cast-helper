@@ -9,6 +9,7 @@ import (
 	"strings"
 	"sync/atomic"
 	"testing"
+	"time"
 )
 
 func TestFormatsForConvertedSongs(t *testing.T) {
@@ -43,7 +44,7 @@ func TestALinkInAnotherFormatIsConverted(t *testing.T) {
 		map[string]map[string]string{"sink": {"location": ogg}}, nil); err != nil || !hasElement("flacenc") {
 		t.Skip("needs GStreamer with oggmux, opusenc and flacenc: ", err)
 	}
-	if s := songSeconds(ogg); math.Abs(s-200*1024/48000.0) > 0.2 {
+	if s := probeSound(ogg).seconds; math.Abs(s-200*1024/48000.0) > 0.2 {
 		t.Errorf("the song is %v s long", s)
 	}
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
@@ -142,11 +143,11 @@ func TestAFailedDownloadLeavesNoFile(t *testing.T) {
 		return left
 	}
 	for _, path := range []string{"/stated", "/endless", "/broken", "/refused"} {
-		if _, err := m.download(t.Context(), srv.URL+path, &origin{}); err == nil || len(files()) > 0 {
+		if _, err := m.download(t.Context(), srv.URL+path, &origin{}, time.Minute); err == nil || len(files()) > 0 {
 			t.Errorf("%s: %v, left %v", path, err, files())
 		}
 	}
-	if file, err := m.download(t.Context(), srv.URL+"/ok", &origin{}); err != nil || len(files()) != 1 || files()[0] != file {
+	if file, err := m.download(t.Context(), srv.URL+"/ok", &origin{}, time.Minute); err != nil || len(files()) != 1 || files()[0] != file {
 		t.Errorf("%s %v, files %v", file, err, files())
 	}
 }

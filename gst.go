@@ -139,6 +139,16 @@ var loadGst = loadOnce(func() error {
 			"gst_video_event_new_upstream_force_key_unit": &gstForceKeyUnit,
 		},
 	}
+	if err := loadSymbols(libs); err != nil {
+		return err
+	}
+	gstInit(nil, nil)
+	keepClosed()
+	return nil
+})
+
+// loadSymbols points the variables at the functions of each library.
+func loadSymbols(libs map[string]map[string]any) error {
 	for name, fns := range libs {
 		lib, err := purego.Dlopen(name, purego.RTLD_NOW|purego.RTLD_GLOBAL)
 		if err != nil {
@@ -148,10 +158,8 @@ var loadGst = loadOnce(func() error {
 			purego.RegisterLibFunc(fn, lib, sym)
 		}
 	}
-	gstInit(nil, nil)
-	keepClosed()
 	return nil
-})
+}
 
 // featureList is a GList of plugin features.
 type featureList struct {
