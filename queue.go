@@ -67,6 +67,9 @@ type mediaSession struct {
 	video     *queueItem // what the YouTube app plays, nil in the media app
 	stopMpris func()
 	player    *Player
+	loaded    *queueItem // what st is about: another item is shown while that is prepared, or failed
+	startItem *queueItem // begins at startAt, until the device has been told
+	startAt   float64
 	orders    *orders   // commands for a DLNA renderer or Sonos speaker
 	renderer  *renderer // while playing on a DLNA renderer or Sonos speaker
 }
@@ -167,6 +170,7 @@ func newMediaSession(h *helper, d device, sources []queueSource, index int, opts
 	if index < 0 || index >= len(m.items) {
 		m.index = 0
 	}
+	m.startItem, m.startAt = m.items[m.index], opts.StartAt
 	if m.opts.Repeat == "" && m.opts.Loop {
 		m.opts.Repeat = "show"
 	}
@@ -179,14 +183,17 @@ func (m *mediaSession) deviceID() string { return m.dev.ID }
 func (m *mediaSession) status() map[string]any {
 	m.mu.Lock()
 	defer m.mu.Unlock()
-	cur := m.items[m.index]
+	cur, st := m.items[m.index], m.st
+	if cur != m.loaded { // the device may still play the one before
+		st = playerStatus{PlayerState: st.PlayerState}
+	}
 	title := cur.title
-	if m.st.Title != "" && !cur.named && (cur.kind == "youtube" || cur.kind == "link") {
-		title = m.st.Title
+	if st.Title != "" && !cur.named && (cur.kind == "youtube" || cur.kind == "link") {
+		title = st.Title
 	}
 	at := int64(0)
-	if !m.st.at.IsZero() {
-		at = m.st.at.UnixMilli()
+	if !st.at.IsZero() {
+		at = st.at.UnixMilli()
 	}
 	queue := make([]map[string]any, len(m.items))
 	for i, it := range m.items {
@@ -211,8 +218,8 @@ func (m *mediaSession) status() map[string]any {
 		interval = 0
 	}
 	return map[string]any{"kind": "media", "device": m.dev.ID, "name": m.dev.Name, "phase": m.phase,
-		"title": title, "progress": cur.progress, "playerState": m.st.PlayerState, "position": m.st.CurrentTime,
-		"positionAt": at, "duration": m.st.Duration, "rate": max(m.st.Rate, 1),
+		"title": title, "progress": cur.progress, "playerState": st.PlayerState, "position": st.CurrentTime,
+		"positionAt": at, "duration": st.Duration, "rate": max(st.Rate, 1),
 		"subtitles": cur.media.subURL != "", "subtitlesOn": m.subsOn, "volume": m.volume, "canVolume": m.canVolume,
 		"queue": queue, "index": m.index, "interval": interval, "paused": m.paused,
 		"loop": m.wraps(), "repeat": m.opts.Repeat, "times": m.opts.Times}
@@ -226,11 +233,24 @@ func (m *mediaSession) position() (index int, at float64) {
 }
 
 func (m *mediaSession) positionLocked() float64 {
+	cur := m.items[m.index]
+	if cur != m.loaded {
+		return m.startOf(cur)
+	}
 	at := m.st.CurrentTime
 	if m.st.PlayerState == "PLAYING" && !m.st.at.IsZero() {
 		at += time.Since(m.st.at).Seconds() * max(m.st.Rate, 1)
 	}
 	return at
+}
+
+// startOf is where an item begins that the device hasn't been moved to yet.
+// Called with mu held.
+func (m *mediaSession) startOf(it *queueItem) float64 {
+	if it != m.startItem {
+		return 0
+	}
+	return m.startAt
 }
 
 func (m *mediaSession) sources() []queueSource {
@@ -412,9 +432,10 @@ func (m *mediaSession) run() (code string, err error) {
 		m.st = playerStatus{follow: true}
 		m.subsOn, m.paused = false, false
 		m.video = m.items[m.index]
+		m.loaded = m.video
 		yt, _ := parseYouTube(m.video.source)
-		yt.start = max(yt.start, int(m.opts.StartAt))
-		m.opts.StartAt = 0
+		yt.start = max(yt.start, int(m.startOf(m.video)))
+		m.startItem = nil
 		m.mu.Unlock()
 		if err := playOnYouTube(m.ctx, cast, transport, yt); err != nil {
 			return err
@@ -439,13 +460,14 @@ func (m *mediaSession) run() (code string, err error) {
 
 	var pending *queueItem // an item waiting to be shown once it's prepared
 	var advance <-chan time.Time
+	var failing bool // advance passes over an item that didn't play
 	var unreachable <-chan time.Time
 	var failCode string // why the cast has to end, with failErr
 	var failErr error
 	// switchApp replaces the running app; it reports false when that fails.
 	switchApp := func(toYouTube bool) bool {
 		youtube = toYouTube
-		advance, pending, unreachable = nil, nil, nil
+		advance, failing, pending, unreachable = nil, false, nil, nil
 		m.mu.Lock()
 		m.st = playerStatus{}
 		if !youtube {
@@ -474,13 +496,9 @@ func (m *mediaSession) run() (code string, err error) {
 				return
 			}
 		}
-		advance = nil
+		advance, failing = nil, false
 		m.mu.Lock()
-		if i != m.index {
-			m.itemLeft = m.opts.Times
-		}
-		m.index = i
-		it := m.items[i]
+		it := m.showing(i)
 		status, photo := it.status, it.photo()
 		m.mu.Unlock()
 		debugf("showing %d of %d: %q (%s)", i+1, len(m.items), it.title, status)
@@ -489,6 +507,7 @@ func (m *mediaSession) run() (code string, err error) {
 		case "ready":
 			pending = nil
 			m.load(it)
+			m.prune() // of what played until now
 			if m.srv != nil && (it.kind != "link" || m.relays(it.source)) && unreachable == nil && !m.srv.fetched.Load() {
 				unreachable = time.After(unreachableAfter)
 			}
@@ -504,11 +523,10 @@ func (m *mediaSession) run() (code string, err error) {
 			m.setPhase("casting") // nothing may follow the last item
 			m.h.emitError(it.code, it.err)
 			if len(m.items) > 1 {
-				advance = time.After(2 * time.Second)
+				advance, failing = time.After(2*time.Second), true
 			}
 		default:
 			pending = it
-			m.setPhase("converting")
 		}
 		m.prepareAhead()
 		m.h.emitState()
@@ -531,7 +549,11 @@ func (m *mediaSession) run() (code string, err error) {
 	// decides; it reports false when nothing follows.
 	ended := func() bool {
 		m.mu.Lock()
-		i := m.afterEnd()
+		next := m.afterEnd
+		if failing {
+			next, failing = m.afterFailed, false
+		}
+		i := next()
 		photo := i == m.index && m.items[i].photo()
 		m.mu.Unlock()
 		if i < 0 {
@@ -548,6 +570,20 @@ func (m *mediaSession) run() (code string, err error) {
 		}
 		show(i)
 		return true
+	}
+	// startTimer gives the photo on screen a new interval, unless the slideshow
+	// is held.
+	startTimer := func() {
+		if failing {
+			return // passes over the item whatever the slideshow does
+		}
+		advance = nil
+		m.mu.Lock()
+		photo := m.items[m.index].photo()
+		m.mu.Unlock()
+		if photo && pending == nil && m.autoAdvance() {
+			advance = time.After(time.Duration(m.opts.Interval) * time.Second)
+		}
 	}
 	if !youtube {
 		show(m.index)
@@ -638,11 +674,8 @@ func (m *mediaSession) run() (code string, err error) {
 				}
 				// The photo on screen may have had no timer: it was alone, or
 				// the last. One that runs is left alone.
-				m.mu.Lock()
-				photo := m.items[m.index].photo()
-				m.mu.Unlock()
-				if advance == nil && pending == nil && photo && m.autoAdvance() {
-					advance = time.After(time.Duration(m.opts.Interval) * time.Second)
+				if advance == nil {
+					startTimer()
 				}
 				m.prune()
 				m.prepareAhead()
@@ -658,31 +691,24 @@ func (m *mediaSession) run() (code string, err error) {
 			case "slideshow":
 				m.mu.Lock()
 				m.opts.Interval, m.paused = c.Interval, false
-				photo := m.items[m.index].photo()
 				m.mu.Unlock()
-				advance = nil
-				if photo && m.autoAdvance() {
-					advance = time.After(time.Duration(c.Interval) * time.Second)
-				}
+				startTimer()
 				m.player.update(m)
 				m.h.emitState()
 			case "pause":
 				m.mu.Lock()
 				m.paused = true
 				m.mu.Unlock()
-				advance = nil
+				startTimer()
 				m.send("PAUSE", nil)
 				m.player.update(m)
 				m.h.emitState()
 			case "resume":
 				m.mu.Lock()
 				m.paused = false
-				photo := m.items[m.index].photo()
 				m.mu.Unlock()
 				m.send("PLAY", nil)
-				if photo && m.autoAdvance() {
-					advance = time.After(time.Duration(m.opts.Interval) * time.Second)
-				}
+				startTimer()
 				m.player.update(m)
 				m.h.emitState()
 			case "seek":
@@ -716,12 +742,15 @@ func (m *mediaSession) run() (code string, err error) {
 				title, photo := cur.title, cur.photo()
 				m.mu.Unlock()
 				m.player.update(m)
+				if pending != nil && idle != "CANCELLED" {
+					continue // the one before may go on or end meanwhile
+				}
 				if err != nil {
 					if len(m.items) == 1 {
 						return stopped("loadFailed", err)
 					}
 					m.h.emitError("loadFailed", fmt.Errorf("%s: %w", title, err))
-					advance = time.After(2 * time.Second)
+					advance, failing = time.After(2*time.Second), true
 					continue
 				}
 				switch {
@@ -857,13 +886,12 @@ func (m *mediaSession) load(it *queueItem) {
 	m.requestID++
 	id := m.requestID
 	m.loadReq = id
-	m.st = playerStatus{}
+	start := m.startOf(it)
+	m.st, m.loaded, m.startItem = playerStatus{CurrentTime: start}, it, nil
 	m.subsOn = it.media.subURL != ""
 	if !it.photo() {
 		m.paused = false // a video or song plays as soon as it is loaded
 	}
-	start := m.opts.StartAt
-	m.opts.StartAt = 0
 	c, tr, media := m.cast, m.transport, it.media
 	m.mu.Unlock()
 	c.send(tr, nsMedia, loadRequest(media, id, start))
@@ -1022,9 +1050,25 @@ func (m *mediaSession) stepTo(delta int) int {
 	return (i%n + n) % n
 }
 
+// showing makes the item at i the current one. Clients see it together with
+// what goes on, or it would seem to play already. Called with mu held.
+func (m *mediaSession) showing(i int) *queueItem {
+	if i != m.index {
+		m.itemLeft = m.opts.Times
+	}
+	m.index = i
+	it := m.items[i]
+	if it != m.startItem {
+		m.startItem = nil
+	}
+	if it.status != "ready" && it.status != "failed" {
+		m.phase = "converting"
+	}
+	return it
+}
+
 // afterEnd is what plays when the current item ends by itself: the same one
-// again while it repeats, otherwise the next one, or -1. A failed item isn't
-// repeated. Called with mu held.
+// again while it repeats, otherwise the next one, or -1. Called with mu held.
 func (m *mediaSession) afterEnd() int {
 	it := m.items[m.index]
 	if m.opts.Repeat == "item" && it.status != "failed" && (m.opts.Times == 0 || m.itemLeft > 0) {
@@ -1033,6 +1077,13 @@ func (m *mediaSession) afterEnd() int {
 		}
 		return m.index
 	}
+	return m.afterFailed()
+}
+
+// afterFailed is afterEnd for an item that can't be played, which isn't
+// repeated. Called with mu held.
+func (m *mediaSession) afterFailed() int {
+	it := m.items[m.index]
 	i := m.stepTo(1)
 	// A cast that started on items it can't play tries the earlier ones too.
 	if i < 0 && it.status == "failed" && m.loadReq == 0 {
@@ -1072,19 +1123,24 @@ func (m *mediaSession) nextToPrepare() *queueItem {
 }
 
 // prune frees the prepared copies of items left well behind, so a long
-// slideshow doesn't fill the cache.
-func (m *mediaSession) prune() {
+// slideshow doesn't fill the cache, and of those an edit dropped. What the
+// device plays, or has got to play next, stays.
+func (m *mediaSession) prune(next ...*queueItem) {
 	m.mu.Lock()
 	defer m.mu.Unlock()
 	n := len(m.items)
-	for i, it := range m.items {
+	for _, it := range m.all {
+		if it.status == "preparing" || len(it.files) == 0 || it == m.loaded || slices.Contains(next, it) {
+			continue
+		}
+		i := slices.Index(m.items, it)
 		// When looping, the items at the start are also the ones coming up.
 		far := m.index-i > 2
 		if m.wraps() {
 			behind := (m.index - i + n) % n
 			far = behind > 2 && behind < n-2
 		}
-		if far && it.status == "ready" {
+		if i < 0 || far && it.status == "ready" {
 			it.removeFiles()
 		}
 	}
@@ -1119,12 +1175,6 @@ func (m *mediaSession) edit(srcs []queueSource, index int) bool {
 		if items[i] = take(src.Source, nil); items[i] == nil {
 			items[i] = newQueueItem(src)
 			m.all = append(m.all, items[i])
-		}
-	}
-	// One still preparing is cleaned up once that ends.
-	for _, it := range unused {
-		if it != nil && it.status != "preparing" {
-			it.removeFiles()
 		}
 	}
 	markYouTube(items, m.video)

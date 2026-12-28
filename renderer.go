@@ -652,6 +652,7 @@ func (l *rendererLoop) load(it *queueItem) {
 	m.requestID++
 	m.loadReq = m.requestID
 	m.st = playerStatus{SessionID: m.requestID, PlayerState: "BUFFERING", at: time.Now()}
+	m.loaded = it
 	photo, media := it.photo(), it.media
 	if !photo {
 		m.paused = false
@@ -827,6 +828,7 @@ func (l *rendererLoop) wentOn(info, where map[string]string) {
 	m.requestID++
 	m.loadReq = m.requestID
 	m.st = playerStatus{SessionID: m.requestID, PlayerState: "BUFFERING", at: time.Now()}
+	m.loaded = it
 	m.mu.Unlock()
 	l.playing, l.next, l.started, l.loadedAt, l.settled = it, nil, false, time.Now(), time.Time{}
 	m.prune()

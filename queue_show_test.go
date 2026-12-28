@@ -1,0 +1,148 @@
+package main
+
+import (
+	"os"
+	"path/filepath"
+	"slices"
+	"testing"
+	"time"
+)
+
+const (
+	photoA = "http://127.0.0.1:1/a.jpg"
+	photoB = "http://127.0.0.1:1/b.jpg"
+)
+
+// holdBack keeps an item from getting ready, as while it is converted.
+func (c *testCast) holdBack(index int) (release func()) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	it := c.items[index]
+	it.status = "preparing"
+	return func() {
+		c.mu.Lock()
+		it.status = "ready"
+		c.mu.Unlock()
+		c.ready <- it
+	}
+}
+
+func (c *testCast) converting(t *testing.T, index int) {
+	t.Helper()
+	c.wait(t, "converting", func() bool { st := c.status(); return st["index"] == index && st["phase"] == "converting" })
+}
+
+func (c *testCast) waitError(t *testing.T, want string) {
+	t.Helper()
+	c.wait(t, want, func() bool { return slices.Equal(c.events.errors(), []string{want}) })
+}
+
+func TestAStartOffsetIsForOneItemOfTheQueue(t *testing.T) {
+	isolate(t)
+	c := startCast(t, queueOptions{StartAt: 60}, 0, "/nonexistent/a.mp4", linkB)
+	c.waitLoads(t, 1)
+	if at := c.tv.starts[0]; at != 0 {
+		t.Errorf("the next item starts at %v", at)
+	}
+	c = startCast(t, queueOptions{StartAt: 60}, 0, linkA)
+	c.waitLoads(t, 1)
+	if at := c.tv.starts[0]; at != 60 {
+		t.Errorf("starts at %v", at)
+	}
+}
+
+// Moving the cast then would go on with the new item at the time of the old.
+func TestThePositionWhileTheNextItemIsPrepared(t *testing.T) {
+	isolate(t)
+	c := startCast(t, queueOptions{}, 0, linkA, linkB, photoA)
+	c.playing(t)
+	c.control(command{Cmd: "seek", Position: 50})
+	c.wait(t, "seek", func() bool { _, at := c.position(); return at >= 50 })
+	c.wait(t, "second item", func() bool { return c.status()["queue"].([]map[string]any)[1]["status"] == "ready" })
+	release := c.holdBack(1)
+	c.control(command{Cmd: "next"})
+	c.converting(t, 1)
+	if i, at := c.position(); i != 1 || at != 0 || c.status()["position"] != 0.0 {
+		t.Errorf("item %d at %v, state %v", i, at, c.status())
+	}
+	// The end of the old one doesn't pass over the new one.
+	c.tv.finish()
+	c.wait(t, "end of the old item", func() bool { return c.status()["playerState"] == "IDLE" })
+	c.control(command{Cmd: "repeat", Repeat: "item"})
+	c.wait(t, "repeat", func() bool { return c.status()["repeat"] == "item" })
+	if st := c.status(); st["index"] != 1 || st["phase"] != "converting" {
+		t.Errorf("went on: %v", st)
+	}
+	release()
+	if loads := c.waitLoads(t, 2); loads[1] != "b.mp4" {
+		t.Errorf("loaded %v", loads)
+	}
+}
+
+func TestAQueueGoesOnPastAFailedItemWhateverIsPressed(t *testing.T) {
+	isolate(t)
+	for _, name := range []string{"pause", "resume", "slideshow"} {
+		c := startCast(t, queueOptions{}, 0, "/nonexistent/a.mp4", linkB)
+		c.waitError(t, "unsupportedFile")
+		c.control(command{Cmd: name})
+		c.waitLoads(t, 1)
+	}
+}
+
+func TestRepeatingAnItemThatDoesntLoad(t *testing.T) {
+	isolate(t)
+	tv := newFakeTV(t)
+	tv.fails = "a.mp4"
+	c := startCastOn(t, tv, queueOptions{Repeat: "item"}, 0, linkA, linkB)
+	if loads := c.waitLoads(t, 2); loads[1] != "b.mp4" {
+		t.Errorf("loaded %v", loads)
+	}
+}
+
+func TestAFailedLastItemUsesOneRepeat(t *testing.T) {
+	isolate(t)
+	c := startCast(t, queueOptions{Repeat: "show", Times: 1}, 0, linkA, "/nonexistent/b.mp4")
+	c.playing(t)
+	c.tv.finish()
+	if loads := c.waitLoads(t, 2); loads[1] != "a.mp4" {
+		t.Errorf("loaded %v", loads)
+	}
+}
+
+func TestThePhotoTimerOfAQueueWaitsForThePhoto(t *testing.T) {
+	isolate(t)
+	c := startCast(t, queueOptions{Interval: 60}, 0, photoA, photoB, linkA)
+	c.playing(t)
+	c.wait(t, "second photo", func() bool { return c.status()["queue"].([]map[string]any)[1]["status"] == "ready" })
+	release := c.holdBack(1)
+	c.control(command{Cmd: "next"})
+	c.converting(t, 1)
+	c.control(command{Cmd: "slideshow", Interval: 1})
+	c.control(command{Cmd: "resume"})
+	time.Sleep(1200 * time.Millisecond)
+	if i := c.status()["index"]; i != 1 {
+		t.Errorf("went on to %v before the photo was ready", i)
+	}
+	release()
+	c.waitLoads(t, 3)
+}
+
+func TestTheFileOfWhatPlaysStays(t *testing.T) {
+	isolate(t)
+	c := startCast(t, queueOptions{}, 0, linkA, linkB, linkA+"?2", linkA+"?3")
+	c.playing(t)
+	file := filepath.Join(t.TempDir(), "converted")
+	os.WriteFile(file, nil, 0o600)
+	c.mu.Lock()
+	c.items[0].files = []string{file}
+	c.mu.Unlock()
+	release := c.holdBack(3)
+	c.control(command{Cmd: "jump", Index: 3})
+	c.converting(t, 3)
+	if _, err := os.Stat(file); err != nil {
+		t.Errorf("the old item still plays: %v", err)
+	}
+	release()
+	c.waitLoads(t, 2)
+	c.wait(t, "cleanup", func() bool { _, err := os.Stat(file); return err != nil })
+}

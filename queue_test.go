@@ -112,6 +112,7 @@ func TestEdit(t *testing.T) {
 	if m.edit(srcs("b.jpg", "d.jpg"), 0) {
 		t.Error("drop: wants another item shown")
 	}
+	m.prune()
 	if c.files != nil || c.status != "waiting" || m.items[1].status != "waiting" || m.indexOf(c) != -1 {
 		t.Errorf("drop: c %s %v, d %s", c.status, c.files, m.items[1].status)
 	}
@@ -180,6 +181,17 @@ type fakeTV struct {
 	launches []string
 	stops    []string // session ids of the apps told to stop
 	loads    []string // file names of what was loaded
+	starts   []float64
+	fails    string // the file name that doesn't load
+	send     func(status map[string]any)
+}
+
+// finish ends what was loaded last.
+func (f *fakeTV) finish() {
+	f.mu.Lock()
+	send := f.send
+	f.mu.Unlock()
+	send(map[string]any{"playerState": "IDLE", "idleReason": "FINISHED"})
 }
 
 func (f *fakeTV) log() (launches, loads []string) {
@@ -236,9 +248,10 @@ func (f *fakeTV) serve(c net.Conn) {
 		m, _ := parseCastMessage(body)
 		var req struct {
 			Type      string
-			RequestID int64  `json:"requestId"`
-			AppID     string `json:"appId"`
-			SessionID string `json:"sessionId"`
+			RequestID int64   `json:"requestId"`
+			AppID     string  `json:"appId"`
+			SessionID string  `json:"sessionId"`
+			Start     float64 `json:"currentTime"`
 			Media     struct {
 				ContentID string `json:"contentId"`
 			}
@@ -269,9 +282,20 @@ func (f *fakeTV) serve(c net.Conn) {
 			if req.Type == "LOAD" {
 				media++
 				photo = strings.HasSuffix(req.Media.ContentID, ".jpg")
+				name, media := req.Media.ContentID[strings.LastIndex(req.Media.ContentID, "/")+1:], media
+				at = req.Start
 				f.mu.Lock()
-				f.loads = append(f.loads, req.Media.ContentID[strings.LastIndex(req.Media.ContentID, "/")+1:])
+				f.loads, f.starts = append(f.loads, name), append(f.starts, req.Start)
+				f.send = func(status map[string]any) {
+					status["mediaSessionId"] = media
+					c.Write(castFrame(app, nsMedia, map[string]any{"type": "MEDIA_STATUS", "requestId": 0, "status": []any{status}}))
+				}
+				fails := f.fails == name
 				f.mu.Unlock()
+				if fails {
+					c.Write(castFrame(app, nsMedia, map[string]any{"type": "LOAD_FAILED", "requestId": req.RequestID}))
+					continue
+				}
 			}
 			if req.Type == "PAUSE" {
 				state = "PAUSED"
