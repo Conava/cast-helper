@@ -1053,6 +1053,7 @@ func (m *mediaSession) prepareAhead() {
 			}
 			ctx, cancel := context.WithCancel(m.ctx)
 			it.status = "preparing"
+			had := len(it.files)
 			m.preparing, m.dropIt = it, cancel
 			m.mu.Unlock()
 			m.h.emitState()
@@ -1076,8 +1077,12 @@ func (m *mediaSession) prepareAhead() {
 					it.code = "unsupportedFile"
 				}
 			}
-			if err != nil || !slices.Contains(m.items, it) {
+			switch {
+			case dropped || !slices.Contains(m.items, it):
 				it.removeFiles()
+			case err != nil: // what it had before can still be played
+				deleteAll(it.files[had:])
+				it.files = it.files[:had]
 			}
 			m.mu.Unlock()
 			m.h.emitState()
@@ -1110,16 +1115,24 @@ func (m *mediaSession) holdsUp(it *queueItem) bool {
 	return !slices.Contains(m.items, it)
 }
 
-// removeFiles deletes what was prepared. A ready item has to be prepared again
-// then. Called with mu held.
+// removeFiles deletes what was prepared. An item that could be played from it has
+// to be prepared again then. Called with mu held.
 func (it *queueItem) removeFiles() {
-	for _, f := range it.files {
-		os.Remove(f)
-	}
-	if len(it.files) > 0 && it.status == "ready" {
+	deleteAll(it.files)
+	asItIs := it.refused != nil && !it.converted
+	if len(it.files) > 0 && (it.status == "ready" || it.status == "failed" && asItIs) {
 		it.status = "waiting"
+		if asItIs { // the device gets to try it before it is converted
+			it.refused = nil
+		}
 	}
 	it.files = nil
+}
+
+func deleteAll(files []string) {
+	for _, f := range files {
+		os.Remove(f)
+	}
 }
 
 // artURL is where the device fetches an item's cover from the client: a file,
@@ -1263,7 +1276,7 @@ func (m *mediaSession) prune(next ...*queueItem) {
 			behind := (m.index - i + n) % n
 			far = behind > 2 && behind < n-2
 		}
-		if i < 0 || far && it.status == "ready" {
+		if i < 0 || far && (it.status == "ready" || it.status == "failed") {
 			it.removeFiles()
 		}
 	}

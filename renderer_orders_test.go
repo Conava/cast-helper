@@ -1,6 +1,9 @@
 package main
 
 import (
+	"io"
+	"net/http"
+	"net/http/httptest"
 	"strings"
 	"testing"
 	"time"
@@ -414,5 +417,61 @@ func TestASlideshowOnADeviceThatCantReachThisComputer(t *testing.T) {
 	cast := castTo(t, f, queueOptions{Interval: 1, Repeat: "show"}, 0, photo(t, "a.jpg"), photo(t, "b.jpg"))
 	if code := cast.waitEnd(t); code != "serverUnreachable" {
 		t.Errorf("ended with %q", code)
+	}
+}
+
+// Its file has to stay for another try as it is.
+func TestTheFileOfASongThatCantBeConverted(t *testing.T) {
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "audio/mpeg")
+		w.WriteHeader(http.StatusOK)
+		http.NewResponseController(w).Flush() // without a length, so it is downloaded
+		io.WriteString(w, "sound without a length")
+	}))
+	defer srv.Close()
+	f := newFakeRenderer(t, "Study", false)
+	cast := castTo(t, f, queueOptions{}, 0, song(t, "b.mp3"), queueSource{Source: srv.URL + "/a.mp3"})
+	cast.playing(t, 0)
+	cast.prepared(t, 1)
+	f.set(func() { f.refuses["SetAVTransportURI"] = "714" })
+	cast.control(command{Cmd: "next"})
+	cast.waitError(t, "loadFailed")
+	cast.mu.Lock()
+	files := len(cast.items[1].files)
+	cast.mu.Unlock()
+	if files != 1 {
+		t.Errorf("%d files are kept, want the one it plays from", files)
+	}
+	f.set(func() { delete(f.refuses, "SetAVTransportURI"); f.fetched = nil })
+	cast.control(command{Cmd: "jump", Index: 0})
+	cast.playing(t, 0)
+	cast.control(command{Cmd: "jump", Index: 1})
+	cast.wait(t, "fetches", func(map[string]any) bool { return f.has(func() bool { return len(f.fetched) == 2 }) })
+	f.set(func() {
+		if got := f.fetched[1]; got.status != http.StatusOK || got.body != "sound without a length" {
+			t.Errorf("fetched %+v", got)
+		}
+	})
+}
+
+// Once its files are gone, a song gets both tries again.
+func TestASongIsPreparedAnewAfterItsFilesAreGone(t *testing.T) {
+	for _, c := range []struct {
+		status    string
+		converted bool
+		want      string
+		refused   bool
+	}{
+		{"ready", false, "waiting", false},
+		{"failed", false, "waiting", false},
+		{"ready", true, "waiting", true}, // it only plays converted
+		{"failed", true, "failed", true},
+	} {
+		m := newMediaSession(nil, device{}, asSources(linkA, linkB, linkA, linkB, linkA), 4, queueOptions{})
+		it := m.items[0]
+		it.status, it.converted, it.files, it.refused = c.status, c.converted, []string{"/nonexistent"}, io.EOF
+		if m.prune(); len(it.files) != 0 || it.status != c.want || (it.refused != nil) != c.refused {
+			t.Errorf("%+v: %s, files %v, %v", c, it.status, it.files, it.refused)
+		}
 	}
 }

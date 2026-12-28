@@ -419,7 +419,7 @@ func (m *mediaSession) fitRenderer(ctx context.Context, it *queueItem, file, ct 
 	}
 	out, name, err := m.convertSong(ctx, it, file)
 	m.mu.Lock()
-	it.converted = err == nil
+	it.converted = it.converted || err == nil
 	m.mu.Unlock()
 	return out, name, err
 }
@@ -739,7 +739,7 @@ func (l *rendererLoop) show(i int) {
 	it := m.showing(i)
 	m.st = playerStatus{PlayerState: "BUFFERING", CurrentTime: m.startOf(it), at: time.Now()}
 	status, code, err, title := it.status, it.code, it.err, it.title
-	if status == "failed" && it.refused != nil { // converting it didn't help, as it is it may play another time
+	if status == "failed" && it.refused != nil && !it.converted { // converting it didn't help, as it is it may play another time
 		it.status, code, err = "ready", "loadFailed", it.refused
 	}
 	m.mu.Unlock()
