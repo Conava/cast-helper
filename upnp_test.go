@@ -924,8 +924,14 @@ func TestAFloodOfAnswersCausesFewRequests(t *testing.T) {
 	eventually(t, "a device after the flood", func() bool { return lists.get() != "" })
 	for range 5 { // starts that wait for a device are still the same round
 		n := s.rounds()
-		again <- struct{}{}
-		eventually(t, "another search", func() bool { return s.rounds() > n })
+		// Asked until it is counted: one that gets the port of the last one isn't.
+		eventually(t, "another search", func() bool {
+			select {
+			case again <- struct{}{}:
+			default:
+			}
+			return s.rounds() > n
+		})
 	}
 	eventually(t, "the requests are over", func() bool { n := hits.Load(); time.Sleep(50 * time.Millisecond); return n == hits.Load() })
 	if n := hits.Load(); n < 2 || n > maxHostReads {
