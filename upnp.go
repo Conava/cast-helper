@@ -129,20 +129,44 @@ func upnpGet(ctx context.Context, link string) ([]byte, error) {
 	return body, nil
 }
 
-// decodeXML reads XML as devices write it: in Latin-1 whatever it says, or with
-// control characters and a bare & in names.
+var charReference = regexp.MustCompile(`&#(?:x[0-9A-Fa-f]+|[0-9]+);`)
+
+// inXML says whether XML allows a character.
+func inXML(r rune) bool {
+	return r == '\t' || r == '\n' || r == '\r' || r >= ' ' && r < 0xd800 || r > 0xdfff && r < 0xfffe || r > 0xffff && r <= unicode.MaxRune
+}
+
+// windows1252 are its characters from 0x80 to 0x9f. The rest is as in Latin-1.
+var windows1252 = []rune("\u20ac\u0081\u201a\u0192\u201e\u2026\u2020\u2021\u02c6\u2030\u0160\u2039\u0152\u008d\u017d\u008f" +
+	"\u0090\u2018\u2019\u201c\u201d\u2022\u2013\u2014\u02dc\u2122\u0161\u203a\u0153\u009d\u017e\u0178")
+
+// decodeXML reads XML as devices write it: in Latin-1 or Windows-1252 whatever
+// it says, or with control characters and a bare & in names.
 func decodeXML(data []byte, v any) error {
 	text := make([]byte, 0, len(data))
 	for len(data) > 0 {
 		r, n := utf8.DecodeRune(data)
 		if r == utf8.RuneError && n == 1 {
 			r = rune(data[0]) // a byte of Latin-1 is its code point
+			if r >= 0x80 && r < 0xa0 {
+				r = windows1252[r-0x80]
+			}
 		}
-		if r >= ' ' || r == '\t' || r == '\n' || r == '\r' {
+		if inXML(r) {
 			text = utf8.AppendRune(text, r)
 		}
 		data = data[n:]
 	}
+	text = charReference.ReplaceAllFunc(text, func(ref []byte) []byte {
+		digits, base := string(ref[2:len(ref)-1]), 10
+		if digits[0] == 'x' {
+			digits, base = digits[1:], 16
+		}
+		if n, err := strconv.ParseInt(digits, base, 32); err != nil || !inXML(rune(n)) {
+			return nil
+		}
+		return ref
+	})
 	if bytes.Contains(text, []byte("<!DOCTYPE")) {
 		return errors.New("XML with a document type")
 	}
