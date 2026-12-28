@@ -176,17 +176,33 @@ func TestQueueOnARenderer(t *testing.T) {
 
 // Some devices go on to the next song but keep naming the first.
 func TestADeviceThatNamesAnOldAddressIsFollowed(t *testing.T) {
-	f := newFakeRenderer(t, "Study", false)
-	cast := castTo(t, f, queueOptions{}, 0, song(t, "a.mp3"), song(t, "b.mp3"), song(t, "c.mp3"))
-	cast.playing(t, 0)
-	cast.wait(t, "next song", func(map[string]any) bool { f.mu.Lock(); defer f.mu.Unlock(); return f.next != "" })
-	f.set(func() { f.staleURI = f.uri })
-	cast.finish(t)
-	cast.playing(t, 1)
-	cast.finish(t)
-	cast.playing(t, 2)
-	if errs := cast.events.errors(); len(errs) > 0 {
-		t.Errorf("errors %v", errs)
+	for name, everywhere := range map[string]bool{"in the position": false, "everywhere": true} {
+		t.Run(name, func(t *testing.T) {
+			f := newFakeRenderer(t, "Study", false)
+			cast := castTo(t, f, queueOptions{}, 0, song(t, "a.mp3"), song(t, "b.mp3"), song(t, "c.mp3"))
+			cast.playing(t, 0)
+			cast.wait(t, "next song", func(map[string]any) bool { return f.has(func() bool { return f.next != "" }) })
+			f.set(func() {
+				f.staleURI = f.uri
+				f.staleMedia = everywhere
+			})
+			next := func(length float64) { // songs of the same length can't be told apart
+				cast.at(t, 0)
+				f.set(func() { f.pos = f.duration - 1 })
+				cast.at(t, f.duration-1)
+				f.goOn(length)
+			}
+			next(200)
+			cast.playing(t, 1)
+			next(300)
+			cast.playing(t, 2)
+			if n := count(f.did(), "SetAVTransportURI"); n != 2 {
+				t.Errorf("loaded %d songs by hand, want only the third: %v", n, f.did())
+			}
+			if errs := cast.events.errors(); len(errs) > 0 {
+				t.Errorf("errors %v", errs)
+			}
+		})
 	}
 }
 
@@ -254,22 +270,16 @@ func TestHowARendererEndsACast(t *testing.T) {
 		"another app takes it over":   {func(f *fakeRenderer) { f.uri = "http://192.168.1.50/theirs.mp3" }, "receiverStopped", false},
 		"it joins a Sonos group":      {func(f *fakeRenderer) { f.uri = "x-rincon:RINCON_1" }, "receiverStopped", false},
 		"stopped with its remote":     {func(f *fakeRenderer) { f.state = "STOPPED" }, "receiverStopped", false},
-		"switched off mid-song":       {func(f *fakeRenderer) { f.hangup = true }, "deviceLost", false},
 		"the only song is played out": {func(f *fakeRenderer) { f.duration, f.pos, f.state = 11, 11, "STOPPED" }, "", true},
 	} {
 		t.Run(name, func(t *testing.T) {
-			was := lostAfter
-			lostAfter = 200 * time.Millisecond
-			t.Cleanup(func() { lostAfter = was })
 			f := newFakeRenderer(t, "Study", false)
-			f.duration, f.pos = 100, 0
 			if c.code == "" {
 				f.duration = 2
 			}
 			cast := castTo(t, f, queueOptions{}, 0, song(t, "a.mp3"))
 			cast.playing(t, 0)
-			cast.wait(t, "check of what plays", func(map[string]any) bool { return count(f.did(), "Play") == 1 })
-			time.Sleep(5 * rendererPoll)
+			cast.polled(t, 2)
 			f.set(func() { c.change(f) })
 			if code := cast.waitEnd(t); code != c.code {
 				t.Errorf("ended with %q (%v), want %q", code, cast.err, c.code)
@@ -285,20 +295,35 @@ func TestASlowRendererStaysInControl(t *testing.T) {
 	f := newFakeRenderer(t, "Study", false)
 	cast := castTo(t, f, queueOptions{}, 0, song(t, "a.mp3"), song(t, "b.mp3"))
 	cast.playing(t, 0)
-	f.set(func() { f.delay = 300 * time.Millisecond })
+	answer := make(chan struct{})
+	f.set(func() { f.late["Seek"] = answer })
+	cast.control(command{Cmd: "seek", Position: 50})
+	cast.wait(t, "first seek", func(map[string]any) bool { return count(f.did(), "Seek") == 1 })
 	for i := range 40 { // a drag of the position
 		cast.control(command{Cmd: "seek", Position: float64(i)})
 	}
+	close(answer)
 	cast.wait(t, "last seek", func(map[string]any) bool { return slices.Contains(f.did(), "Seek 0:00:39") })
-	if n := count(f.did(), "Seek"); n > 20 {
-		t.Errorf("the device had to work through %d of 40 seeks", n)
+	if n := count(f.did(), "Seek"); n != 2 {
+		t.Errorf("the device had to work through %d seeks: %v", n, f.did())
 	}
-	f.set(func() { f.delay = 4 * time.Second })
-	time.Sleep(3 * rendererPoll)
+}
+
+// An order can take half a minute, but a stop comes through at once, and the
+// last word to the device has a limit of its own.
+func TestStopDoesntWaitForAnAnswer(t *testing.T) {
+	f := newFakeRenderer(t, "Study", false)
+	never := make(chan struct{})
+	t.Cleanup(func() { close(never) })
+	f.late["Play"], f.late["Stop"] = never, never
+	cast := castTo(t, f, queueOptions{}, 0, song(t, "a.mp3"))
+	cast.wait(t, "order to play", func(map[string]any) bool { return count(f.did(), "Play") == 1 })
 	sent := time.Now()
 	cast.Stop()
-	cast.waitEnd(t)
-	if d := time.Since(sent); d > 3500*time.Millisecond {
+	if code := cast.waitEnd(t); code != "" || count(f.did(), "Stop") != 1 {
+		t.Errorf("ended with %q, device did %v", code, f.did())
+	}
+	if d := time.Since(sent); d > orderTimeout/2 {
 		t.Errorf("stopping took %v", d)
 	}
 }
@@ -310,9 +335,6 @@ func TestStopDoesntWaitBehindOtherCommands(t *testing.T) {
 	songs := []queueSource{song(t, "a.mp3"), song(t, "b.mp3"), song(t, "c.mp3"), song(t, "d.mp3")}
 	cast := castTo(t, f, queueOptions{}, 0, songs...)
 	cast.playing(t, 0)
-	cast.h.mu.Lock()
-	cast.h.sess = cast.mediaSession
-	cast.h.mu.Unlock()
 	f.set(func() { f.delay = time.Second })
 	sent := time.Now()
 	for range 30 {
@@ -397,14 +419,11 @@ func TestEditingTheQueueOnARenderer(t *testing.T) {
 		t.Helper()
 		cast.wait(t, what, func(map[string]any) bool {
 			cast.mu.Lock()
-			want := ""
-			if i := it(); i != nil {
-				want = i.media.url
-			}
+			want := it().media.url
 			cast.mu.Unlock()
 			f.mu.Lock()
 			defer f.mu.Unlock()
-			return f.next == want && (want != "" || f.uri != "")
+			return f.next == want
 		})
 	}
 	item := func(i int) func() *queueItem { return func() *queueItem { return cast.items[i] } }
@@ -417,13 +436,11 @@ func TestEditingTheQueueOnARenderer(t *testing.T) {
 		return cast.items[1].source == c.Source
 	})
 	next("c next", item(1))
-	cast.control(command{Cmd: "edit", sources: []queueSource{a}})
-	next("nothing next", func() *queueItem { return nil })
 	if n := count(f.did(), "SetAVTransportURI"); n != 1 {
 		t.Errorf("edits interrupted the song: %v", f.did())
 	}
 	cast.control(command{Cmd: "repeat", Repeat: "item"})
-	time.Sleep(3 * rendererPoll)
+	cast.wait(t, "repeat", func(st map[string]any) bool { return st["repeat"] == "item" })
 	cast.finish(t)
 	cast.wait(t, "the song again", func(map[string]any) bool { return count(f.did(), "SetAVTransportURI") == 2 })
 }
@@ -433,7 +450,7 @@ func TestRepeatingOnARenderer(t *testing.T) {
 	cast := castTo(t, f, queueOptions{Repeat: "show", Times: 1}, 0, song(t, "a.mp3"), song(t, "b.mp3"))
 	for _, i := range []int{0, 1, 0, 1} {
 		cast.playing(t, i)
-		time.Sleep(3 * rendererPoll)
+		cast.polled(t, 2)
 		cast.finish(t)
 	}
 	cast.wait(t, "end after the second round", func(st map[string]any) bool { return st["playerState"] == "IDLE" })
@@ -496,6 +513,11 @@ func TestLinksReachARendererThroughTheHelper(t *testing.T) {
 	cast.h.serveClient(newClient(io.Discard, nil), strings.NewReader(`{"cmd":"play","device":"x","url":"`+link+`"}`+"\n"+`{"cmd":"play","url":"`+link+"\n"))
 	if strings.Contains(logs.String(), secret) {
 		t.Errorf("the log has the link: %s", logs)
+	}
+	for _, want := range []string{"Study plays audio/mpeg", `showing 1 of 2: "127.0.0.1"`, "renderer: SetAVTransportURI 0x", "renderer: Play", `is "PLAYING", plays our item`} {
+		if !strings.Contains(logs.String(), want) {
+			t.Errorf("the log lacks %q: %s", want, logs)
+		}
 	}
 }
 
@@ -700,21 +722,23 @@ func TestTheDeviceOfACastStaysInTheList(t *testing.T) {
 }
 
 func TestAShortNetworkGapDoesntEndTheCast(t *testing.T) {
-	was := lostAfter
-	lostAfter = time.Second
-	t.Cleanup(func() { lostAfter = was })
 	f := newFakeRenderer(t, "Study", false)
 	cast := castTo(t, f, queueOptions{}, 0, song(t, "a.mp3"), song(t, "b.mp3"))
 	cast.playing(t, 0)
 	cast.wait(t, "next song", func(map[string]any) bool { f.mu.Lock(); defer f.mu.Unlock(); return f.next != "" })
-	f.set(func() { f.hangup = true })
-	time.Sleep(20 * rendererPoll)
-	f.set(func() { f.hangup = false })
+	f.set(func() { f.hang["GetTransportInfo"] = 20 })
+	cast.wait(t, "end of the gap", func(map[string]any) bool { return f.has(func() bool { return f.lost["GetTransportInfo"] == 20 }) })
 	cast.finish(t)
 	cast.playing(t, 1)
+}
 
-	// Longer than that, it is over, and the device is told when it still hears.
+func TestALongNetworkGapEndsTheCast(t *testing.T) {
+	setFor(t, &lostAfter, 200*time.Millisecond)
+	f := newFakeRenderer(t, "Study", false)
+	cast := castTo(t, f, queueOptions{}, 0, song(t, "a.mp3"))
+	cast.playing(t, 0)
 	f.set(func() { f.onlyStop = true })
+	// The device is told when it still hears.
 	if code := cast.waitEnd(t); code != "deviceLost" || count(f.did(), "Stop") != 1 {
 		t.Errorf("ended with %q, device did %v", code, f.did())
 	}
@@ -725,11 +749,12 @@ func TestASongIsLoadedAfterANetworkGap(t *testing.T) {
 	f := newFakeRenderer(t, "Study", false)
 	cast := castTo(t, f, queueOptions{}, 0, song(t, "a.mp3"), song(t, "b.mp3"))
 	cast.playing(t, 0)
-	f.set(func() { f.hangup = true })
+	f.set(func() { f.hang["Stop"], f.hang["SetAVTransportURI"], f.hang["GetTransportInfo"] = 1, 2, 20 })
 	cast.control(command{Cmd: "next"})
-	time.Sleep(20 * rendererPoll)
-	f.set(func() { f.hangup = false })
 	cast.playing(t, 1)
+	if errs := cast.events.errors(); len(errs) > 0 {
+		t.Errorf("errors %v", errs)
+	}
 }
 
 // The server of a stream can break it off in the middle of a song.
@@ -746,8 +771,9 @@ func TestASongThatBreaksOffIsPassedOver(t *testing.T) {
 	}))
 	defer broken.Close()
 	for name, stop := range map[string]func(f *fakeRenderer){
-		"the stream broke off":        func(f *fakeRenderer) { f.state = "STOPPED" },
-		"the device reports an error": func(f *fakeRenderer) { f.state, f.status = "STOPPED", "ERROR_OCCURRED" },
+		"the stream broke off":                     func(f *fakeRenderer) { f.state = "STOPPED" },
+		"the device reports an error":              func(f *fakeRenderer) { f.state, f.status = "STOPPED", "ERROR_OCCURRED" },
+		"the stream, of unknown length, broke off": func(f *fakeRenderer) { f.state = "STOPPED" },
 	} {
 		t.Run(name, func(t *testing.T) {
 			f := newFakeRenderer(t, "Study", false)
@@ -755,6 +781,9 @@ func TestASongThatBreaksOffIsPassedOver(t *testing.T) {
 			first := song(t, "a.mp3")
 			if strings.Contains(name, "stream") {
 				first = queueSource{Source: broken.URL + "/a.mp3"}
+			}
+			if strings.Contains(name, "unknown") {
+				f.duration = 0
 			}
 			cast := castTo(t, f, queueOptions{}, 0, first, song(t, "b.mp3"))
 			cast.playing(t, 0)

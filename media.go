@@ -60,7 +60,8 @@ func sidecarSubtitle(file string) string {
 type mediaInfo struct {
 	url, contentType, title string
 	subURL, subLang         string
-	artist, album, coverURL string // songs
+	artist, album, coverURL string  // songs
+	seconds                 float64 // the length of a local file, 0 when it isn't known
 }
 
 func loadRequest(m mediaInfo, id int64, start float64) map[string]any {
@@ -226,6 +227,7 @@ type server struct {
 	broken  map[string]bool // names whose last answer broke off or failed
 	relays  chan struct{}   // one for each request to the server of a link
 	stop    context.CancelFunc
+	sent    map[string]bool // names that were sent to their end
 }
 
 func (s *server) note(name string, broken bool) {
@@ -242,6 +244,20 @@ func (s *server) brokeOff(link string) bool {
 	return s.broken[path.Base(link)]
 }
 
+// wasSent says whether the device got what is at an address.
+func (s *server) wasSent(link string) bool {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return s.sent[path.Base(link)]
+}
+
+// forgetSent is for something the device plays again.
+func (s *server) forgetSent(link string) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	delete(s.sent, path.Base(link))
+}
+
 func newServer(addr, tvIP string, header http.Header) (*server, error) {
 	ln, err := net.Listen("tcp", addr)
 	if err != nil {
@@ -251,7 +267,7 @@ func newServer(addr, tvIP string, header http.Header) (*server, error) {
 	rand.Read(b)
 	ctx, stop := context.WithCancel(context.Background())
 	s := &server{ln: ln, prefix: "/" + hex.EncodeToString(b) + "/", routes: map[string]http.HandlerFunc{}, broken: map[string]bool{},
-		header: header, relays: make(chan struct{}, maxRelays), stop: stop}
+		sent: map[string]bool{}, header: header, relays: make(chan struct{}, maxRelays), stop: stop}
 	// No limit on an answer: a device that pauses stops reading.
 	s.http = &http.Server{Handler: s, ReadHeaderTimeout: serverHeaderTime, IdleTimeout: 2 * time.Minute, ErrorLog: log.New(serverLog{}, "", 0),
 		BaseContext: func(net.Listener) context.Context { return ctx }}
@@ -361,6 +377,11 @@ func (s *server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		w.WriteHeader(http.StatusNoContent)
 	case http.MethodGet, http.MethodHead:
 		h(w, r)
+		if r.Method == http.MethodGet && r.Context().Err() == nil {
+			s.mu.Lock()
+			s.sent[path.Base(r.URL.Path)] = true
+			s.mu.Unlock()
+		}
 	default:
 		http.Error(w, "method not allowed", http.StatusMethodNotAllowed)
 	}

@@ -249,9 +249,7 @@ func TestAnswersToCommands(t *testing.T) {
 
 func TestTheFormatsOfASonosSpeakerAreThoseOfItsPlayer(t *testing.T) {
 	r := newRenderer(newFakeRenderer(t, "Kitchen", true).device().upnp)
-	if err := r.learn(t.Context()); err != nil {
-		t.Fatal(err)
-	}
+	r.learn(t.Context())
 	if want := []string{"audio/mpeg", "audio/x-flac"}; !slices.Equal(r.sink, want) {
 		t.Errorf("plays %v, want %v", r.sink, want)
 	}

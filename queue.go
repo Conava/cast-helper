@@ -185,7 +185,7 @@ func (m *mediaSession) status() map[string]any {
 	defer m.mu.Unlock()
 	cur, st := m.items[m.index], m.st
 	if cur != m.loaded { // the device may still play the one before
-		st = playerStatus{PlayerState: st.PlayerState}
+		st = playerStatus{PlayerState: st.PlayerState, CurrentTime: m.startOf(cur)}
 	}
 	title := cur.title
 	if st.Title != "" && !cur.named && (cur.kind == "youtube" || cur.kind == "link") {

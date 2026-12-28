@@ -18,28 +18,42 @@ import (
 )
 
 // Playing a queue on a DLNA renderer or a Sonos speaker. The device is told an
-// address on the file server and fetches it. It reports nothing by itself, so
-// the loop asks it once a second and works out from the answers whether an item
-// ended, the device went on to the next one, or somebody else took it over.
+// address on the file server and fetches it. Its events aren't used: the loop
+// asks it once a second, less often while paused, and works out from the
+// answers whether an item ended, the device went on to the next one, or somebody
+// else took it over.
+//
+// An item is first pending, while it is prepared, then playing, which only means
+// that the device was given it, and then started, once the device was seen
+// playing it. What a device answers to an order isn't believed: some refuse one
+// and follow it, some take one and don't, and others answer after half a minute.
+// So an order is sent once, and what the device says it does afterwards decides
+// whether it is sent again.
 
 const (
 	filePort     = 47830 // tried first when the client names no port, so a firewall can let it in
 	dlnaFeatures = "DLNA.ORG_OP=01;DLNA.ORG_CI=0;DLNA.ORG_FLAGS=01700000000000000000000000000000"
 	// A song counts as played out when it stops this close to its end.
-	endSlack = 3.0
-	// Devices report the old position, volume or address for a moment after a
-	// change, and take a while to load.
-	loadTime    = 15 * time.Second
-	startMisses = 3 // unanswered requests before the first song plays
+	endSlack    = 3.0
+	startMisses = 3 // unanswered requests until a device that never played is given up on
 )
 
-// lostAfter is how long a device may be silent while it plays, such as while
-// Wi-Fi changes access points.
-var lostAfter = 30 * time.Second
+var (
+	rendererPoll = time.Second // while playing; slower otherwise
 
-var settleTime = 3 * time.Second
-
-var rendererPoll = time.Second // while playing; slower otherwise
+	// Devices report the old position, volume or error for a moment after a change.
+	settleTime = 3 * time.Second
+	// Some are stopped for a moment between two songs they play in a row.
+	gapTime = 3 * time.Second
+	// Some answer the order to play and forget it, when they only just stopped.
+	repeatTime = 4 * time.Second
+	// Some refuse to play while they still look at the file.
+	refuseTime = 10 * time.Second
+	loadTime   = 30 * time.Second // until an item counts as not played
+	stuckTime  = time.Minute      // the same while the device says it is loading
+	// How long a device may be silent, such as while Wi-Fi changes access points.
+	lostAfter = 30 * time.Second
+)
 
 var errNoMirror = errors.New("DLNA and Sonos devices only play files and links")
 
@@ -96,23 +110,36 @@ func (r *renderer) transport(ctx context.Context, action string, args ...string)
 	return r.dev.services[svcTransport].call(ctx, action, append([]string{"InstanceID", "0"}, args...)...)
 }
 
-// learn reads what the device plays and its volume range. Only a device that
-// doesn't answer at all is an error.
-func (r *renderer) learn(ctx context.Context) error {
+// learn reads what the device plays and its volume range. Without an answer it
+// gets everything as it is, and the loop finds out whether it is there.
+func (r *renderer) learn(ctx context.Context) {
 	if s, ok := r.dev.services[svcConnection]; ok {
-		answer, err := s.call(ctx, "GetProtocolInfo")
-		if err != nil && !refused(err) {
+		untilAnswered(ctx, func() error {
+			answer, err := s.call(ctx, "GetProtocolInfo")
+			r.sink = playableTypes(answer["Sink"])
+			r.mp3 = mp3Profile.MatchString(answer["Sink"])
 			return err
-		}
-		r.sink = playableTypes(answer["Sink"])
-		r.mp3 = mp3Profile.MatchString(answer["Sink"])
+		})
+		debugf("renderer: %s plays %s", r.dev.name, strings.Join(r.sink, ", "))
 	}
 	if s, ok := r.dev.services[svcRendering]; ok && r.group == nil && s.scpd != "" {
-		if data, err := upnpGet(ctx, s.scpd); err == nil {
-			r.volumeMax = maxVolume(data)
+		untilAnswered(ctx, func() error {
+			data, err := upnpGet(ctx, s.scpd)
+			if err == nil {
+				r.volumeMax = maxVolume(data)
+			}
+			return err
+		})
+	}
+}
+
+// untilAnswered asks up to three times.
+func untilAnswered(ctx context.Context, ask func() error) {
+	for range 3 {
+		if err := ask(); err == nil || refused(err) || ctx.Err() != nil {
+			return
 		}
 	}
-	return nil
 }
 
 const maxTypes = 200 // of a device; real ones list about fifty
@@ -339,6 +366,9 @@ func (m *mediaSession) describeSong(it *queueItem, media *mediaInfo) {
 	if media.coverURL == "" {
 		media.coverURL = m.artURL(it)
 	}
+	if it.kind == "audio" || it.kind == "video" {
+		media.seconds = probeSound(it.source).seconds
+	}
 }
 
 func extByType(ct string) string {
@@ -443,33 +473,60 @@ func parseClock(s string) (seconds float64, ok bool) {
 	return float64(h*3600+m*60) + sec, true
 }
 
+// given is an item as the device got it. The item itself can change meanwhile:
+// an edit drops it, or it is prepared again.
+type given struct {
+	item  *queueItem
+	media mediaInfo
+	photo bool
+}
+
+// give is called with mu held.
+func give(it *queueItem) *given { return &given{it, it.media, it.photo()} }
+
+// startup is how far the device got with an item it wasn't seen playing yet.
+type startup struct {
+	began    time.Time // when it was given
+	first    time.Time // when the first order to play it was through
+	last     time.Time // when the latest one was
+	err      error     // what came of that
+	taken    bool      // it took the address
+	refusals int       // of the address
+	repeats  int       // of orders it took and didn't follow
+}
+
 // rendererLoop is one queue playing on a device. Only its own goroutine
 // touches it and gives the device orders, apart from the volume.
 type rendererLoop struct {
 	m *mediaSession
 	r *renderer
 
-	pending     *queueItem       // shown once it is prepared
+	pending     *queueItem       // shown once it is prepared; what plays goes on until then
 	advance     <-chan time.Time // a photo is over, or a failed item was shown long enough
 	unreachable <-chan time.Time
 
-	playing   *queueItem // what the device was given, nil once it ended
-	next      *queueItem // what it plays after that by itself
-	noNext    bool       // it can't take a next item
-	started   bool       // it played it
-	confirmed bool       // it named our address as what it plays
-	vague     bool       // it names an old address after going on by itself
-	loadedAt  time.Time
-	settled   time.Time // from then on its position counts again
-	startAt   float64
+	playing *given  // what the device has to play, nil once that ended or failed
+	next    *given  // what it was told to play after that by itself
+	started bool    // it was seen playing it
+	start   startup // until then
+	hold    bool    // pause what plays next as soon as it does
 
-	touched  bool             // it was given something of ours, so it is stopped at the end
-	played   bool             // some song of this cast has
-	misses   int              // unanswered requests in a row
-	silent   time.Time        // when the first of them was
-	again    <-chan time.Time // loads the item a silent device didn't take
-	failures int              // items in a row that didn't play
-	polls    int
+	confirmed bool      // it named our address as what it plays
+	vague     bool      // it goes on naming an old address after a change
+	noNext    bool      // it can't take a next item
+	settled   time.Time // from then on its position counts
+	seeks     int       // tries to move an item to its start
+
+	state   string    // what it said last, "" when stopped
+	since   time.Time // when it began to say so
+	heard   string    // the same with whose address it named, for the log
+	polls   int
+	touched bool      // it was given something of ours, so it is stopped at the end
+	played  bool      // some item of this cast has
+	misses  int       // unanswered requests in a row
+	silent  time.Time // when the first of them was
+
+	failures int // items in a row that didn't play
 
 	over bool // the session ends, with code and err
 	code string
@@ -482,7 +539,8 @@ func (l *rendererLoop) end(code string, err error) {
 	}
 }
 
-// answered keeps count of requests the device didn't answer.
+// answered keeps count of requests the device didn't answer. One that never
+// got its first item is given up on sooner.
 func (l *rendererLoop) answered(err error) bool {
 	if err == nil || refused(err) {
 		l.misses = 0
@@ -492,20 +550,45 @@ func (l *rendererLoop) answered(err error) bool {
 		if l.misses++; l.misses == 1 {
 			l.silent = time.Now()
 		}
-		if !l.played && l.misses >= startMisses || l.played && time.Since(l.silent) >= lostAfter {
+		if l.touched && !l.played && l.misses >= startMisses || time.Since(l.silent) >= lostAfter {
 			l.end("deviceLost", err)
 		}
 	}
 	return false
 }
 
-// do gives the device an order and reports whether it took it.
+// do gives the device an order. One that is still busy with it counts as there.
 func (l *rendererLoop) do(action string, args ...string) error {
+	about := ""
+	if len(args) > 1 {
+		about = args[1]
+		if isLink(about) {
+			about = path.Base(about)
+		}
+	}
 	_, err := l.r.transport(l.m.ctx, action, args...)
-	if !l.answered(err) || err != nil {
-		debugf("renderer: %v", err)
+	if err == nil {
+		debugf("renderer: %s %s", action, about)
+	} else {
+		debugf("renderer: %s: %v", about, err)
+	}
+	if !stillBusy(err) {
+		l.answered(err)
 	}
 	return err
+}
+
+// stop silences the device, unless it is known to be stopped.
+func (l *rendererLoop) stop() {
+	if l.state != "" && l.do("Stop") == nil {
+		l.now("")
+	}
+}
+
+func (l *rendererLoop) now(state string) {
+	if state != l.state {
+		l.state, l.since = state, time.Now()
+	}
 }
 
 // refuseYouTube fails the YouTube links, which need the app of a Chromecast.
@@ -523,9 +606,7 @@ func (m *mediaSession) runRenderer(undo *cleanups, stopped func(string, error) (
 	if code, err := m.serveFiles(m.sources()); err != nil {
 		return code, err
 	}
-	if err := r.learn(m.ctx); err != nil {
-		return stopped("deviceLost", err)
-	}
+	r.learn(m.ctx)
 	level, canVolume := r.volume(m.ctx)
 	m.mu.Lock()
 	m.refuseYouTube()
@@ -533,7 +614,10 @@ func (m *mediaSession) runRenderer(undo *cleanups, stopped func(string, error) (
 	m.renderer = r
 	m.mu.Unlock()
 
-	l := &rendererLoop{m: m, r: r, startAt: m.opts.StartAt}
+	l := &rendererLoop{m: m, r: r, state: "unknown"}
+	if info, err := r.transport(m.ctx, "GetTransportInfo"); err == nil {
+		l.now(playerStates[info["CurrentTransportState"]])
+	}
 	undo.add(func() {
 		if !l.touched {
 			return
@@ -551,7 +635,7 @@ func (m *mediaSession) runRenderer(undo *cleanups, stopped func(string, error) (
 
 func (l *rendererLoop) run(stopped func(string, error) (string, error)) (string, error) {
 	m := l.m
-	poll := time.NewTimer(rendererPoll)
+	poll := time.NewTimer(l.every())
 	defer poll.Stop()
 	for {
 		if l.over {
@@ -562,11 +646,8 @@ func (l *rendererLoop) run(stopped func(string, error) (string, error)) (string,
 			return "", nil
 		case <-poll.C:
 			l.poll()
-			every := rendererPoll
-			if m.status()["playerState"] == "PAUSED" || l.playing == nil {
-				every *= 3
-			}
-			poll.Reset(every)
+			poll.Reset(l.every())
+			continue
 		case <-l.unreachable:
 			l.unreachable = nil
 			if !m.srv.fetched.Load() {
@@ -576,18 +657,39 @@ func (l *rendererLoop) run(stopped func(string, error) (string, error)) (string,
 			if i := m.indexOf(it); it == l.pending && i >= 0 {
 				l.show(i)
 			}
-		case <-l.again:
-			l.show(m.index)
 		case <-l.advance:
 			l.advance = nil
-			l.ended()
+			if l.playing != nil {
+				l.ended()
+				break
+			}
+			m.mu.Lock()
+			i := m.afterFailed()
+			m.mu.Unlock()
+			l.goOn(i)
 		case <-m.orders.added:
 			if c, ok := m.orders.take(); ok {
 				l.command(c)
 			}
-			poll.Reset(min(rendererPoll, 300*time.Millisecond))
 		}
+		poll.Reset(min(l.every(), 300*time.Millisecond)) // something may have changed
 	}
+}
+
+// every is how long to wait until the device is asked again.
+func (l *rendererLoop) every() time.Duration {
+	l.m.mu.Lock()
+	paused := l.m.st.PlayerState == "PAUSED"
+	l.m.mu.Unlock()
+	switch {
+	case l.misses > 0:
+		return rendererPoll
+	case l.playing != nil && !l.started:
+		return rendererPoll / 3
+	case l.playing == nil || paused:
+		return 3 * rendererPoll
+	}
+	return rendererPoll
 }
 
 func (l *rendererLoop) changed() {
@@ -598,199 +700,383 @@ func (l *rendererLoop) changed() {
 // show plays the item at i, once it is prepared.
 func (l *rendererLoop) show(i int) {
 	m := l.m
-	l.advance, l.again = nil, nil
+	l.advance, l.pending = nil, nil
 	m.mu.Lock()
-	if i != m.index {
-		m.itemLeft = m.opts.Times
-	}
-	m.index = i
-	it := m.items[i]
-	status := it.status
-	if status == "ready" {
-		m.st = playerStatus{PlayerState: "BUFFERING", at: time.Now()}
-	}
+	it := m.showing(i)
+	m.st = playerStatus{PlayerState: "BUFFERING", CurrentTime: m.startOf(it), at: time.Now()}
+	status, code, err, title := it.status, it.code, it.err, it.title
 	m.mu.Unlock()
-	m.prune()
+	debugf("showing %d of %d: %q (%s)", i+1, len(m.items), title, status)
 	switch status {
 	case "ready":
-		l.pending = nil
 		l.load(it)
 	case "failed":
-		l.pending = nil
-		m.mu.Lock()
-		code, err := it.code, it.err
-		m.mu.Unlock()
 		if m.allFailed() {
 			l.end(code, err)
 			return
 		}
-		m.setPhase("casting") // nothing may follow the last item
 		l.failed(code, err)
 	default:
 		l.pending = it
-		m.setPhase("converting")
 	}
+	l.prune()
 	m.prepareAhead()
 	m.h.emitState()
 }
 
+// prune keeps what the device has got.
+func (l *rendererLoop) prune() {
+	if l.next == nil {
+		l.m.prune()
+		return
+	}
+	l.m.prune(l.next.item)
+}
+
 // failed reports an item that can't be played and moves on after a moment.
 func (l *rendererLoop) failed(code string, err error) {
+	m := l.m
 	l.failures++
+	if l.touched {
+		l.stop() // the item before can still play
+	}
 	l.playing, l.next = nil, nil
-	if len(l.m.items) == 1 || l.failures > len(l.m.items) {
+	m.mu.Lock()
+	m.st, m.phase = playerStatus{PlayerState: "IDLE", at: time.Now()}, "casting" // nothing may follow the last item
+	m.mu.Unlock()
+	if len(m.items) == 1 || l.failures > len(m.items) {
 		l.end(code, err)
 		return
 	}
-	l.m.h.emitError(code, err)
+	m.h.emitError(code, err)
 	l.advance = time.After(2 * rendererPoll)
 }
 
-func (l *rendererLoop) load(it *queueItem) {
-	m := l.m
+// notPlayed gives up on what the device was given.
+func (l *rendererLoop) notPlayed(err error) {
+	if title := l.playing.media.title; title != "" {
+		err = fmt.Errorf("%s: %w", title, err)
+	}
+	l.failed("loadFailed", err)
+}
+
+// take notes what the device has to play from now on.
+func (l *rendererLoop) take(g *given, at float64) {
+	m, now := l.m, time.Now()
 	m.mu.Lock()
 	m.requestID++
 	m.loadReq = m.requestID
-	m.st = playerStatus{SessionID: m.requestID, PlayerState: "BUFFERING", at: time.Now()}
-	m.loaded = it
-	photo, media := it.photo(), it.media
-	if !photo {
+	m.st = playerStatus{SessionID: m.requestID, PlayerState: "BUFFERING", CurrentTime: at, at: now}
+	m.loaded = g.item
+	m.mu.Unlock()
+	l.playing, l.next, l.started, l.confirmed, l.seeks = g, nil, false, false, 0
+	l.start, l.settled = startup{began: now}, now.Add(settleTime)
+}
+
+// load gives the device an item. The next polls find out whether it plays it.
+func (l *rendererLoop) load(it *queueItem) {
+	m := l.m
+	m.mu.Lock()
+	g, at := give(it), m.startOf(it)
+	if !g.photo && !l.hold {
 		m.paused = false
 	}
 	m.mu.Unlock()
-	l.playing, l.next, l.started, l.confirmed, l.touched = it, nil, false, false, true
-	l.loadedAt, l.settled = time.Now(), time.Time{}
-
-	args := []string{"CurrentURI", media.url, "CurrentURIMetaData", l.r.didl(media)}
-	err := l.do("SetAVTransportURI", args...)
-	if err != nil && m.ctx.Err() == nil {
-		if refused(err) { // some only take it while stopped
-			l.do("Stop")
-		}
-		err = l.do("SetAVTransportURI", args...)
+	// Some go on with the old song when they get a new one while they play or
+	// are paused. Between photos the screen would only go dark.
+	if !g.photo || l.playing == nil || !l.playing.photo {
+		l.stop()
 	}
-	if err == nil {
-		err = l.play()
-	}
-	if err != nil && !refused(err) && m.ctx.Err() == nil {
-		if !l.played {
-			l.end("deviceLost", err)
-			return
-		}
-		l.playing, l.again = nil, time.After(2*rendererPoll)
-		return
-	}
-	switch {
-	case m.ctx.Err() != nil:
-	case refused(err):
-		l.failed("loadFailed", fmt.Errorf("%s: %w", it.title, err))
-	default:
-		if !m.srv.fetched.Load() && l.unreachable == nil {
-			l.unreachable = time.After(unreachableAfter)
-		}
-		if photo {
-			m.setPhase("casting")
-			if m.autoAdvance() {
-				l.advance = time.After(time.Duration(m.opts.Interval) * time.Second)
-			}
-		}
-	}
+	l.take(g, at)
+	l.touched = true
+	m.srv.forgetSent(g.media.url)
+	l.order(true)
+	l.prune() // of what played until now
 	m.player.update(m)
 }
 
-// play starts what was loaded. Some refuse while they still take in the address.
-func (l *rendererLoop) play() (err error) {
-	for range 4 {
-		if err = l.do("Play", "Speed", "1"); !refused(err) {
-			return err
+// order has the device play the item, and gives it the address first when it
+// may not have that.
+func (l *rendererLoop) order(address bool) {
+	s := &l.start
+	s.err = nil
+	if address {
+		s.err = l.setAddress()
+		s.taken = s.err == nil
+		if refused(s.err) {
+			s.refusals++
 		}
-		select {
-		case <-l.m.ctx.Done():
-			return err
-		case <-time.After(300 * time.Millisecond):
-		}
+	}
+	if s.err == nil {
+		s.err = l.do("Play", "Speed", "1")
+	}
+	s.last = time.Now()
+	if s.first.IsZero() {
+		s.first = s.last
+	}
+	if s.err != nil {
+		return
+	}
+	l.now("BUFFERING") // until it says otherwise
+	if !l.m.srv.fetched.Load() && l.unreachable == nil {
+		l.unreachable = time.After(unreachableAfter)
+	}
+	if l.playing.photo {
+		l.begin() // many show a photo and say they are stopped
+	}
+}
+
+func (l *rendererLoop) setAddress() error {
+	media := l.playing.media
+	args := []string{"CurrentURI", media.url, "CurrentURIMetaData", l.r.didl(media)}
+	err := l.do("SetAVTransportURI", args...)
+	if refused(err) && l.state != "" { // some only take it while stopped
+		l.stop()
+		err = l.do("SetAVTransportURI", args...)
+	}
+	if refused(err) { // or can't read the description
+		args[3] = ""
+		err = l.do("SetAVTransportURI", args...)
 	}
 	return err
 }
 
-// ended goes on when an item ends by itself.
-func (l *rendererLoop) ended() {
-	m := l.m
-	m.mu.Lock()
-	i := m.afterEnd()
-	photo := i == m.index && m.items[i].photo()
-	m.mu.Unlock()
+// starting looks after an item that wasn't seen playing yet: it waits for it,
+// repeats an order that got lost, was refused or not followed, or gives up.
+func (l *rendererLoop) starting(r report, whose address) {
+	m, s := l.m, &l.start
+	ours := whose == current || whose == unnamed && s.taken
+	if whose == earlier && r.state == "PLAYING" && s.err == nil && time.Since(s.last) > repeatTime {
+		ours, l.vague, l.noNext = true, true, true // the earlier one was stopped
+	}
+	waited, limit := time.Since(s.first), loadTime
+	if r.state == "BUFFERING" {
+		limit = stuckTime
+	}
 	switch {
-	case i < 0 && len(m.items) == 1:
-		l.end("", nil)
-	case i < 0:
-		l.playing, l.next = nil, nil
+	case ours && (r.state == "PLAYING" || r.state == "PAUSED"):
+		l.begin()
+		l.follow(r)
+	case r.state == "BUFFERING" && ours && waited < limit:
 		m.mu.Lock()
-		m.st.PlayerState, m.st.at = "IDLE", time.Now()
+		changed := m.phase != "casting"
+		m.phase = "casting"
 		m.mu.Unlock()
-		m.setPhase("casting")
-		l.changed()
-	case photo: // stays for another interval
-		if m.autoAdvance() {
-			l.advance = time.After(time.Duration(m.opts.Interval) * time.Second)
+		if changed {
+			l.changed()
 		}
-		m.h.emitState()
-	default:
-		l.show(i)
+	case r.broken && r.state == "" && waited > settleTime:
+		l.notPlayed(errors.New("the device reports an error"))
+	case r.state == "" && waited > settleTime && m.srv.brokeOff(l.playing.media.url):
+		l.failed("loadFailed", fmt.Errorf("%s: its server doesn't send it", l.playing.media.title))
+	case r.state == "" && ours && l.playedOut(r):
+		l.ended()
+	case refused(s.err) && (s.refusals > 1 || waited > refuseTime):
+		l.notPlayed(s.err)
+	case waited > limit && whose == foreign:
+		l.takenOver()
+	case waited > limit && s.err != nil && !refused(s.err):
+		l.failed("loadFailed", fmt.Errorf("%s: %w", l.playing.media.title, s.err))
+	case waited > limit:
+		l.notPlayed(errors.New("the device doesn't play it"))
+	case r.state == "BUFFERING":
+	case s.err != nil && (r.state == "" || !ours):
+		l.order(!ours)
+	case r.state == "" && time.Since(s.last) > repeatTime && s.repeats < 2:
+		s.repeats++
+		l.order(!ours)
 	}
 }
 
-func (l *rendererLoop) poll() {
+// playedOut says whether an item was over before the device was asked about it.
+func (l *rendererLoop) playedOut(r report) bool {
+	media := l.playing.media
+	length := shorter(media.seconds, r.length)
+	return length > 0 && l.start.err == nil && l.m.srv.wasSent(media.url) && time.Since(l.start.last).Seconds() > length+0.5
+}
+
+// shorter is the smaller of two lengths, of which either can be unknown (0).
+func shorter(a, b float64) float64 {
+	if a == 0 || b == 0 {
+		return a + b
+	}
+	return min(a, b)
+}
+
+// begin notes that the device plays the item.
+func (l *rendererLoop) begin() {
 	m := l.m
-	info, err := l.r.transport(m.ctx, "GetTransportInfo")
-	if !l.answered(err) {
+	l.started, l.played, l.failures = true, true, 0
+	if !l.playing.photo {
 		return
 	}
-	where, err := l.r.transport(m.ctx, "GetPositionInfo")
-	if !l.answered(err) {
+	l.hold = false
+	m.mu.Lock()
+	m.phase, m.startItem = "casting", nil
+	m.st.PlayerState = photoState(m.paused)
+	m.mu.Unlock()
+	l.startTimer()
+	l.changed()
+}
+
+func photoState(held bool) string {
+	if held {
+		return "PAUSED"
+	}
+	return "PLAYING"
+}
+
+// startTimer gives the photo on screen a new interval, unless the slideshow is
+// held. It leaves the timer of a failed item alone.
+func (l *rendererLoop) startTimer() {
+	if l.playing == nil || !l.playing.photo || !l.started || l.pending != nil {
 		return
 	}
-	m.orders.again()
+	l.advance = nil
+	if l.m.autoAdvance() {
+		l.advance = time.After(time.Duration(l.m.opts.Interval) * time.Second)
+	}
+}
+
+// ended goes on when an item ends by itself.
+func (l *rendererLoop) ended() {
+	l.m.mu.Lock()
+	i := l.m.afterEnd()
+	l.m.mu.Unlock()
+	l.goOn(i)
+}
+
+// goOn plays the item at i, or nothing more when that is -1.
+func (l *rendererLoop) goOn(i int) {
+	m := l.m
+	photo := l.playing != nil && l.playing.photo
+	switch {
+	case photo && (i < 0 || i == m.index): // stays on screen
+		if i >= 0 {
+			l.startTimer()
+		}
+		m.h.emitState()
+	case i >= 0:
+		l.show(i)
+	case len(m.items) == 1:
+		l.end("", nil)
+	default:
+		l.playing, l.next = nil, nil
+		m.mu.Lock()
+		m.st.PlayerState, m.st.at, m.phase = "IDLE", time.Now(), "casting"
+		m.mu.Unlock()
+		l.changed()
+	}
+}
+
+// takenOver ends the cast without stopping what plays now.
+func (l *rendererLoop) takenOver() {
+	l.touched = false
+	l.end("receiverStopped", errors.New("another app plays on the device"))
+}
+
+// report is what the device says it does.
+type report struct {
+	state  string // PLAYING, BUFFERING, PAUSED, or "" when it is stopped
+	broken bool   // it reports an error
+	uri    string
+	at     float64
+	hasAt  bool // it said where it is
+	length float64
+}
+
+var playerStates = map[string]string{"PLAYING": "PLAYING", "TRANSITIONING": "BUFFERING", "PAUSED_PLAYBACK": "PAUSED"}
+
+func (l *rendererLoop) ask() (r report, ok bool) {
+	info, err := l.r.transport(l.m.ctx, "GetTransportInfo")
+	if !l.answered(err) {
+		return r, false
+	}
+	r.state, r.broken = playerStates[info["CurrentTransportState"]], info["CurrentTransportStatus"] == "ERROR_OCCURRED"
+	l.now(r.state)
+	where, err := l.r.transport(l.m.ctx, "GetPositionInfo")
+	if !l.answered(err) {
+		return r, false
+	}
+	r.uri = where["TrackURI"]
+	r.at, r.hasAt = parseClock(where["RelTime"])
+	r.length, _ = parseClock(where["TrackDuration"])
+	return r, true
+}
+
+// pastEnd is the length of what plays, 0 when it isn't known, and how many
+// seconds ago it should have ended, which is negative before that.
+func (l *rendererLoop) pastEnd() (length, past float64) {
+	_, at := l.m.position()
+	l.m.mu.Lock()
+	defer l.m.mu.Unlock()
+	// A device guesses the length of some songs too long.
+	length = shorter(l.m.st.Duration, l.playing.media.seconds)
+	return length, at - length
+}
+
+// address is whose address the device names as what it plays.
+type address int
+
+const (
+	unnamed address = iota
+	current
+	following
+	earlier // one of ours from before
+	foreign // of another app
+)
+
+func (l *rendererLoop) whose(uri string) address {
+	is := func(g *given) bool { return g != nil && strings.HasSuffix(uri, path.Base(g.media.url)) }
+	switch {
+	case uri == "" || uri == "NOT_IMPLEMENTED":
+		return unnamed
+	case !strings.Contains(uri, l.m.srv.prefix):
+		return foreign
+	case l.vague:
+		return unnamed
+	case is(l.playing):
+		return current
+	case is(l.next):
+		return following
+	}
+	return earlier
+}
+
+func (l *rendererLoop) poll() {
+	r, ok := l.ask()
+	if !ok {
+		return
+	}
+	l.m.orders.again()
 	if l.polls++; l.polls%5 == 0 {
 		l.pollVolume()
 	}
 	if !l.touched {
 		return
 	}
-	named := func(it *queueItem) bool {
-		return it != nil && strings.HasSuffix(where["TrackURI"], path.Base(it.media.url))
+	whose := l.whose(r.uri)
+	if heard := fmt.Sprintf("%q, plays %s", r.state, [...]string{"something", "our item", "the next one", "an earlier one", "another app's"}[whose]); heard != l.heard {
+		l.heard = heard
+		debugf("renderer: is %s", heard)
 	}
-	fresh := time.Since(l.loadedAt) < loadTime
-	switch uri := where["TrackURI"]; {
-	case uri == "" || uri == "NOT_IMPLEMENTED":
-	case !strings.Contains(uri, m.srv.prefix):
-		if l.confirmed || !fresh {
-			l.touched = false
-			l.end("receiverStopped", errors.New("another app plays on the device"))
+	l.confirmed = l.confirmed || whose == current
+	switch {
+	case whose == foreign && (l.confirmed || l.started):
+		l.takenOver()
+	case l.playing == nil || l.pending != nil:
+	case !l.started:
+		l.starting(r, whose)
+	case whose == following:
+		l.wentOn(r)
+	case whose == earlier && l.confirmed:
+		l.stop() // it had a song from before a jump to go on with
+		l.ended()
+	default:
+		if whose == earlier && time.Now().After(l.settled) {
+			l.vague, l.noNext = true, true
 		}
-		return
-	case l.playing == nil:
-		return
-	case l.vague:
-	case named(l.playing):
-		l.confirmed = true
-	case named(l.next) && l.pending != nil: // it plays until that is prepared
-		l.playing, l.next = l.next, nil
-	case named(l.next) && l.confirmed:
-		l.wentOn(info, where)
-		return
-	default: // an item from before
-		switch {
-		case l.pending != nil:
-		case l.confirmed:
-			l.ended()
-		case !fresh:
-			l.failed("loadFailed", fmt.Errorf("%s: the device plays an earlier item", l.playing.title))
-		}
-		return
-	}
-	if l.playing != nil {
-		l.follow(info, where)
+		l.follow(r)
 	}
 }
 
@@ -798,9 +1084,9 @@ func (l *rendererLoop) pollVolume() {
 	m := l.m
 	level, ok := l.r.volume(m.ctx)
 	m.mu.Lock()
-	changed := ok && m.volume != level && time.Since(l.r.volumeSet) > settleTime
+	changed := ok && (m.volume != level || !m.canVolume) && time.Since(l.r.volumeSet) > settleTime
 	if changed {
-		m.volume = level
+		m.volume, m.canVolume = level, true
 	}
 	m.mu.Unlock()
 	if changed {
@@ -809,124 +1095,163 @@ func (l *rendererLoop) pollVolume() {
 }
 
 // wentOn follows the device to the item it was given ahead.
-func (l *rendererLoop) wentOn(info, where map[string]string) {
-	m := l.m
-	it := l.next
+func (l *rendererLoop) wentOn(r report) {
+	m, g := l.m, l.next
+	at := 0.0
+	if r.hasAt && l.fromStart(r.at) {
+		at = r.at
+	}
 	m.mu.Lock()
 	i := m.afterEnd()
-	if i < 0 || m.items[i] != it { // the queue changed and the device didn't take it
-		m.mu.Unlock()
-		if i >= 0 {
-			l.show(i)
-			return
-		}
-		l.do("Stop")
-		l.ended()
+	wanted := i >= 0 && m.items[i] == g.item
+	if wanted {
+		m.showing(i)
+		m.itemLeft = m.opts.Times
+	}
+	m.mu.Unlock()
+	if !wanted { // the queue changed since
+		l.stop()
+		l.goOn(i)
 		return
 	}
-	m.index, m.itemLeft = i, m.opts.Times
-	m.requestID++
-	m.loadReq = m.requestID
-	m.st = playerStatus{SessionID: m.requestID, PlayerState: "BUFFERING", at: time.Now()}
-	m.loaded = it
-	m.mu.Unlock()
-	l.playing, l.next, l.started, l.loadedAt, l.settled = it, nil, false, time.Now(), time.Time{}
-	m.prune()
+	l.take(g, at)
+	l.start.first, l.start.last, l.start.taken = l.start.began, l.start.began, true
+	l.prune()
 	m.prepareAhead()
-	l.follow(info, where)
-	l.changed()
+	if r.state == "PLAYING" || r.state == "PAUSED" {
+		l.begin()
+		l.follow(r)
+	} else {
+		l.changed()
+	}
 }
 
-// follow takes over the state and position the device reports for the item it
-// was given.
-func (l *rendererLoop) follow(info, where map[string]string) {
-	m := l.m
-	it := l.playing
-	m.mu.Lock()
-	photo := it.photo()
-	m.mu.Unlock()
-	if photo {
-		return // many show a photo and say they are stopped
-	}
-	state := map[string]string{"PLAYING": "PLAYING", "TRANSITIONING": "BUFFERING", "PAUSED_PLAYBACK": "PAUSED"}[info["CurrentTransportState"]]
-	_, expected := m.position()
-	at, hasPosition := parseClock(where["RelTime"])
-	duration, _ := parseClock(where["TrackDuration"])
+// fromStart says whether a position fits an item that began when the current
+// one should have ended.
+func (l *rendererLoop) fromStart(at float64) bool {
+	_, past := l.pastEnd()
+	return at < max(past, 0)+endSlack
+}
 
-	m.mu.Lock()
-	known, paused := m.st.Duration, m.st.PlayerState == "PAUSED"
-	m.mu.Unlock()
-	atEnd := known > 0 && expected >= known-endSlack
-	if state == "PLAYING" && l.next != nil && atEnd && hasPosition && at < endSlack && expected-at > endSlack && time.Now().After(l.settled) {
-		l.vague, l.noNext = true, true
-		l.wentOn(info, where)
+// follow takes over what the device reports about the item it plays.
+func (l *rendererLoop) follow(r report) {
+	m := l.m
+	if l.playing.photo {
 		return
 	}
-	if state == "" {
-		broken := info["CurrentTransportStatus"] == "ERROR_OCCURRED" || m.srv.brokeOff(it.media.url)
-		switch {
-		case l.pending != nil:
-		case l.started && !atEnd && broken && !paused:
-			l.failed("loadFailed", fmt.Errorf("%s: it broke off", it.title))
-		case !l.started && (info["CurrentTransportStatus"] == "ERROR_OCCURRED" || time.Since(l.loadedAt) > loadTime):
-			l.failed("loadFailed", fmt.Errorf("%s: the device doesn't play it", it.title))
-		case !l.started:
-		case known == 0 || atEnd:
-			l.ended()
-		default:
-			l.touched = false
-			l.end("receiverStopped", errors.New("playback was stopped on the device"))
-		}
+	length, past := l.pastEnd()
+	atEnd := length > 0 && past >= -endSlack
+	_, expected := m.position()
+	settled := time.Now().After(l.settled)
+	m.mu.Lock()
+	known, moving := m.st.Duration, m.startOf(l.playing.item) > 0
+	m.mu.Unlock()
+	switch {
+	case r.state == "":
+		l.halted(r, length == 0, atEnd)
+		return
+	case r.state == "BUFFERING" && time.Since(l.since) > stuckTime:
+		l.failed("loadFailed", fmt.Errorf("%s: the device got stuck", l.playing.media.title))
+		return
+	// Somebody can also have moved the song back to its start on the device.
+	// Then its length is the same.
+	case r.state == "PLAYING" && l.next != nil && atEnd && r.hasAt && settled &&
+		l.fromStart(r.at) && expected-r.at > endSlack && (l.vague || r.length != known):
+		l.vague, l.noNext = true, true
+		l.wentOn(r)
 		return
 	}
 
 	m.mu.Lock()
 	was := m.st
-	m.st.PlayerState = state
-	if duration > 0 {
-		m.st.Duration = duration
+	m.st.PlayerState = r.state
+	if r.length > 0 {
+		m.st.Duration = r.length
 	}
-	if state != "BUFFERING" {
-		m.paused = state == "PAUSED"
+	if r.state != "BUFFERING" {
+		m.paused = r.state == "PAUSED" || l.hold
 	}
 	// The device counts in whole seconds; its position only counts where it
 	// isn't what playing on from the last one gives.
-	jumped := hasPosition && math.Abs(at-expected) > 1.5 && time.Now().After(l.settled)
+	jumped := r.hasAt && settled && !moving && math.Abs(r.at-expected) > 1.5
 	switch {
 	case jumped:
-		m.st.CurrentTime, m.st.at = at, time.Now()
-	case state != was.PlayerState:
+		m.st.CurrentTime, m.st.at = r.at, time.Now()
+	case r.state != was.PlayerState:
 		m.st.CurrentTime, m.st.at = expected, time.Now()
 	}
 	changed := jumped || m.st.PlayerState != was.PlayerState || m.st.Duration != was.Duration || m.phase != "casting"
 	m.phase = "casting"
-	if l.pending != nil {
-		m.phase = "converting"
-	}
 	m.mu.Unlock()
 
-	if state == "PLAYING" {
-		l.started, l.played, l.failures = true, true, 0
-		if l.startAt > 1 {
-			l.seek(l.startAt)
-			changed = true
+	if r.state == "PLAYING" {
+		switch {
+		case moving:
+			changed = l.moveToStart() || changed
+		case l.hold:
+			l.hold = false
+			l.pause(command{Cmd: "pause"})
 		}
-		l.startAt = 0
 	}
 	if changed {
 		l.changed()
 	} else {
 		m.player.setPosition(m)
 	}
-	if l.started {
-		l.setNext()
+	l.setNext()
+}
+
+// halted decides why a song stopped that did play.
+func (l *rendererLoop) halted(r report, endless, atEnd bool) {
+	m := l.m
+	m.mu.Lock()
+	paused := m.st.PlayerState == "PAUSED"
+	m.mu.Unlock()
+	switch {
+	case paused:
+		l.touched = false
+		l.end("receiverStopped", errors.New("playback was stopped on the device"))
+	case !atEnd && m.srv.brokeOff(l.playing.media.url), !atEnd && r.broken && time.Since(l.start.began) > settleTime:
+		l.failed("loadFailed", fmt.Errorf("%s: it broke off", l.playing.media.title))
+	case !atEnd && r.broken: // may be about the song before
+	case !atEnd && !endless:
+		l.touched = false
+		l.end("receiverStopped", errors.New("playback was stopped on the device"))
+	case l.next != nil && time.Since(l.since) < gapTime: // it may still go on
+	default:
+		l.ended()
 	}
+}
+
+// moveToStart moves an item to where it has to begin. Some refuse that at
+// first. It reports whether it is over.
+func (l *rendererLoop) moveToStart() bool {
+	m := l.m
+	m.mu.Lock()
+	at := m.startAt
+	m.mu.Unlock()
+	if at > 1 {
+		err := l.seek(at)
+		if err == nil || !refused(err) {
+			return err == nil
+		}
+		if l.seeks++; l.seeks < 5 {
+			return false
+		}
+	}
+	m.mu.Lock()
+	m.startItem = nil
+	m.st.CurrentTime, m.st.at = time.Since(l.start.first).Seconds(), time.Now()
+	m.mu.Unlock()
+	return true
 }
 
 // setNext tells the device what follows, so that it goes on without a gap. Only
 // for one that names what it plays: else a change of songs would go unnoticed.
+// When nothing follows any more, it keeps what it has and is stopped when it
+// goes on with that: some stop at once when they get an empty address.
 func (l *rendererLoop) setNext() {
-	if l.noNext || !l.confirmed || l.pending != nil {
+	if l.playing == nil || l.playing.photo || l.pending != nil || !l.started || !l.confirmed || l.noNext {
 		return
 	}
 	m := l.m
@@ -934,23 +1259,15 @@ func (l *rendererLoop) setNext() {
 	show, item := m.showLeft, m.itemLeft
 	i := m.afterEnd()
 	m.showLeft, m.itemLeft = show, item
-	var want *queueItem
+	var want *given
 	if i >= 0 && i != m.index && m.items[i].status == "ready" && !m.items[i].photo() {
-		want = m.items[i]
-	}
-	var media mediaInfo
-	if want != nil {
-		media = want.media
+		want = give(m.items[i])
 	}
 	m.mu.Unlock()
-	if want == l.next {
+	if want == nil || l.next != nil && l.next.item == want.item && l.next.media.url == want.media.url {
 		return
 	}
-	uri, meta := "", ""
-	if want != nil {
-		uri, meta = media.url, l.r.didl(media)
-	}
-	switch err := l.do("SetNextAVTransportURI", "NextURI", uri, "NextURIMetaData", meta); {
+	switch err := l.do("SetNextAVTransportURI", "NextURI", want.media.url, "NextURIMetaData", l.r.didl(want.media)); {
 	case refused(err):
 		l.noNext = true
 	case err == nil:
@@ -970,6 +1287,7 @@ func (l *rendererLoop) seek(to float64) error {
 		return err
 	}
 	m.mu.Lock()
+	m.startItem = nil
 	m.st.CurrentTime, m.st.at = to, time.Now()
 	m.mu.Unlock()
 	l.settled = time.Now().Add(settleTime)
@@ -995,44 +1313,36 @@ func (l *rendererLoop) step(delta int) {
 	m.index = from
 	m.mu.Unlock()
 	if to >= 0 {
+		l.hold = false
 		l.show(to)
 	}
 }
 
 func (l *rendererLoop) command(c command) {
 	m := l.m
-	m.mu.Lock()
-	photo := m.items[m.index].photo()
-	m.mu.Unlock()
-	advance := func() {
-		l.advance = nil
-		if photo && m.autoAdvance() {
-			l.advance = time.After(time.Duration(m.opts.Interval) * time.Second)
-		}
-	}
 	switch c.Cmd {
 	case "step":
 		l.step(c.Index)
 	case "jump":
 		if c.Index >= 0 && c.Index < len(m.items) {
+			l.hold = false
 			l.show(c.Index)
 		}
 	case "edit":
-		if len(c.sources) == 0 {
-			return
-		}
 		other := m.edit(c.sources, c.Index)
 		m.mu.Lock()
 		m.refuseYouTube()
 		m.mu.Unlock()
 		if other {
+			l.hold = false
 			l.show(m.index)
 			return
 		}
-		if l.advance == nil && l.pending == nil {
-			advance()
+		// The photo on screen may have had no timer: it was alone, or the last.
+		if l.advance == nil {
+			l.startTimer()
 		}
-		m.prune()
+		l.prune()
 		m.prepareAhead()
 		l.setNext()
 		l.changed()
@@ -1046,39 +1356,70 @@ func (l *rendererLoop) command(c command) {
 		m.h.emitState()
 	case "slideshow":
 		m.mu.Lock()
-		m.opts.Interval, m.paused = c.Interval, false
+		m.opts.Interval, m.paused, l.hold = c.Interval, false, false
+		if l.playing != nil && l.playing.photo && l.pending == nil {
+			m.st.PlayerState = photoState(false)
+		}
 		m.mu.Unlock()
-		advance()
+		l.startTimer()
 		l.changed()
 	case "pause", "resume":
-		pause := c.Cmd == "pause"
-		if !photo && l.playing != nil {
-			_, at := m.position()
-			args, state := []string{"Pause"}, "PAUSED"
-			if !pause {
-				args, state = []string{"Play", "Speed", "1"}, "PLAYING"
-			}
-			if err := l.do(args[0], args[1:]...); err != nil {
-				if !refused(err) {
-					m.orders.miss(c)
-				}
-				return
-			}
-			m.mu.Lock()
-			m.st.PlayerState, m.st.CurrentTime, m.st.at = state, at, time.Now()
-			m.mu.Unlock()
-		}
-		m.mu.Lock()
-		m.paused = pause
-		m.mu.Unlock()
-		advance()
+		l.pause(c)
 		l.changed()
 	case "seek":
-		if l.playing != nil && !photo {
-			if err := l.seek(c.Position); err != nil && !refused(err) {
+		l.moveTo(c)
+		l.changed()
+	}
+}
+
+// pause also takes "resume".
+func (l *rendererLoop) pause(c command) {
+	m := l.m
+	pause := c.Cmd == "pause"
+	_, at := m.position()
+	song := l.playing != nil && !l.playing.photo
+	if song && l.started {
+		args := []string{"Pause"}
+		if !pause {
+			args = []string{"Play", "Speed", "1"}
+		}
+		if err := l.do(args[0], args[1:]...); err != nil {
+			if !refused(err) {
 				m.orders.miss(c)
 			}
-			l.changed()
+			return
+		}
+	}
+	// What isn't there yet is paused as soon as it plays.
+	l.hold = pause && (l.pending != nil || l.playing == nil || song && !l.started)
+	m.mu.Lock()
+	m.paused = pause
+	switch {
+	case l.pending != nil || l.playing == nil:
+	case !song:
+		m.st.PlayerState = photoState(pause)
+	case l.started && pause:
+		m.st.PlayerState, m.st.CurrentTime, m.st.at = "PAUSED", at, time.Now()
+	case l.started:
+		m.st.PlayerState, m.st.CurrentTime, m.st.at = "PLAYING", at, time.Now()
+	}
+	m.mu.Unlock()
+	l.startTimer()
+}
+
+// moveTo follows a seek. An item that doesn't play yet begins there.
+func (l *rendererLoop) moveTo(c command) {
+	m := l.m
+	switch {
+	case l.pending == nil && l.playing == nil: // nothing to move
+	case l.pending != nil || !l.started:
+		m.mu.Lock()
+		m.startItem, m.startAt = m.items[m.index], max(c.Position, 0)
+		m.st.CurrentTime = m.startAt
+		m.mu.Unlock()
+	case !l.playing.photo:
+		if err := l.seek(c.Position); err != nil && !refused(err) {
+			m.orders.miss(c)
 		}
 	}
 }
