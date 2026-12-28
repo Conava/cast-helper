@@ -188,10 +188,11 @@ func (h *helper) recallPairsLocked(airplays, renderers map[string][]device) {
 		switch {
 		case hasTV && hasRenderer:
 			return tv.ID != r.ID // found apart, so they aren't one
-		case hasTV && tv.Host == p.host && len(airplays[p.host]) == 1 && len(renderers[p.host]) == 0:
+		// Only by their own ids: a TV with Chromecast can have them as others.
+		case tv.ID == p.airplay && tv.Host == p.host && len(airplays[p.host]) == 1 && len(renderers[p.host]) == 0:
 			tv.also = []string{p.renderer}
 			h.devices[tv.ID] = tv
-		case hasRenderer && r.Host == p.host && len(renderers[p.host]) == 1 && len(airplays[p.host]) == 0:
+		case r.ID == p.renderer && r.Host == p.host && len(renderers[p.host]) == 1 && len(airplays[p.host]) == 0:
 			delete(h.devices, r.ID)
 			r.ID, r.also, r.Name, r.Model = p.airplay, []string{p.renderer}, p.name, p.model
 			h.devices[r.ID] = r
@@ -210,6 +211,11 @@ func (h *helper) keepLocked(s activeSession, was map[string]device) {
 	}
 	now, listed := byID(h.devices, id)
 	if !listed {
+		if tv, ok := byID(h.devices, old.ID); ok { // a cast waits under an id that isn't found any more
+			tv.also = append(slices.Clone(tv.also), id)
+			h.devices[tv.ID] = tv
+			return
+		}
 		old.also = slices.DeleteFunc(slices.Clone(old.also), func(id string) bool { _, ok := byID(h.devices, id); return ok })
 		h.devices[old.ID] = old
 		return
@@ -222,7 +228,7 @@ func (h *helper) keepLocked(s activeSession, was map[string]device) {
 		also := slices.DeleteFunc(slices.Clone(now.also), func(o string) bool { return o == id })
 		now.ID, now.also = id, append(also, now.ID)
 	}
-	if now.isHalf() && len(old.also) == 1 && now.goesBy(old.ID) && now.goesBy(old.also[0]) {
+	if now.isHalf() && now.Host == old.Host && len(old.also) == 1 && now.goesBy(old.ID) && now.goesBy(old.also[0]) {
 		if now.upnp == nil {
 			now.upnp = old.upnp
 		}

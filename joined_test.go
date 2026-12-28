@@ -1,6 +1,7 @@
 package main
 
 import (
+	"cmp"
 	"encoding/json"
 	"fmt"
 	"maps"
@@ -199,6 +200,15 @@ func chromecastPart(host string) device {
 	return device{ID: "chromecast:c", Name: "Cast", Protocol: "chromecast", Protocols: []string{"chromecast"}, Host: host, Port: 8009}
 }
 
+// merged is what a search over Avahi that finds these makes of them.
+func merged(parts ...device) []device {
+	found := map[string]Device{}
+	for _, d := range parts {
+		found[d.ID] = Device{ID: d.ID, Name: d.Name, Model: d.Model, Protocol: d.Protocol, Addr: d.Host, Port: uint16(cmp.Or(d.Port, d.AirplayPort))}
+	}
+	return mergeDevices(found)
+}
+
 func queueOn(h *helper, id string) activeSession {
 	h.mu.Lock()
 	defer h.mu.Unlock()
@@ -301,6 +311,77 @@ func TestAnotherDeviceAtTheAddressOfATV(t *testing.T) {
 	}
 }
 
+// Its AirPlay and DLNA were found before its Chromecast once, so they are a
+// remembered pair.
+func TestATVWithChromecastKeepsItsID(t *testing.T) {
+	cast, air, player := chromecastPart(tvAddr), airplayPart("tv", tvAddr), rendererPart("tv", tvAddr)
+	second := airplayPart("zz", tvAddr) // such as an app on the TV
+	for name, c := range map[string]struct {
+		mdns, upnp []device
+		want       string
+		ids        []string
+	}{
+		"all three": {merged(cast, air), []device{player},
+			`chromecast:c chromecast airplay+chromecast "Cast"`, []string{"chromecast:c", "airplay:tv", "dlna:tv"}},
+		"without AirPlay": {merged(cast), []device{player},
+			`chromecast:c chromecast chromecast "Cast"`, []string{"chromecast:c", "dlna:tv"}},
+		"without DLNA, with a second AirPlay receiver": {merged(cast, air, second), nil,
+			`airplay:zz airplay airplay "[LG] zz"; chromecast:c chromecast airplay+chromecast "Cast"`, []string{"chromecast:c", "airplay:tv"}},
+	} {
+		t.Run(name, func(t *testing.T) {
+			h := newHelper()
+			h.finds(t, "upnp", player)
+			h.finds(t, "mdns", merged(air)...)
+			h.finds(t, "mdns", merged(cast, air)...)
+			h.finds(t, "upnp", c.upnp...)
+			h.finds(t, "mdns", c.mdns...)
+			if got := h.lists(); got != c.want {
+				t.Errorf("got %s, want %s", got, c.want)
+			}
+			for _, id := range c.ids {
+				if d, _ := byID(h.devices, id); d.ID != "chromecast:c" {
+					t.Errorf("%s leads to %q", id, d.ID)
+				}
+			}
+		})
+	}
+}
+
+func TestARendererBelongsToOneTV(t *testing.T) {
+	h := newHelper()
+	h.finds(t, "upnp", rendererPart("r", tvAddr))
+	h.finds(t, "mdns", airplayPart("a", tvAddr))
+	h.finds(t, "mdns", airplayPart("b", tvAddr))
+	h.finds(t, "upnp")
+	h.finds(t, "mdns", airplayPart("a", tvAddr))
+	if d, ok := byID(h.devices, "dlna:r"); ok {
+		t.Errorf("the renderer of b leads to %s", d.ID)
+	}
+}
+
+func TestACastThatWaitsUnderTheOtherIDOfATV(t *testing.T) {
+	for _, ending := range []bool{false, true} { // whether the last cast to the TV is still ending
+		h := newHelper()
+		h.finds(t, "mdns", airplayPart("tv", tvAddr))
+		h.finds(t, "upnp", rendererPart("tv", tvAddr))
+		if ending {
+			h.running = &runningCast{queueOn(h, "airplay:tv"), owner{}, make(chan struct{})}
+		}
+		h.mu.Lock()
+		h.reserveLocked("dlna:tv", func(device) activeSession { return nil })
+		h.mu.Unlock()
+		h.finds(t, "upnp")
+		for range 2 {
+			h.finds(t, "mdns", airplayPart("tv", "10.0.0.7"))
+			for _, id := range []string{"airplay:tv", "dlna:tv"} {
+				if d, _ := byID(h.devices, id); d.ID != "airplay:tv" || d.Host != "10.0.0.7" || d.upnp != nil {
+					t.Errorf("last cast ending %v: %s leads to %q at %s, with DLNA: %v", ending, id, d.ID, d.Host, d.upnp != nil)
+				}
+			}
+		}
+	}
+}
+
 func TestTheRendererIDOfATVWithoutDLNA(t *testing.T) {
 	h := newHelper()
 	h.finds(t, "mdns", airplayPart("tv", tvAddr))
@@ -336,6 +417,7 @@ func TestTheListAfterRandomFinds(t *testing.T) {
 		h := newHelper()
 		var trail []string
 		var cast activeSession
+		tv := hosts[0] // has all three
 		some := func(ids []string, part func(id, host string) device) (l []device) {
 			for _, id := range ids {
 				if r.Intn(3) > 0 {
@@ -349,21 +431,43 @@ func TestTheListAfterRandomFinds(t *testing.T) {
 			case k < 4:
 				l := some([]string{"x", "y"}, airplayPart)
 				if r.Intn(5) == 0 {
-					l = append(l, chromecastPart(hosts[r.Intn(3)]))
+					tv = hosts[r.Intn(3)]
 				}
-				h.finds(t, "mdns", l...)
+				if r.Intn(3) == 0 {
+					l = append(l, chromecastPart(tv))
+				}
+				if r.Intn(2) == 0 {
+					l = append(l, airplayPart("c", tv))
+				}
+				h.finds(t, "mdns", merged(l...)...)
 			case k < 7:
-				h.finds(t, "upnp", append(some([]string{"r", "s"}, rendererPart), some([]string{"k"}, sonosPart)...)...)
+				l := append(some([]string{"r", "s"}, rendererPart), some([]string{"k"}, sonosPart)...)
+				if r.Intn(2) == 0 {
+					l = append(l, rendererPart("c", tv))
+				}
+				h.finds(t, "upnp", l...)
 			case cast != nil:
+				if h.running != nil {
+					h.endSession(h.running.activeSession, "", nil)
+				}
 				h.endSession(cast, "", nil)
 				cast = nil
-			default:
-				for _, id := range slices.Sorted(maps.Keys(h.devices)) {
-					if h.devices[id].upnp != nil {
-						cast = queueOn(h, id)
-						break
-					}
+			case len(h.devices) > 0:
+				ids := slices.Sorted(maps.Keys(h.devices))
+				id := ids[r.Intn(len(ids))]
+				if r.Intn(3) > 0 {
+					cast = queueOn(h, id)
+					break
 				}
+				ids = append(slices.Clone(h.devices[id].also), id)
+				h.mu.Lock()
+				if r.Intn(2) == 0 { // the last cast is still ending
+					last := slices.Sorted(maps.Keys(h.devices))
+					s := newMediaSession(h, h.devices[last[r.Intn(len(last))]], asSources("/a.mp3"), 0, queueOptions{})
+					h.running = &runningCast{s, owner{}, make(chan struct{})}
+				}
+				cast = h.reserveLocked(ids[r.Intn(len(ids))], func(device) activeSession { return nil })
+				h.mu.Unlock()
 			}
 			list := h.lists()
 			trail = append(trail, list)
@@ -381,17 +485,27 @@ func TestTheListAfterRandomFinds(t *testing.T) {
 				if d.upnp != nil && d.upnp.host != d.Host {
 					fail("the halves of %s are at two addresses", id)
 				}
+				if cast == nil && d.has("chromecast") != strings.HasPrefix(id, "chromecast:") {
+					fail("%s is listed with %v", id, d.Protocols)
+				}
 				if d.Protocol == "sonos" != strings.HasPrefix(id, "sonos:") {
 					fail("%s has the protocol %s", id, d.Protocol)
 				}
 			}
-			for _, f := range slices.Concat(h.found["mdns"], h.found["upnp"]) {
+			for _, f := range h.found["mdns"] {
+				for _, id := range append([]string{f.ID}, f.also...) {
+					if leads[id] == "" {
+						fail("%s leads nowhere", id)
+					}
+				}
+			}
+			for _, f := range h.found["upnp"] {
 				hidden := slices.ContainsFunc(h.found["mdns"], func(c device) bool { return c.Host == f.Host && c.has("chromecast") })
-				if _, ok := leads[f.ID]; !ok && !hidden {
+				if leads[f.ID] == "" && !hidden {
 					fail("%s leads nowhere", f.ID)
 				}
 			}
-			if cast != nil && h.devices[cast.deviceID()].ID == "" {
+			if cast != nil && leads[cast.deviceID()] == "" {
 				fail("the device of the cast is missing")
 			}
 			for range 3 {
