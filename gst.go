@@ -67,6 +67,13 @@ var (
 	gstRegistryRemovePlugin func(registry, plugin uintptr)
 	gstPluginIsLoaded       func(plugin uintptr) bool
 	gstUpdateRegistry       func() bool
+
+	gstFactoryList     func(kind uint64, minRank uint32) *featureList
+	gstFactoryMetadata func(factory uintptr, key string) *byte
+	gstFeatureGetRank  func(feature uintptr) uint32
+	gstFeatureSetRank  func(feature uintptr, rank uint32)
+	gstFeatureListFree func(list *featureList)
+	gstObjectRef       func(obj uintptr) uintptr
 )
 
 const (
@@ -114,7 +121,10 @@ var loadGst = loadOnce(func() error {
 			"gst_util_set_object_arg": &gstUtilSetObjectArg,
 			"gst_registry_get":        &gstRegistryGet, "gst_registry_find_plugin": &gstRegistryFindPlugin,
 			"gst_registry_remove_plugin": &gstRegistryRemovePlugin, "gst_plugin_is_loaded": &gstPluginIsLoaded,
-			"gst_update_registry":      &gstUpdateRegistry,
+			"gst_update_registry":                   &gstUpdateRegistry,
+			"gst_element_factory_list_get_elements": &gstFactoryList, "gst_element_factory_get_metadata": &gstFactoryMetadata,
+			"gst_plugin_feature_get_rank": &gstFeatureGetRank, "gst_plugin_feature_set_rank": &gstFeatureSetRank,
+			"gst_plugin_feature_list_free": &gstFeatureListFree, "gst_object_ref": &gstObjectRef,
 			"gst_element_factory_find": &gstElementFactoryFind, "gst_element_factory_make": &gstElementFactoryMake,
 			"gst_plugin_feature_get_plugin": &gstFeatureGetPlugin, "gst_plugin_get_version": &gstPluginGetVersion,
 			"gst_element_get_factory": &gstElementGetFactory, "gst_plugin_get_name": &gstPluginGetName,
@@ -139,8 +149,46 @@ var loadGst = loadOnce(func() error {
 		}
 	}
 	gstInit(nil, nil)
+	keepClosed()
 	return nil
 })
+
+// featureList is a GList of plugin features.
+type featureList struct {
+	feature uintptr
+	next    *featureList
+}
+
+// openers are the demuxers that open the addresses their file names, on the
+// network or on this disk, with the ranks they had: those of HLS, DASH and Smooth
+// Streaming playlists and of editing projects. Guarded by registryMu.
+var openers = map[uintptr]uint32{}
+
+// keepClosed takes the openers out of the choice for a file. A song from a
+// server or an odd file could make this computer open anything with them. They
+// are found by their class, since other plugins can bring more.
+func keepClosed() {
+	const demuxers, marginal = 1 << 5, 64
+	list := gstFactoryList(demuxers, marginal)
+	defer gstFeatureListFree(list)
+	for l := list; l != nil; l = l.next {
+		class := goString(gstFactoryMetadata(l.feature, "klass"))
+		if strings.Contains(class, "Adaptive") || strings.Contains(class, "Editing") {
+			openers[gstObjectRef(l.feature)] = gstFeatureGetRank(l.feature)
+			gstFeatureSetRank(l.feature, 0)
+		}
+	}
+}
+
+// letOpen undoes keepClosed. An update of the registry saves the ranks to a file
+// that all GStreamer apps of the user share.
+func letOpen() {
+	for feature, rank := range openers {
+		gstFeatureSetRank(feature, rank)
+		gstObjectUnref(feature)
+	}
+	clear(openers)
+}
 
 // gstPipeline is a running pipeline with an encoder named "enc" and an appsink
 // named "out".
@@ -845,7 +893,9 @@ func rescanRegistry() {
 		}
 		gstObjectUnref(plugin)
 	}
+	letOpen()
 	gstUpdateRegistry()
+	keepClosed()
 }
 
 func hasPlugin(name string) bool {

@@ -190,3 +190,54 @@ func rescanScenario(t *testing.T, dir string) {
 	}
 	p.Stop()
 }
+
+// The demuxers that open addresses stay out of use after a rescan. All apps of
+// the user share the registry file, and must go on finding them.
+func TestRescanKeepsPlaylistsFromOpening(t *testing.T) {
+	rank := func() uint32 {
+		f := gstElementFactoryFind("hlsdemux")
+		if f == 0 {
+			t.Fatal("no hlsdemux in the registry")
+		}
+		defer gstObjectUnref(f)
+		return gstFeatureGetRank(f)
+	}
+	dir := os.Getenv("CAST_RANKS_DIR")
+	switch os.Getenv("CAST_RANKS") {
+	case "":
+		if m, _ := filepath.Glob("/usr/lib*/gstreamer-1.0/libgsthls.so"); len(m) == 0 {
+			t.Skip("needs the hls plugin")
+		}
+		dir = t.TempDir()
+		os.Mkdir(filepath.Join(dir, "plugins"), 0o700)
+		for _, p := range []string{"libgsthls.so", "libgstcoreelements.so"} {
+			os.Symlink(systemFile("/usr/lib*/gstreamer-1.0/"+p), filepath.Join(dir, "plugins", p))
+		}
+		for _, who := range []string{"helper", "another app"} {
+			runChild(t, "CAST_RANKS="+who, "CAST_RANKS_DIR="+dir, "XDG_CACHE_HOME="+dir+"/cache", "GST_REGISTRY="+dir+"/reg", "GST_PLUGIN_SYSTEM_PATH="+dir+"/plugins")
+		}
+	case "helper":
+		if err := loadGst(); err != nil {
+			t.Fatal(err)
+		}
+		if r := rank(); r != 0 {
+			t.Errorf("hlsdemux has rank %d", r)
+		}
+		os.Symlink(systemFile("/usr/lib*/gstreamer-1.0/libgstwavparse.so"), filepath.Join(dir, "plugins", "libgstwavparse.so"))
+		rescanRegistry()
+		if !hasElement("wavparse") {
+			t.Fatal("the rescan found nothing new")
+		}
+		if r := rank(); r != 0 {
+			t.Errorf("hlsdemux has rank %d after a rescan", r)
+		}
+	default:
+		if err := loadGst(); err != nil {
+			t.Fatal(err)
+		}
+		letOpen()
+		if r := rank(); r == 0 {
+			t.Error("the registry file says that hlsdemux isn't to be used")
+		}
+	}
+}

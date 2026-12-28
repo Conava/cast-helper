@@ -7,6 +7,7 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
+	"sync/atomic"
 	"testing"
 )
 
@@ -63,6 +64,51 @@ func TestALinkInAnotherFormatIsConverted(t *testing.T) {
 	cast.waitEnd(t)
 	if left, _ := filepath.Glob(filepath.Join(os.Getenv("XDG_CACHE_HOME"), "dms", "cast", "[0-9]*")); len(left) > 0 {
 		t.Errorf("left %v", left)
+	}
+}
+
+// A server decides what its song contains. A playlist in it could name any
+// address or file of this computer.
+func TestAFileOpensNothingElse(t *testing.T) {
+	isolate(t)
+	if !hasElement("hlsdemux") && !hasElement("hlsdemux2") || !hasElement("flacenc") {
+		t.Skip("needs GStreamer with hlsdemux and flacenc")
+	}
+	private := filepath.Join(t.TempDir(), "private.flac")
+	if err := runGst(t.Context(), "audiotestsrc num-buffers=400 ! flacenc ! filesink name=sink", map[string]map[string]string{"sink": {"location": private}}, nil); err != nil {
+		t.Fatal(err)
+	}
+	var asked atomic.Int32
+	here := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) { asked.Add(1); http.ServeFile(w, r, private) }))
+	defer here.Close()
+	hls := func(entry string) string {
+		return "#EXTM3U\n#EXT-X-VERSION:3\n#EXT-X-TARGETDURATION:12\n#EXT-X-MEDIA-SEQUENCE:0\n#EXTINF:10,\n" + entry + "\n#EXT-X-ENDLIST\n"
+	}
+	id3 := "ID3\x04\x00\x00\x00\x00\x00\x0aTIT2\x00\x00\x00\x00\x00\x00"
+	for name, content := range map[string]string{
+		"a playlist with an address": hls(here.URL + "/admin?reboot=1"),
+		"a playlist with a file":     hls("file://" + private),
+		"a playlist behind a tag":    id3 + hls(here.URL+"/admin"),
+		"a DASH manifest": `<?xml version="1.0"?><MPD xmlns="urn:mpeg:dash:schema:mpd:2011" type="static" mediaPresentationDuration="PT10S" minBufferTime="PT2S" profiles="urn:mpeg:dash:profile:isoff-on-demand:2011">` +
+			`<Period><AdaptationSet mimeType="audio/mp4"><Representation id="1" bandwidth="1000" codecs="mp4a.40.2"><BaseURL>` + here.URL + `/a</BaseURL><SegmentList duration="10"><SegmentURL media="b"/></SegmentList></Representation></AdaptationSet></Period></MPD>`,
+		"an editing project": `<ges version='0.7'><project><ressources><asset id='` + here.URL + `/a' extractable-type-name='GESUriClip'/></ressources><timeline/></project></ges>`,
+	} {
+		t.Run(name, func(t *testing.T) {
+			file := filepath.Join(t.TempDir(), "song.ogg")
+			if err := os.WriteFile(file, []byte(content), 0o600); err != nil {
+				t.Fatal(err)
+			}
+			m := newMediaSession(newHelper(), device{}, asSources(file), 0, queueOptions{})
+			if out, _, err := m.convertSong(m.items[0], file); err == nil {
+				st, _ := os.Stat(out)
+				t.Errorf("converted to %d bytes", st.Size())
+			}
+			probeSong(file)
+			probeVideo(file)
+			if n := asked.Swap(0); n > 0 {
+				t.Errorf("%d requests to this computer", n)
+			}
+		})
 	}
 }
 
