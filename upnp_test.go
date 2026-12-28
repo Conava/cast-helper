@@ -3,6 +3,7 @@ package main
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"net"
@@ -135,6 +136,108 @@ func TestServicesOfTheRendererInADescription(t *testing.T) {
 	}
 }
 
+// Many devices send XML that a strict parser refuses.
+func TestDescriptionsWithMistakes(t *testing.T) {
+	named := func(name string) string { return describeDevice(name, "uuid:1", service("AVTransport", "/av")) }
+	declared := func(encoding, name string) string {
+		return `<?xml version="1.0" encoding="` + encoding + `"?>` + named(name)
+	}
+	for name, c := range map[string]struct{ xml, name string }{
+		"UTF-8":                       {declared("utf-8", "Café"), "Café"},
+		"utf8":                        {declared("utf8", "Café"), "Café"},
+		"Latin-1":                     {declared("ISO-8859-1", "Caf\xe9"), "Café"},
+		"Latin-1 that is UTF-8":       {declared("ISO-8859-1", "Café"), "Café"},
+		"windows-1252":                {declared("windows-1252", "Caf\xe9"), "Café"},
+		"ASCII":                       {declared("us-ascii", "Cafe"), "Cafe"},
+		"Latin-1 without a word":      {named("Caf\xe9"), "Café"},
+		"one wrong byte":              {named("Küche \xe9"), "Küche é"},
+		"a byte order mark":           {"\ufeff" + declared("utf-8", "Café"), "Café"},
+		"a control character":         {named("Denon   \x01"), "Denon"},
+		"a zero at the end":           {named("Café") + "\x00", "Café"},
+		"a bare ampersand":            {named("Bang & Olufsen"), "Bang & Olufsen"},
+		"an HTML entity":              {named("Living&nbsp;room"), "Living room"},
+		"a hidden document type":      {"<!DOC\x00TYPE root>" + named("A"), ""},
+		"a joiner between letters":    {named("می\u200cخواهم"), "می\u200cخواهم"},
+		"a joiner in an emoji":        {named("TV \U0001F468\u200d\U0001F469"), "TV \U0001F468\u200d\U0001F469"},
+		"other invisible characters":  {named("\u200d A\u00adB\u2066C\u200b \u200d"), "ABC"},
+		"a character that is unknown": {named("A\ufffdB"), "A B"},
+	} {
+		d, err := parseDescription(descriptionURL, []byte(c.xml))
+		if c.name == "" {
+			if err == nil {
+				t.Errorf("%s: accepted as %q", name, d.name)
+			}
+			continue
+		}
+		if err != nil {
+			t.Errorf("%s: %v", name, err)
+		} else if d.name != c.name {
+			t.Errorf("%s: %q, want %q", name, d.name, c.name)
+		}
+	}
+}
+
+// What a device answers to a command, and what is made of it.
+func TestAnswersToCommands(t *testing.T) {
+	const (
+		head  = `<s:Envelope xmlns:s="http://schemas.xmlsoap.org/soap/envelope/"><s:Body>`
+		tail  = `</s:Body></s:Envelope>`
+		done  = head + `<u:R xmlns:u="x"><CurrentVolume> 7 </CurrentVolume></u:R>` + tail
+		fault = head + `<s:Fault><detail><UPnPError><errorCode>714</errorCode><errorDescription>Illegal</errorDescription></UPnPError></detail></s:Fault>` + tail
+	)
+	for name, c := range map[string]struct {
+		action, body string
+		status       int
+		tooLong      int // how much more than the body Content-Length promises
+		refused      bool
+		lost         bool
+	}{
+		"an answer":                 {"GetVolume", done, 200, 0, false, false},
+		"a refusal":                 {"Play", fault, 500, 0, true, false},
+		"a refusal as a success":    {"Play", fault, 200, 0, true, false},
+		"nothing to a command":      {"Play", "", 200, 0, false, false},
+		"blank space to a command":  {"Play", "\r\n", 200, 0, false, false},
+		"nothing to a question":     {"GetVolume", "", 200, 0, true, false},
+		"no XML":                    {"Play", "OK", 200, 0, true, false},
+		"a length that is too long": {"GetVolume", done, 200, 1, false, false},
+		"half an answer":            {"GetVolume", done[:len(done)-20], 200, 20, false, true},
+		"half an answer to Play":    {"Play", "", 200, 20, false, true},
+	} {
+		t.Run(name, func(t *testing.T) {
+			srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				io.Copy(io.Discard, r.Body)
+				conn, _, err := w.(http.Hijacker).Hijack()
+				if err != nil {
+					return
+				}
+				defer conn.Close()
+				fmt.Fprintf(conn, "HTTP/1.1 %d X\r\nContent-Length: %d\r\n\r\n%s", c.status, len(c.body)+c.tooLong, c.body)
+			}))
+			defer srv.Close()
+			answer, err := upnpService{typ: "x", control: srv.URL}.call(t.Context(), c.action)
+			switch {
+			case c.lost:
+				if err == nil || refused(err) {
+					t.Errorf("got %v %v, want a connection error", answer, err)
+				}
+			case refused(err) != c.refused || !c.refused && err != nil:
+				t.Errorf("got %v %v, want a refusal: %v", answer, err, c.refused)
+			case c.body == done && strings.TrimSpace(answer["CurrentVolume"]) != "7":
+				t.Errorf("got %v", answer)
+			}
+			var e *upnpError
+			if c.body == fault && (!errors.As(err, &e) || e.code != 714 || e.text != "Illegal") {
+				t.Errorf("got %v", err)
+			}
+			if name == "an answer" {
+				if level, err := (&groupVolume{upnpService: upnpService{typ: "x", control: srv.URL}}).get(t.Context()); level != 7 || err != nil {
+					t.Errorf("group volume %d %v", level, err)
+				}
+			}
+		})
+	}
+}
+
 func TestTheFormatsOfASonosSpeakerAreThoseOfItsPlayer(t *testing.T) {
 	r := newRenderer(newFakeRenderer(t, "Kitchen", true).device().upnp)
 	if err := r.learn(t.Context()); err != nil {
@@ -209,8 +312,29 @@ func TestSearchAnswers(t *testing.T) {
 			t.Errorf("%s: accepted %v, want %v", name, ok, c.want)
 		}
 	}
-	if _, ok := parseSearchAnswer([]byte("NOTIFY * HTTP/1.1\r\n\r\n"), lan); ok {
-		t.Error("accepted something that isn't an answer")
+	where := "LOCATION: " + descriptionURL
+	for name, c := range map[string]struct {
+		answer string
+		want   bool
+	}{
+		"no blank line":           {"HTTP/1.1 200 OK\r\n" + where + "\r\n", true},
+		"no line break":           {"HTTP/1.1 200 OK\r\nST: x\r\n" + where, true},
+		"plain line feeds":        {"HTTP/1.1 200 OK\n" + where + "\n\n", true},
+		"an empty length":         {"HTTP/1.1 200 OK\r\nContent-Length:\r\n" + where + "\r\n\r\n", true},
+		"a space before a colon":  {"HTTP/1.1 200 OK\r\nLocation : " + descriptionURL + "\r\n\r\n", true},
+		"a line without a colon":  {"HTTP/1.1 200 OK\r\nEXT\r\n" + where + "\r\n\r\n", true},
+		"no reason":               {"HTTP/1.1 200\r\n" + where + "\r\n\r\n", true},
+		"HTTP/1.0":                {"HTTP/1.0 200 OK\r\n" + where + "\r\n\r\n", true},
+		"an announcement":         {"NOTIFY * HTTP/1.1\r\n" + where + "\r\n\r\n", false},
+		"a search":                {"M-SEARCH * HTTP/1.1\r\n" + where + "\r\n\r\n", false},
+		"another status with 200": {"HTTP/1.1 404 200\r\n" + where + "\r\n\r\n", false},
+		"nothing":                 {"", false},
+		"one word":                {"HTTP/1.1", false},
+		"an endless address":      {"HTTP/1.1 200 OK\r\n" + where + strings.Repeat("a", maxUPnPLink) + "\r\n\r\n", false},
+	} {
+		if link, ok := parseSearchAnswer([]byte(c.answer), lan); ok != c.want || ok && link != descriptionURL {
+			t.Errorf("%s: got %q %v, want %v", name, link, ok, c.want)
+		}
 	}
 }
 

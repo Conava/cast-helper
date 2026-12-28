@@ -1,8 +1,8 @@
 package main
 
 import (
-	"bufio"
 	"bytes"
+	"cmp"
 	"context"
 	"encoding/xml"
 	"errors"
@@ -20,6 +20,7 @@ import (
 	"sync"
 	"time"
 	"unicode"
+	"unicode/utf8"
 )
 
 // DLNA renderers and Sonos speakers speak UPnP. A multicast search (SSDP) gets
@@ -88,11 +89,12 @@ func upnpDo(req *http.Request) (status int, body []byte, err error) {
 	}
 	defer resp.Body.Close()
 	body, err = io.ReadAll(io.LimitReader(resp.Body, maxUPnPBody+1))
-	if err != nil {
-		return 0, nil, err
-	}
 	if len(body) > maxUPnPBody {
 		return 0, nil, fmt.Errorf("%s answered with more than %d KB", req.URL.Host, maxUPnPBody>>10)
+	}
+	// Some promise a longer answer than they send, so a complete one counts.
+	if err != nil && decodeXML(body, &struct{}{}) != nil {
+		return 0, nil, err
 	}
 	return resp.StatusCode, body, nil
 }
@@ -112,18 +114,44 @@ func upnpGet(ctx context.Context, link string) ([]byte, error) {
 	return body, nil
 }
 
+// decodeXML reads XML as devices write it: in Latin-1 whatever it says, or with
+// control characters and a bare & in names.
 func decodeXML(data []byte, v any) error {
-	if bytes.Contains(data, []byte("<!DOCTYPE")) {
+	text := make([]byte, 0, len(data))
+	for len(data) > 0 {
+		r, n := utf8.DecodeRune(data)
+		if r == utf8.RuneError && n == 1 {
+			r = rune(data[0]) // a byte of Latin-1 is its code point
+		}
+		if r >= ' ' || r == '\t' || r == '\n' || r == '\r' {
+			text = utf8.AppendRune(text, r)
+		}
+		data = data[n:]
+	}
+	if bytes.Contains(text, []byte("<!DOCTYPE")) {
 		return errors.New("XML with a document type")
 	}
-	return xml.Unmarshal(data, v)
+	d := xml.NewDecoder(bytes.NewReader(text))
+	d.Strict, d.Entity = false, xml.HTMLEntity
+	d.CharsetReader = func(_ string, in io.Reader) (io.Reader, error) { return in, nil } // it is UTF-8 by now
+	return d.Decode(v)
 }
+
+// Letters of some languages and parts of an emoji are held together by these.
+const joiners = "\u200c\u200d"
 
 // cleanText makes a name from the network fit for lists and logs.
 func cleanText(s string) string {
+	s = strings.Map(func(r rune) rune {
+		if unicode.Is(unicode.Cf, r) && !strings.ContainsRune(joiners, r) {
+			return -1
+		}
+		return r
+	}, s)
 	s = strings.Join(strings.FieldsFunc(s, func(r rune) bool {
-		return unicode.IsSpace(r) || !unicode.IsGraphic(r) || r == unicode.ReplacementChar
+		return unicode.IsSpace(r) || r == unicode.ReplacementChar || !unicode.IsGraphic(r) && !strings.ContainsRune(joiners, r)
 	}), " ")
+	s = strings.Trim(s, " "+joiners)
 	if r := []rune(s); len(r) > maxUPnPName {
 		s = string(r[:maxUPnPName-1]) + "…"
 	}
@@ -293,7 +321,7 @@ func (s upnpService) call(ctx context.Context, action string, args ...string) (m
 	}
 	var env struct {
 		Body struct {
-			Fault struct {
+			Fault *struct {
 				Code string `xml:"detail>UPnPError>errorCode"`
 				Text string `xml:"detail>UPnPError>errorDescription"`
 			} `xml:"Fault"`
@@ -306,18 +334,18 @@ func (s upnpService) call(ctx context.Context, action string, args ...string) (m
 		} `xml:"Body"`
 	}
 	xmlErr := decodeXML(body, &env)
-	if status != http.StatusOK {
-		code, err := strconv.Atoi(strings.TrimSpace(env.Body.Fault.Code))
-		if err != nil {
-			code = status
+	if fault := env.Body.Fault; fault != nil || status != http.StatusOK { // some refuse with HTTP 200
+		e := &upnpError{action, status, "refused"}
+		if fault != nil {
+			if code, err := strconv.Atoi(strings.TrimSpace(fault.Code)); err == nil {
+				e.code = code
+			}
+			e.text = cmp.Or(cleanText(fault.Text), e.text)
 		}
-		text := cleanText(env.Body.Fault.Text)
-		if text == "" {
-			text = "refused"
-		}
-		return nil, &upnpError{action, code, text}
+		return nil, e
 	}
-	if xmlErr != nil {
+	// Some answer nothing to a command that has no results.
+	if xmlErr != nil && (strings.HasPrefix(action, "Get") || len(bytes.TrimSpace(body)) > 0) {
 		return nil, &upnpError{action, status, "unreadable answer"}
 	}
 	out := map[string]string{}
@@ -349,17 +377,19 @@ func lanAddresses() (addrs []netip.Addr) {
 func onLAN(a netip.Addr) bool { return a.IsPrivate() || a.IsLinkLocalUnicast() || a.IsLoopback() }
 
 // parseSearchAnswer returns where the device that sent an answer describes
-// itself. It has to be on that device.
+// itself. It has to be on that device. Many answers aren't proper HTTP, so only
+// the two lines that count are read.
 func parseSearchAnswer(data []byte, from netip.Addr) (location string, ok bool) {
-	resp, err := http.ReadResponse(bufio.NewReader(bytes.NewReader(data)), nil)
-	if err != nil || resp.StatusCode != http.StatusOK || !onLAN(from) {
+	first, headers, _ := strings.Cut(string(data), "\n")
+	if status := strings.Fields(first); len(status) < 2 || !strings.HasPrefix(status[0], "HTTP/") || status[1] != "200" || !onLAN(from) {
 		return "", false
 	}
-	u, err := url.Parse(strings.TrimSpace(resp.Header.Get("Location")))
-	if err != nil {
-		return "", false
+	for line := range strings.Lines(headers) {
+		if name, value, _ := strings.Cut(line, ":"); strings.EqualFold(strings.TrimSpace(name), "Location") {
+			return onDevice(&url.URL{}, value, from.String())
+		}
 	}
-	return onDevice(u, u.String(), from.String())
+	return "", false
 }
 
 type searchAnswer struct {

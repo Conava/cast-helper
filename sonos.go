@@ -91,7 +91,7 @@ func (v *groupVolume) get(ctx context.Context) (int, error) {
 	if err != nil {
 		return 0, err
 	}
-	return strconv.Atoi(answer["CurrentVolume"])
+	return strconv.Atoi(strings.TrimSpace(answer["CurrentVolume"]))
 }
 
 func (v *groupVolume) set(ctx context.Context, level int) error {
