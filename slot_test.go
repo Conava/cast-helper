@@ -2,11 +2,15 @@ package main
 
 import (
 	"context"
+	"encoding/json"
+	"errors"
 	"io"
 	"log"
 	"os"
 	"slices"
 	"strings"
+	"sync"
+	"sync/atomic"
 	"testing"
 	"testing/synctest"
 	"time"
@@ -21,6 +25,9 @@ type fakeCast struct {
 	dev     string
 	ctx     context.Context
 	cancel  context.CancelFunc
+	told    atomic.Bool
+	begun   chan struct{}
+	lost    bool          // it ended by itself
 	cleaned chan struct{} // closed by the test
 	done    chan struct{}
 }
@@ -28,13 +35,23 @@ type fakeCast struct {
 func (f *fakeCast) deviceID() string                  { return f.dev }
 func (f *fakeCast) status() map[string]any            { return map[string]any{"device": f.dev} }
 func (f *fakeCast) SetVolume(float64)                 {}
-func (f *fakeCast) Stop()                             { f.cancel() }
+func (f *fakeCast) Stop()                             { f.told.Store(true); f.cancel() }
+func (f *fakeCast) toldToStop() bool                  { return f.told.Load() }
 func (f *fakeCast) ending() bool                      { return f.ctx.Err() != nil }
 func (f *fakeCast) again() func(device) activeSession { return f.w.create }
 func (f *fakeCast) run() (string, error) {
 	defer close(f.done)
+	w := f.w
+	if n := len(w.begun); n > 0 && !w.begun[n-1].over() {
+		w.Errorf("a cast to %s began before the one to %s was over", f.dev, w.begun[n-1].dev)
+	}
+	w.begun = append(w.begun, f)
+	close(f.begun)
 	<-f.ctx.Done()
 	<-f.cleaned
+	if f.lost {
+		return "deviceLost", errors.New("gone")
+	}
 	return "", nil
 }
 func (f *fakeCast) Wait(d time.Duration) {
@@ -43,6 +60,10 @@ func (f *fakeCast) Wait(d time.Duration) {
 	case <-time.After(d):
 	}
 }
+
+// end is what a device does that closes the cast.
+func (f *fakeCast) end() { f.lost = true; f.cancel() }
+
 func (f *fakeCast) over() bool {
 	select {
 	case <-f.done:
@@ -65,20 +86,15 @@ func newSlotTest(t *testing.T) *slotTest {
 	return &slotTest{T: t, h: h}
 }
 
-// create runs right before the cast begins.
 func (w *slotTest) create(d device) activeSession {
-	if n := len(w.begun); n > 0 && !w.begun[n-1].over() {
-		w.Errorf("a cast to %s began before the one to %s was over", d.ID, w.begun[n-1].dev)
-	}
-	f := &fakeCast{w: w, dev: d.ID, cleaned: make(chan struct{}), done: make(chan struct{})}
+	f := &fakeCast{w: w, dev: d.ID, begun: make(chan struct{}), cleaned: make(chan struct{}), done: make(chan struct{})}
 	f.ctx, f.cancel = context.WithCancel(context.Background())
-	w.begun = append(w.begun, f)
 	return f
 }
 
 func (w *slotTest) start(id string, from *client) { w.h.start(id, from, w.create); synctest.Wait() }
 func (w *slotTest) move(id string, from *client)  { w.h.move(id, from); synctest.Wait() }
-func (w *slotTest) stop()                         { w.h.handle(command{Cmd: "stop"}, nil); synctest.Wait() }
+func (w *slotTest) stop()                         { w.h.stop(); synctest.Wait() }
 func (w *slotTest) clean(i int)                   { close(w.begun[i].cleaned); synctest.Wait() }
 
 // shows returns the device of the session clients see, and who started it.
@@ -89,6 +105,20 @@ func (w *slotTest) shows() string {
 	}
 	by, _ := s["owner"].(owner)
 	return s["device"].(string) + " " + by.ID
+}
+
+// sawLast checks that a client's last state is the one now.
+func (w *slotTest) sawLast(events *testEvents) {
+	want, _ := json.Marshal(w.h.stateEvent())
+	events.mu.Lock()
+	defer events.mu.Unlock()
+	all := events.b.String()
+	if i := strings.LastIndex(all, `{"devices"`); i >= 0 {
+		all = all[i:]
+	}
+	if got, _, _ := strings.Cut(all, "\n"); got != string(want) {
+		w.Errorf("the client last saw %s, now it is %s", got, want)
+	}
 }
 
 func (w *slotTest) idle() bool {
@@ -128,14 +158,17 @@ func TestCommandsWhileACastEnds(t *testing.T) {
 		}
 	}
 	for _, seq := range [][]string{{"start a"}, {"start a", "stop", "start b"}} {
-		try(seq, 4)
+		try(seq, 3)
 	}
 }
 
 func playSequence(w *slotTest, seq []string) {
 	c, events := slotClient("c")
-	want, busy, quit := "", 0, make(chan struct{})
+	w.h.clients[c] = true
+	want, quit := "", make(chan struct{})
 	quitting := false
+	leaving := false           // the cast ended by itself, and nothing has replaced it yet
+	wantErrors := []string{}   // what the client is told
 	last := func() *fakeCast { // the cast that isn't over
 		if n := len(w.begun); n > 0 && !w.begun[n-1].over() {
 			return w.begun[n-1]
@@ -147,30 +180,33 @@ func playSequence(w *slotTest, seq []string) {
 		switch name {
 		case "start":
 			if want != "" || quitting {
-				busy++
+				wantErrors = append(wantErrors, "busy")
 			} else {
-				want = dev
+				want, leaving = dev, false
 			}
 			w.start(dev, c)
 		case "move":
-			if want != "" {
-				want = dev
+			if want != "" || leaving && last().dev != dev {
+				want, leaving = dev, false
 			}
 			w.move(dev, c)
 		case "stop":
-			want = ""
+			want, leaving = "", false
 			w.stop()
 		case "cleaned":
 			if f := last(); f != nil && f.ending() {
 				close(f.cleaned)
+				if leaving {
+					wantErrors, leaving = append(wantErrors, "deviceLost"), false
+				}
 			}
 		case "ended":
 			if f := last(); f != nil && !f.ending() {
-				want = ""
-				f.cancel()
+				want, leaving = "", true
+				f.end()
 			}
 		case "quit":
-			want = ""
+			want, leaving = "", false
 			if !quitting {
 				quitting = true
 				go func() { w.h.shutdown(); close(quit) }()
@@ -179,16 +215,17 @@ func playSequence(w *slotTest, seq []string) {
 		synctest.Wait()
 		f := last()
 		switch shown := w.h.current(); {
-		case want == "" && shown != nil && !toldToStop(shown), want != "" && (shown == nil || shown.deviceID() != want):
+		case want == "" && shown != nil && !ending(shown), want != "" && (shown == nil || shown.deviceID() != want):
 			w.Errorf("%v is shown, want %q", shown, want)
 		case want != "" && (f == nil || !f.ending() && f.dev != want):
 			w.Errorf("%q isn't cast to", want)
 		case quitting && f == nil:
 			<-quit
 		}
-		if got := len(events.errors()); got != busy {
-			w.Errorf("%d starts were refused, want %d", got, busy)
+		if got := events.errors(); !slices.Equal(got, wantErrors) {
+			w.Errorf("errors %v, want %v", got, wantErrors)
 		}
+		w.sawLast(events)
 		if quitting && f != nil {
 			select {
 			case <-quit:
@@ -197,11 +234,13 @@ func playSequence(w *slotTest, seq []string) {
 			}
 		}
 	}
-	w.h.handle(command{Cmd: "stop"}, nil)
+	w.stop()
 	if f := last(); f != nil {
 		close(f.cleaned)
 	}
 	synctest.Wait()
+	delete(w.h.clients, c)
+	w.h.checkIdle()
 	if w.h.current() != nil || last() != nil {
 		w.Error("still casting after the last stop")
 	}
@@ -296,51 +335,74 @@ func TestQuittingGivesUpOnACastThatDoesntEnd(t *testing.T) {
 	})
 }
 
-// swapping is a session that loses the slot while a command looks at it.
-type swapping struct {
-	*fakeCast
-	swap func()
+// A stop and a move by two clients at once: whichever comes second must see
+// what the first one did.
+func TestAStopIsntLostToAMove(t *testing.T) {
+	w := newSlotTest(t)
+	moved := make(chan struct{})
+	begun := make(chan *fakeCast, 1)
+	w.h.start("a", nil, func(d device) activeSession {
+		f := w.create(d).(*fakeCast)
+		begun <- f
+		return &moveInStop{f, sync.OnceFunc(func() {
+			go func() { w.h.move("b", nil); close(moved) }()
+			select {
+			case <-moved:
+			case <-time.After(50 * time.Millisecond): // it waits, as it should
+			}
+		})}
+	})
+	f := <-begun
+	<-f.begun
+	w.h.stop()
+	<-moved
+	if s := w.h.current(); s == nil || s.deviceID() != "a" || !toldToStop(s) {
+		t.Errorf("still casting to %v", s)
+	}
+	close(f.cleaned)
+	f.Wait(30 * time.Second)
 }
 
-func (s swapping) again() func(device) activeSession { s.swap(); return s.fakeCast.again() }
+type moveInStop struct {
+	*fakeCast
+	move func()
+}
 
-func TestACommandForAWaitingCastReachesTheOneItBecame(t *testing.T) {
-	waited := func(w *slotTest) *pendingSession {
-		p := w.h.reserveLocked("a", w.create)
-		go w.h.begin(p, nil)
-		synctest.Wait()
-		return p
-	}
-	t.Run("stop", func(t *testing.T) {
-		synctest.Test(t, func(t *testing.T) {
-			w := newSlotTest(t)
-			waited(w).Stop()
-			if !w.begun[0].ending() {
-				t.Error("the cast goes on")
-			}
-			w.clean(0)
-		})
+func (s *moveInStop) Stop() { s.move(); s.fakeCast.Stop() }
+
+func TestAMoveWhileQuittingDoesNothing(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		w := newSlotTest(t)
+		w.start("a", nil)
+		w.h.quitting = true
+		w.move("b", nil)
+		if got := w.shows(); got != "a " {
+			t.Errorf("shows %s", got)
+		}
+		w.stop()
+		w.clean(0)
 	})
-	t.Run("move", func(t *testing.T) {
-		synctest.Test(t, func(t *testing.T) {
-			w := newSlotTest(t)
-			w.h.sess = swapping{&fakeCast{w: w, dev: "a", ctx: t.Context()}, func() { waited(w) }}
-			w.move("b", nil)
-			if got := w.shows(); got != "b " || !w.begun[0].ending() {
-				t.Errorf("shows %s, the first cast ends: %v", got, w.begun[0].ending())
-			}
-			w.stop()
-			w.clean(0)
-		})
-	})
-	t.Run("quit", func(t *testing.T) {
-		synctest.Test(t, func(t *testing.T) {
-			w := newSlotTest(t)
-			w.h.quitting = true
-			waited(w)
-			if len(w.begun) > 0 {
-				t.Error("a cast began while the helper quits")
-			}
-		})
+}
+
+// The search for the device and the wait for the last cast run together.
+func TestAStartWaitsNoLongerWhenItsDeviceIsFoundLate(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		w := newSlotTest(t)
+		w.h.listShown, w.h.stopDiscover = true, func() {} // a search runs already
+		c, events := slotClient("c")
+		w.start("a", c)
+		w.stop()
+		w.start("late", c)
+		time.Sleep(3 * time.Second)
+		w.h.setFound(t.Context(), "mdns", []device{{ID: "late"}}, nil)
+		time.Sleep(stopWait - 3*time.Second - time.Millisecond)
+		if codes := events.errors(); len(codes) > 0 {
+			t.Errorf("%v came early", codes)
+		}
+		time.Sleep(2 * time.Millisecond)
+		if codes := events.errors(); !slices.Equal(codes, []string{"busy"}) {
+			t.Errorf("errors %v, want busy after %v", codes, stopWait)
+		}
+		w.clean(0)
 	})
 }

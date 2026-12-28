@@ -24,6 +24,9 @@ import (
 type mirrorTV struct {
 	port int
 	cast chan *castConn // the connection of each cast that got its answer
+
+	refuses bool          // to start the app
+	closed  chan struct{} // each connection that ends
 }
 
 func startMirrorTV(t *testing.T) *mirrorTV {
@@ -46,7 +49,7 @@ func startMirrorTV(t *testing.T) *mirrorTV {
 		t.Fatal(err)
 	}
 	t.Cleanup(func() { ln.Close(); udp.Close() })
-	tv := &mirrorTV{port: ln.Addr().(*net.TCPAddr).Port, cast: make(chan *castConn, 10)}
+	tv := &mirrorTV{port: ln.Addr().(*net.TCPAddr).Port, cast: make(chan *castConn, 10), closed: make(chan struct{}, 100)}
 	go func() {
 		for {
 			conn, err := ln.Accept()
@@ -60,7 +63,7 @@ func startMirrorTV(t *testing.T) *mirrorTV {
 }
 
 func (tv *mirrorTV) serve(conn net.Conn, udpPort int) {
-	defer conn.Close()
+	defer func() { conn.Close(); tv.closed <- struct{}{} }()
 	c := &castConn{conn: conn}
 	r := bufio.NewReader(conn)
 	for {
@@ -75,6 +78,10 @@ func (tv *mirrorTV) serve(conn net.Conn, udpPort int) {
 		m, _ := parseCastMessage(body)
 		switch typeOf(m.payload) {
 		case "LAUNCH":
+			if tv.refuses {
+				c.send(senderID, nsReceiver, map[string]any{"type": "LAUNCH_ERROR"})
+				continue
+			}
 			c.send(senderID, nsReceiver, map[string]any{"type": "RECEIVER_STATUS", "status": map[string]any{
 				"applications": []any{map[string]any{"appId": mirroringAppID, "transportId": "t", "sessionId": "s"}}}})
 		case "GET_CAPABILITIES":
@@ -284,4 +291,41 @@ func TestAMirrorRightAfterAStopWaitsForTheLastOne(t *testing.T) {
 		}
 	}
 	h.shutdown()
+}
+
+// A mirroring cast that the TV refuses, up to the end of its cleanup.
+func refusedCast(t *testing.T, opts castOptions, portalToken string) (*mirrorTV, *session, func() string) {
+	tv := startMirrorTV(t)
+	tv.refuses = true
+	h, _ := castEvents(t, tv)
+	fakeEncoders(t, "", "nvh264enc")
+	null, err := os.Open(os.DevNull)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { null.Close() })
+	portal, _ := startFakePortal(t, null, null)
+	if portalToken != "" {
+		portal.token.Store(portalToken)
+	}
+	t.Setenv("DBUS_SESSION_BUS_ADDRESS", portal.address)
+	opts.Audio, opts.Codec = "local", "h264"
+	s := newSession(h, device{ID: "tv", Host: "127.0.0.1", Port: tv.port}, opts)
+	return tv, s, func() string { code, _ := s.run(); return code }
+}
+
+// The next start waits for the cleanup of a cast that is over, so it has to
+// see that from its beginning.
+func TestAMirrorIsOverBeforeItCleansUp(t *testing.T) {
+	tv, s, run := refusedCast(t, castOptions{}, "")
+	cancel := s.cancel
+	s.cancel = func() {
+		if early(func() bool { return len(tv.closed) > 0 }) {
+			t.Error("the connection was closed first")
+		}
+		cancel()
+	}
+	if code := run(); code != "launchRefused" || !ending(s) || toldToStop(s) {
+		t.Errorf("%q, ending: %v, told to stop: %v", code, ending(s), toldToStop(s))
+	}
 }

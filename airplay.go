@@ -13,6 +13,7 @@ import (
 	"path/filepath"
 	"strconv"
 	"sync"
+	"sync/atomic"
 	"syscall"
 	"time"
 )
@@ -31,6 +32,7 @@ type airplaySession struct {
 
 	ctx    context.Context
 	cancel context.CancelFunc
+	told   atomic.Bool // to stop
 	done   chan struct{}
 	pins   chan string
 
@@ -48,7 +50,7 @@ func newAirplaySession(h *helper, d device, opts castOptions) *airplaySession {
 }
 
 func (a *airplaySession) deviceID() string  { return a.dev.ID }
-func (a *airplaySession) Stop()             { a.cancel() }
+func (a *airplaySession) Stop()             { a.told.Store(true); a.cancel() }
 func (a *airplaySession) SetVolume(float64) {}
 
 func (a *airplaySession) Wait(d time.Duration) {
@@ -102,9 +104,9 @@ type dtStatus struct {
 
 func (a *airplaySession) run() (code string, err error) {
 	defer close(a.done)
-	defer a.cancel() // also when the device ends the session
 	var undo cleanups
 	defer func() { undo.run() }()
+	defer a.cancel() // also when the device ends the session, and before the cleanup
 	stopped := func(c string, e error) (string, error) {
 		if a.ctx.Err() != nil {
 			return "", nil

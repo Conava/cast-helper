@@ -347,17 +347,37 @@ func TestWhichProtocolMirrors(t *testing.T) {
 	}
 }
 
-// The portal takes each token only once.
-func TestAMovedMirrorUsesTheNewestToken(t *testing.T) {
+// Clients follow the show by the kind, queue and index of the session.
+func TestAMovedCastThatWaitsShowsItsQueue(t *testing.T) {
 	h := newHelper()
-	s := newSession(h, device{ID: "tv"}, castOptions{RestoreToken: "used"})
-	token := func() string { return s.again()(device{ID: "tv2"}).(*session).opts.RestoreToken }
-	if got := token(); got != "used" {
-		t.Errorf("moved with %q before the portal gave a new one", got)
-	}
-	h.restoreToken = "new"
-	if got := token(); got != "new" {
-		t.Errorf("moved with %q", got)
+	h.stopDiscover, h.listShown = func() {}, true
+	h.setFound(t.Context(), "mdns", []device{{ID: "tv2", Name: "Bedroom", Protocols: []string{"chromecast"}}}, nil)
+	m := newMediaSession(h, device{ID: "tv", Name: "Living room"}, asSources(linkA, linkB), 1, queueOptions{Interval: 8})
+	mirror := newSession(h, device{ID: "tv"}, castOptions{})
+	for _, c := range []struct {
+		s        activeSession
+		to, name string
+	}{{m, "tv2", "Bedroom"}, {m, "unknown", ""}, {mirror, "tv2", "Bedroom"}} {
+		h.sess = c.s
+		h.running = &runningCast{c.s, owner{}, make(chan struct{})} // it takes its time to end
+		h.quitting = false
+		m.told.Store(false)
+		h.move(c.to, nil)
+		st := h.stateEvent()["session"].(map[string]any)
+		if name, known := st["name"]; known != (c.name != "") || known && name != c.name {
+			t.Errorf("waits under the name %v, want %q", name, c.name)
+		}
+		if st["device"] != c.to || st["phase"] != "starting" {
+			t.Errorf("waits as %v", st)
+		}
+		if c.s == m {
+			if queue := st["queue"].([]map[string]any); st["kind"] != "media" || st["index"] != 1 || st["interval"] != 8 || len(queue) != 2 || queue[1]["source"] != linkB {
+				t.Errorf("waits as %v", st)
+			}
+		} else if st["kind"] != "mirror" {
+			t.Errorf("waits as %v", st)
+		}
+		h.stop()
 	}
 }
 
@@ -411,9 +431,8 @@ func TestADeviceIsForgottenAfterItsCast(t *testing.T) {
 	}
 	t.Run("with a start given up while the list is closed", func(t *testing.T) {
 		h := newHelper()
-		p := &pendingSession{h: h, id: gone.ID}
-		h.devices[gone.ID], h.sess = gone, p
-		p.Stop()
+		h.devices[gone.ID], h.sess = gone, &pendingSession{h: h, id: gone.ID}
+		h.stop()
 		if ids := listed(h); len(ids) > 0 {
 			t.Errorf("%v would keep its address for good", ids)
 		}
@@ -426,9 +445,9 @@ func TestADeviceIsForgottenAfterItsCast(t *testing.T) {
 		h.listShown, h.stopDiscover = true, func() {}
 		s.Stop()
 		h.mu.Lock()
-		p := h.reserveLocked(gone.ID, nil)
+		h.reserveLocked(gone.ID, nil)
 		h.mu.Unlock()
-		p.Stop()
+		h.stop()
 		h.setDiscovery(&client{}, false) // nor does closing the list forget it
 		if ids := listed(h); !slices.Equal(ids, []string{gone.ID}) {
 			t.Errorf("listed %v, so the next start has to search it again", ids)
@@ -454,4 +473,46 @@ func TestADeviceIsForgottenAfterItsCast(t *testing.T) {
 			t.Errorf("listed %v", ids)
 		}
 	})
+}
+
+func TestAStopIsToldApartFromAnEnd(t *testing.T) {
+	h := newHelper()
+	m, s, a := newMediaSession(h, device{}, asSources(linkA), 0, queueOptions{}), newSession(h, device{}, castOptions{}), newAirplaySession(h, device{}, castOptions{})
+	for _, c := range []struct {
+		s   activeSession
+		end func()
+	}{{m, m.cancel}, {s, s.cancel}, {a, a.cancel}} {
+		if ending(c.s) || toldToStop(c.s) {
+			t.Errorf("%T ends before anything happened", c.s)
+		}
+		if c.end(); !ending(c.s) || toldToStop(c.s) {
+			t.Errorf("%T that ended by itself: ending %v, told to stop %v", c.s, ending(c.s), toldToStop(c.s))
+		}
+		if c.s.Stop(); !toldToStop(c.s) {
+			t.Errorf("%T doesn't know of the stop", c.s)
+		}
+	}
+}
+
+func TestAMoveDuringEditsKeepsIndexAndQueueTogether(t *testing.T) {
+	m := newMediaSession(newHelper(), device{}, asSources("/0"), 0, queueOptions{})
+	stop, stopped := make(chan struct{}), make(chan struct{})
+	defer func() { close(stop); <-stopped }()
+	go func() {
+		defer close(stopped)
+		for i := 0; ; i++ { // the last item of a queue of one or three
+			select {
+			case <-stop:
+				return
+			default:
+			}
+			m.edit(asSources([]string{"/0", "/1", "/2"}[:1+i%2*2]...), i%2*2)
+		}
+	}()
+	for range 5000 {
+		moved := m.again()(device{}).(*mediaSession)
+		if n := len(moved.items); moved.index != n-1 {
+			t.Fatalf("goes on at %d of %d", moved.index, n)
+		}
+	}
 }

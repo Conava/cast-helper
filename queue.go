@@ -21,6 +21,7 @@ import (
 	"strconv"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 )
 
@@ -37,6 +38,7 @@ type mediaSession struct {
 
 	ctx    context.Context
 	cancel context.CancelFunc
+	told   atomic.Bool // to stop
 	done   chan struct{}
 	cmds   chan command
 	ready  chan *queueItem // an item finished preparing
@@ -220,16 +222,24 @@ func (m *mediaSession) status() map[string]any {
 func (m *mediaSession) position() (index int, at float64) {
 	m.mu.Lock()
 	defer m.mu.Unlock()
-	at = m.st.CurrentTime
+	return m.index, m.positionLocked()
+}
+
+func (m *mediaSession) positionLocked() float64 {
+	at := m.st.CurrentTime
 	if m.st.PlayerState == "PLAYING" && !m.st.at.IsZero() {
 		at += time.Since(m.st.at).Seconds() * max(m.st.Rate, 1)
 	}
-	return m.index, at
+	return at
 }
 
 func (m *mediaSession) sources() []queueSource {
 	m.mu.Lock()
 	defer m.mu.Unlock()
+	return m.sourcesLocked()
+}
+
+func (m *mediaSession) sourcesLocked() []queueSource {
 	s := make([]queueSource, len(m.items))
 	for i, it := range m.items {
 		s[i] = queueSource{Source: it.source, Artist: it.artist, Album: it.album, Art: it.art}
@@ -248,7 +258,7 @@ func (m *mediaSession) setPhase(p string) {
 }
 
 // Stop ends playback; run closes the media app on the device and cleans up.
-func (m *mediaSession) Stop() { m.cancel() }
+func (m *mediaSession) Stop() { m.told.Store(true); m.cancel() }
 
 func (m *mediaSession) Wait(d time.Duration) {
 	select {

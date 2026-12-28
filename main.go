@@ -131,32 +131,31 @@ type activeSession interface {
 }
 
 // pendingSession holds the slot while the device is looked up and the cast
-// before it still cleans up.
+// before it still cleans up. It is over once it has lost the slot.
 type pendingSession struct {
 	h      *helper
 	id     string
 	since  time.Time
-	create func(device) activeSession
-	begun  activeSession // what took the slot over from it
+	create func(device) activeSession // may run more than once, so it has no effects
+	moved  activeSession              // never runs: what a moved cast will look like
 }
 
 func (p *pendingSession) deviceID() string { return p.id }
 func (p *pendingSession) status() map[string]any {
-	return map[string]any{"device": p.id, "phase": "starting", "since": p.since.Unix()}
+	st := map[string]any{"device": p.id, "phase": "starting", "since": p.since.Unix()}
+	if p.moved != nil {
+		// Clients follow the queue and its index through a move.
+		st = p.moved.status()
+		if st["name"] == "" {
+			delete(st, "name") // not found yet
+		}
+	}
+	return st
 }
 func (p *pendingSession) run() (string, error) { return "", nil }
+func (p *pendingSession) Stop()                {}
 func (p *pendingSession) Wait(time.Duration)   {}
 func (p *pendingSession) SetVolume(float64)    {}
-func (p *pendingSession) Stop() {
-	p.h.mu.Lock()
-	begun := p.begun
-	p.h.mu.Unlock()
-	if begun != nil { // since the caller looked who has the slot
-		begun.Stop()
-		return
-	}
-	p.h.endSession(p, "", nil)
-}
 
 // runningCast is a cast from its start until everything it used is free again.
 // That can be after it left the slot, because stopping takes a while.
@@ -356,12 +355,7 @@ func (h *helper) handle(c command, from *client) {
 			m.control(c)
 		}
 	case "stop":
-		h.mu.Lock()
-		s := h.sess
-		h.mu.Unlock()
-		if s != nil {
-			s.Stop()
-		}
+		h.stop()
 	case "volume":
 		h.mu.Lock()
 		s := h.sess
@@ -586,8 +580,8 @@ func (h *helper) lookup(id string) (device, bool) {
 // Connecting to a Chromecast that is gone takes 5 seconds to fail.
 var stopWait = 6 * time.Second
 
-// toldToStop says whether a session is only still cleaning up.
-func toldToStop(s activeSession) bool {
+// ending says whether a session is over and only still cleans up.
+func ending(s activeSession) bool {
 	e, ok := s.(interface{ ending() bool })
 	return ok && e.ending()
 }
@@ -596,8 +590,19 @@ func (m *mediaSession) ending() bool   { return m.ctx.Err() != nil }
 func (s *session) ending() bool        { return s.ctx.Err() != nil }
 func (a *airplaySession) ending() bool { return a.ctx.Err() != nil }
 
+// toldToStop says whether Stop was called, unlike for one that ended by itself.
+func toldToStop(s activeSession) bool {
+	e, ok := s.(interface{ toldToStop() bool })
+	return ok && e.toldToStop()
+}
+
+func (m *mediaSession) toldToStop() bool   { return m.told.Load() }
+func (s *session) toldToStop() bool        { return s.told.Load() }
+func (a *airplaySession) toldToStop() bool { return a.told.Load() }
+
 // movable is a session that can go on elsewhere: again returns what creates
-// the same cast on another device, playback at the same item and time.
+// the same cast on another device, playback at the same item and time. Called
+// with the helper's mu held.
 type movable interface {
 	again() func(device) activeSession
 }
@@ -605,14 +610,12 @@ type movable interface {
 func (p *pendingSession) again() func(device) activeSession { return p.create }
 
 func (m *mediaSession) again() func(device) activeSession {
-	index, at := m.position()
-	m.mu.Lock()
-	opts := m.opts
+	m.mu.Lock() // once for all of it, or an edit could come in between
+	index, opts, srcs := m.index, m.opts, m.sourcesLocked()
 	if !m.st.at.IsZero() { // otherwise it still starts, maybe after another move
-		opts.StartAt = at
+		opts.StartAt = m.positionLocked()
 	}
 	m.mu.Unlock()
-	srcs := m.sources()
 	return func(d device) activeSession { return newMediaSession(m.h, d, srcs, index, opts) }
 }
 
@@ -620,9 +623,7 @@ func (s *session) again() func(device) activeSession {
 	s.mu.Lock()
 	opts := s.opts
 	s.mu.Unlock()
-	s.h.mu.Lock()
 	opts.RestoreToken = cmp.Or(s.h.restoreToken, opts.RestoreToken)
-	s.h.mu.Unlock()
 	return func(d device) activeSession { return s.h.mirror(d, opts, false) }
 }
 
@@ -649,7 +650,7 @@ func (h *helper) start(id string, from *client, create func(device) activeSessio
 	switch {
 	case h.quitting:
 		busy = errors.New("the helper is quitting")
-	case h.sess != nil && !toldToStop(h.sess):
+	case h.sess != nil && !ending(h.sess):
 		busy = fmt.Errorf("already casting to %s", h.sess.deviceID())
 	}
 	if busy != nil {
@@ -681,7 +682,7 @@ func (h *helper) begin(p *pendingSession, from *client) {
 	h.mu.Lock()
 	last := h.running
 	h.mu.Unlock()
-	if last != nil && found {
+	if last != nil {
 		select {
 		case <-last.over:
 		case <-tooLong:
@@ -689,11 +690,10 @@ func (h *helper) begin(p *pendingSession, from *client) {
 	}
 	h.mu.Lock()
 	switch last := h.running; {
-	case h.sess != p || h.quitting: // or stopped, or moved
+	case h.sess != p: // stopped or moved
 		h.mu.Unlock()
 		return
 	case !found:
-		h.sess = nil
 		h.mu.Unlock()
 		h.endSession(p, "deviceNotFound", fmt.Errorf("%s did not show up on the network", p.id))
 		return
@@ -705,15 +705,17 @@ func (h *helper) begin(p *pendingSession, from *client) {
 		return
 	}
 	s := p.create(d)
-	p.begun, h.sess, h.running = s, s, &runningCast{s, h.owner, make(chan struct{})}
+	h.sess, h.running = s, &runningCast{s, h.owner, make(chan struct{})}
 	h.mu.Unlock()
+	h.emitState()
 	code, err := s.run()
 	h.endSession(s, code, err)
 }
 
 func (h *helper) endSession(s activeSession, code string, err error) {
 	h.mu.Lock()
-	if h.sess == s {
+	shown := h.sess == s
+	if shown {
 		h.sess = nil
 	}
 	if h.running != nil && h.running.activeSession == s {
@@ -723,44 +725,59 @@ func (h *helper) endSession(s activeSession, code string, err error) {
 	// Also with the list closed: the device would keep its address for good.
 	h.mergeFoundLocked()
 	h.mu.Unlock()
-	if code != "" {
+	switch {
+	case code == "":
+	case shown && !toldToStop(s):
 		h.emitError(code, err)
+	default: // clients would take it for an error of the next cast
+		log.Printf("a cast that was stopped or replaced ended with %s: %v", code, err)
 	}
 	h.emitState()
 	h.checkIdle()
 }
 
+// stop ends what is casting, or what waits to.
+func (h *helper) stop() {
+	// Under the lock, so that a move can't replace the cast in between.
+	h.mu.Lock()
+	p, waiting := h.sess.(*pendingSession)
+	if waiting {
+		h.sess = nil
+	} else if h.sess != nil {
+		h.sess.Stop()
+	}
+	h.mu.Unlock()
+	if waiting {
+		h.endSession(p, "", nil)
+	}
+}
+
 // move ends what is casting and starts the same on another device.
 func (h *helper) move(id string, from *client) {
-	var s activeSession
-	var p *pendingSession
-	for p == nil {
-		h.mu.Lock()
-		s = h.sess
+	h.mu.Lock()
+	s := h.sess
+	m, ok := s.(movable)
+	if !ok || s.deviceID() == id || toldToStop(s) || h.quitting {
 		h.mu.Unlock()
-		m, ok := s.(movable)
-		if !ok || s.deviceID() == id {
-			return
-		}
-		create := m.again()
-		// The id says it even when no search has found the device yet.
-		if strings.HasPrefix(id, "dlna:") || strings.HasPrefix(id, "sonos:") {
-			if _, refused := create(device{ID: id, upnp: &upnpDevice{}}).(*refusedMirror); refused {
-				h.emitError("launchRefused", errNoMirror) // keep the running one
-				return
-			}
-		}
-		h.mu.Lock()
-		if toldToStop(s) {
-			h.mu.Unlock()
-			return
-		}
-		if h.sess == s { // otherwise a waiting cast has just begun, or this one is over
-			p = h.reserveLocked(id, create) // before the stop, so that no other start gets in between
-		}
-		h.mu.Unlock()
+		return
 	}
+	to := h.devices[id]
+	to.ID = id
+	// The id says it even when no search has found the device yet.
+	if to.upnp == nil && (strings.HasPrefix(id, "dlna:") || strings.HasPrefix(id, "sonos:")) {
+		to.upnp = &upnpDevice{}
+	}
+	create := m.again()
+	moved := create(to)
+	if _, refused := moved.(*refusedMirror); refused {
+		h.mu.Unlock()
+		h.emitError("launchRefused", errNoMirror) // keep the running one
+		return
+	}
+	p := h.reserveLocked(id, create)
+	p.moved = moved
 	s.Stop()
+	h.mu.Unlock()
 	h.emitState()
 	go h.begin(p, from)
 }
@@ -768,17 +785,16 @@ func (h *helper) move(id string, from *client) {
 func (h *helper) shutdown() {
 	h.mu.Lock()
 	h.quitting = true
-	s, last := h.sess, h.running
 	if h.stopDiscover != nil {
 		h.stopDiscover()
 		h.stopDiscover = nil
 	}
 	h.mu.Unlock()
-	if s != nil {
-		s.Stop()
-	}
+	h.stop()
+	h.mu.Lock()
+	last := h.running
+	h.mu.Unlock()
 	if last != nil {
-		last.Stop() // moved a moment ago, or stopped already
 		last.Wait(stopWait)
 	}
 }

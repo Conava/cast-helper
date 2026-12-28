@@ -793,3 +793,22 @@ func TestACastRightAfterAStopWaitsForIt(t *testing.T) {
 		t.Errorf("errors %v", errs)
 	}
 }
+
+func TestMovingAQueueThatLostItsDevice(t *testing.T) {
+	isolate(t)
+	set(t, &lostAfter, 0)
+	from, to := newFakeRenderer(t, "Study", false), newFakeRenderer(t, "Kitchen", true)
+	stopping, release := holdStop(t, from)
+	h, c, events := castClient(t, from.device())
+	h.setFound(t.Context(), "upnp", []device{to.device()}, nil)
+	h.handle(command{Cmd: "play", Device: "dlna:Study", Path: song(t, "a.mp3").Source}, c)
+	events.has(t, `"playerState":"PLAYING"`)
+	from.set(func() { from.onlyStop = true })
+	<-stopping // it noticed, and cleans up
+	h.handle(command{Cmd: "move", Device: "sonos:Kitchen"}, c)
+	release()
+	eventually(t, "the song goes on", func() bool { return to.playsAt(0) })
+	if codes := events.errors(); len(codes) > 0 {
+		t.Errorf("errors %v, though it goes on", codes)
+	}
+}

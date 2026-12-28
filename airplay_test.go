@@ -56,12 +56,17 @@ func fakeDoubletake(dir string) {
 					time.Sleep(5 * time.Millisecond)
 				}
 			}
+			if _, err := os.Stat(filepath.Join(dir, "device-gone")); err == nil {
+				fmt.Fprintln(c, `{"ok":true}`)
+				return
+			}
 			fmt.Fprintln(c, `{"ok":true,"streams":[{"device_ip":"127.0.0.1","state":"streaming"}]}`)
 		}()
 	}
 }
 
-func TestAnAirPlayCastRightAfterAStopWaitsForTheLastOne(t *testing.T) {
+// useFakeDoubletake returns the folder that controls it, and what it did.
+func useFakeDoubletake(t *testing.T) (dir string, did func() []string) {
 	isolate(t)
 	bin, dir := t.TempDir(), t.TempDir()
 	self, err := os.Executable()
@@ -77,10 +82,42 @@ func TestAnAirPlayCastRightAfterAStopWaitsForTheLastOne(t *testing.T) {
 	t.Setenv("XDG_RUNTIME_DIR", t.TempDir())
 	t.Setenv("XDG_DATA_HOME", t.TempDir())
 	t.Setenv("DOUBLETAKE_TEST_DIR", dir)
-	did := func() []string {
+	return dir, func() []string {
 		b, _ := os.ReadFile(filepath.Join(dir, "events"))
 		return strings.Fields(string(b))
 	}
+}
+
+func touch(t *testing.T, name string) {
+	t.Helper()
+	if err := os.WriteFile(name, nil, 0o600); err != nil {
+		t.Fatal(err)
+	}
+}
+
+// It isn't refused, and the error of the first one doesn't reach clients as
+// one of the second.
+func TestAnAirPlayCastWhileALostOneCleansUp(t *testing.T) {
+	dir, did := useFakeDoubletake(t)
+	h, c, events := castClient(t, device{ID: "tv", Host: "127.0.0.1", AirplayPort: 7000, Protocols: []string{"airplay"}})
+	start := command{Cmd: "start", Device: "tv", castOptions: castOptions{Audio: "local"}}
+	casting := func() bool { s := h.current(); return s != nil && s.status()["phase"] == "casting" }
+	h.handle(start, c)
+	eventually(t, "the first cast", casting)
+	first := h.current()
+	touch(t, filepath.Join(dir, "device-gone"))
+	eventually(t, "its cleanup", func() bool { return len(did()) == 2 })
+	h.handle(start, c)
+	os.Remove(filepath.Join(dir, "device-gone"))
+	touch(t, filepath.Join(dir, "let-go"))
+	eventually(t, "the second cast", func() bool { return h.current() != first && casting() })
+	if codes := events.errors(); len(codes) > 0 {
+		t.Errorf("errors %v", codes)
+	}
+}
+
+func TestAnAirPlayCastRightAfterAStopWaitsForTheLastOne(t *testing.T) {
+	dir, did := useFakeDoubletake(t)
 	h, c, events := castClient(t, device{ID: "tv", Host: "127.0.0.1", AirplayPort: 7000, Protocols: []string{"airplay"}})
 	start := command{Cmd: "start", Device: "tv", castOptions: castOptions{Audio: "local"}}
 	casting := func() bool { s := h.current(); return s != nil && s.status()["phase"] == "casting" }
@@ -94,9 +131,7 @@ func TestAnAirPlayCastRightAfterAStopWaitsForTheLastOne(t *testing.T) {
 	if early(func() bool { return len(did()) > 2 }) {
 		t.Error("the second cast began before the first one had ended")
 	}
-	if err := os.WriteFile(filepath.Join(dir, "let-go"), nil, 0o600); err != nil {
-		t.Fatal(err)
-	}
+	touch(t, filepath.Join(dir, "let-go"))
 	eventually(t, "the second cast", casting)
 	h.shutdown()
 	if got, want := did(), []string{"start", "disconnect", "exit", "start", "disconnect", "exit"}; !slices.Equal(got, want) {

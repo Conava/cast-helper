@@ -14,6 +14,7 @@ import (
 	"strconv"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 )
 
@@ -123,6 +124,7 @@ type session struct {
 
 	ctx    context.Context
 	cancel context.CancelFunc
+	told   atomic.Bool // to stop
 	done   chan struct{}
 
 	mu        sync.Mutex
@@ -165,7 +167,7 @@ func (s *session) setPhase(p string) {
 }
 
 // Stop ends the cast; run tells the TV and cleans up.
-func (s *session) Stop() { s.cancel() }
+func (s *session) Stop() { s.told.Store(true); s.cancel() }
 
 func (s *session) Wait(d time.Duration) {
 	select {
@@ -199,9 +201,9 @@ func (c cleanups) run() {
 // code for the plugin ("" when the user stopped it or the shared source went away).
 func (s *session) run() (code string, err error) {
 	defer close(s.done)
-	defer s.cancel() // also when the device ends the session
 	var undo cleanups
 	defer func() { undo.run() }()
+	defer s.cancel() // also when the device ends the session, and before the cleanup
 	stopped := func(c string, e error) (string, error) {
 		if s.ctx.Err() != nil {
 			return "", nil
