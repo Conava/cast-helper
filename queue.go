@@ -901,7 +901,12 @@ func (m *mediaSession) run() (code string, err error) {
 					if len(m.items) == 1 {
 						return stopped("loadFailed", err)
 					}
+					m.mu.Lock()
+					m.st, m.phase = playerStatus{PlayerState: "IDLE", at: time.Now()}, "casting" // nothing may follow the last item
+					m.mu.Unlock()
 					m.h.emitError("loadFailed", fmt.Errorf("%s: %w", title, err))
+					m.player.update(m)
+					m.h.emitState()
 					advance, failing = time.After(2*time.Second), true
 					continue
 				}

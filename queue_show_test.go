@@ -241,6 +241,27 @@ func TestTheStateOfAnItemThatIsPrepared(t *testing.T) {
 	}
 }
 
+// The next one starts, or none: clients don't wait for the item in vain.
+func TestTheStateOfAnItemThatDoesntLoad(t *testing.T) {
+	isolate(t)
+	tv := newFakeTV(t)
+	tv.fails = "b.mp4"
+	c := startCastOn(t, tv, queueOptions{}, 0, linkA, linkB)
+	c.playing(t)
+	c.control(command{Cmd: "next"})
+	c.waitError(t, "loadFailed")
+	c.wait(t, "end", func() bool {
+		st := c.status()
+		return st["playerState"] == "IDLE" && st["phase"] == "casting" && st["index"] == 1
+	})
+	c.wait(t, "event", func() bool {
+		c.events.mu.Lock()
+		defer c.events.mu.Unlock()
+		_, after, _ := strings.Cut(c.events.b.String(), `"loadFailed"`)
+		return strings.Contains(after, `"playerState":"IDLE"`)
+	})
+}
+
 func TestTheStateOfAFailedItemAfterAPhoto(t *testing.T) {
 	isolate(t)
 	c := startCast(t, queueOptions{}, 0, photoA, "/nonexistent/b.mp4")
