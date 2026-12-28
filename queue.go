@@ -1421,13 +1421,18 @@ func (m *mediaSession) prepareImage(ctx context.Context, it *queueItem) (string,
 		return "", "", err
 	}
 	it.files = append(it.files, out)
-	ctx, cancel := context.WithTimeout(ctx, photoTime) // some broken files never end
+	shrinking, cancel := context.WithTimeout(ctx, photoTime) // some broken files never end
 	defer cancel()
 	// videoflip applies the camera's orientation tag; the caps let videoscale
 	// pick the largest size within 4K that keeps the aspect ratio.
-	err = runGst(ctx, "filesrc name=src ! decodebin ! videoflip video-direction=auto ! videoconvert ! videoscale ! "+
+	err = runGst(shrinking, "filesrc name=src ! decodebin ! videoflip video-direction=auto ! videoconvert ! videoscale ! "+
 		"video/x-raw,width=[1,3840],height=[1,2160],pixel-aspect-ratio=1/1 ! jpegenc quality=90 snapshot=true ! filesink name=sink",
 		map[string]map[string]string{"src": {"location": file}, "sink": {"location": out}}, nil)
+	if err != nil && shrinking.Err() != nil && ctx.Err() == nil {
+		log.Printf("sending %s as it is: shrinking it takes too long", file)
+		os.Remove(out)
+		return file, ct, nil
+	}
 	if err != nil {
 		return "", "", err
 	}

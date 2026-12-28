@@ -447,7 +447,9 @@ func TestFilesThatAreNoSongs(t *testing.T) {
 	}
 }
 
-func TestAPhotoThatNeverEnds(t *testing.T) {
+// A photo that shrinks too slowly is still a photo. A cast that ends is no reason
+// to send it.
+func TestAPhotoThatIsNeverShrunk(t *testing.T) {
 	isolate(t)
 	if need("photos") != nil {
 		t.Skip("needs GStreamer for photos")
@@ -458,7 +460,20 @@ func TestAPhotoThatNeverEnds(t *testing.T) {
 	m := newMediaSession(newHelper(), device{}, asSources(file), 0, queueOptions{ShrinkPhotos: true})
 	ctx, cancel := context.WithTimeout(t.Context(), 30*time.Second)
 	defer cancel()
-	if _, _, err := m.prepareImage(ctx, m.items[0]); err == nil || ctx.Err() != nil {
-		t.Errorf("%v, after 30 s: %v", err, ctx.Err())
+	if sent, ct, err := m.prepareImage(ctx, m.items[0]); sent != file || ct != "image/png" || err != nil || len(cachedFiles()) > 0 {
+		t.Errorf("%s %s %v, files %v", sent, ct, err, cachedFiles())
+	}
+	stopped, stop := context.WithTimeout(t.Context(), 100*time.Millisecond)
+	defer stop()
+	set(t, &photoTime, time.Minute)
+	if sent, _, err := m.prepareImage(stopped, m.items[0]); err == nil {
+		t.Errorf("sent %s after the cast", sent)
+	}
+}
+
+// CD sound as it is has to stay below the limit for a live stream.
+func TestALiveStreamStaysBelowTheLimit(t *testing.T) {
+	if cd := 44100 * 2 * 2 * unknownWait.Seconds(); float64(liveBytes) < 1.2*cd {
+		t.Errorf("%d bytes, CD sound comes to %v", liveBytes, cd)
 	}
 }
