@@ -94,7 +94,7 @@ func TestDiscoveryLastsAsLongAsAnyLookup(t *testing.T) {
 		c := make(chan string, 1)
 		found[id] = c
 		go func() {
-			d, _ := h.lookup(id)
+			d, _ := h.lookup(id, anyDevice)
 			c <- d.ID
 		}()
 	}

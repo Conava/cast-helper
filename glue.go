@@ -103,28 +103,118 @@ func (h *helper) mergeFoundLocked() {
 	was := h.devices
 	h.devices = map[string]device{}
 	chromecasts := map[string]bool{}
+	airplays, renderers := map[string][]string{}, map[string]int{} // by address
 	for _, d := range h.found["mdns"] {
 		h.devices[d.ID] = d
 		chromecasts[d.Host] = chromecasts[d.Host] || d.has("chromecast")
+		if !d.has("chromecast") {
+			airplays[d.Host] = append(airplays[d.Host], d.ID)
+		}
 	}
 	for _, d := range h.found["upnp"] {
-		// A TV with both plays everything over Chromecast.
-		if d.Protocol == "sonos" || !chromecasts[d.Host] {
-			h.devices[d.ID] = d
+		if d.Protocol == "dlna" {
+			renderers[d.Host]++
 		}
+	}
+	for _, d := range h.found["upnp"] {
+		switch {
+		case d.Protocol == "sonos":
+		case chromecasts[d.Host]: // a TV with both plays everything over Chromecast
+			continue
+		default:
+			d = h.joinAirplayLocked(d, airplays[d.Host], renderers[d.Host] == 1)
+		}
+		h.devices[d.ID] = d
 	}
 	keep := func(s activeSession) {
 		id := s.deviceID()
-		if d, ok := was[id]; ok && h.devices[id].ID == "" {
-			h.devices[id] = d
+		old, ok := byID(was, id)
+		if !ok {
+			return
 		}
+		now, listed := byID(h.devices, id)
+		if !listed && old.twin != "" {
+			now, listed = byID(h.devices, old.twin)
+		}
+		if !listed {
+			h.devices[old.ID] = old
+			return
+		}
+		if _, waits := s.(*pendingSession); waits {
+			return
+		}
+		// The other half of a TV was found or lost during its cast.
+		delete(h.devices, now.ID)
+		if now.ID != id {
+			now.ID, now.twin = id, now.ID
+		}
+		_, apart := h.devices[old.twin]
+		if !apart && !now.has("chromecast") && !old.has("chromecast") && now.Host == old.Host {
+			if now.upnp == nil {
+				now.upnp = old.upnp
+			}
+			now.AirplayPort = cmp.Or(now.AirplayPort, old.AirplayPort)
+			now.twin = cmp.Or(now.twin, old.twin)
+			now.nameProtocols()
+		}
+		h.devices[id] = now
 	}
 	if h.sess != nil {
 		keep(h.sess)
 	}
 	if h.running != nil {
-		keep(h.running)
+		keep(h.running.activeSession)
 	}
+}
+
+// joinAirplayLocked makes one device of a DLNA renderer and the AirPlay entry
+// at its address: a TV without Chromecast. With several of a kind there, such as
+// on a bridge or a computer, nothing says which belong together. The TV keeps
+// its AirPlay id, also while only its renderer is found, as clients remember it.
+func (h *helper) joinAirplayLocked(d device, airplays []string, alone bool) device {
+	if alone && len(airplays) == 1 {
+		tv := h.devices[airplays[0]]
+		h.twins[tv.ID] = device{ID: d.ID, Name: tv.Name, Model: tv.Model}
+		tv.upnp, tv.twin = d.upnp, d.ID
+		tv.nameProtocols()
+		return tv
+	}
+	for id, twin := range h.twins {
+		if twin.ID != d.ID {
+			continue
+		}
+		if _, elsewhere := h.devices[id]; elsewhere || !alone || len(airplays) > 0 {
+			delete(h.twins, id)
+			continue
+		}
+		d.ID, d.twin, d.Name, d.Model = id, d.ID, twin.Name, twin.Model
+		return d
+	}
+	return d
+}
+
+// nameProtocols is for a device without Chromecast.
+func (d *device) nameProtocols() {
+	d.Protocols = nil
+	if d.AirplayPort != 0 {
+		d.Protocol, d.Protocols = "airplay", []string{"airplay"}
+	}
+	if d.upnp != nil {
+		d.Protocol, d.Protocols = "dlna", append(d.Protocols, "dlna")
+	}
+}
+
+// byID finds a device by its id, or by the one its other half has alone.
+func byID(devices map[string]device, id string) (device, bool) {
+	if d, ok := devices[id]; ok {
+		return d, true
+	}
+	for _, d := range devices {
+		if d.twin == id {
+			return d, true
+		}
+	}
+	return device{}, false
 }
 
 // tvsWithoutCast names the Android TVs on the network that advertise neither

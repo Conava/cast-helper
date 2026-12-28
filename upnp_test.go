@@ -1329,7 +1329,7 @@ func TestALookupDoesntWaitForTheNextRound(t *testing.T) {
 	h.setDiscovery(c, true)
 	defer h.setDiscovery(c, false)
 	eventually(t, "a search", func() bool { return rounds() == 1 })
-	if d, ok := h.lookup("dlna:Study"); !ok {
+	if d, ok := h.lookup("dlna:Study", anyDevice); !ok {
 		t.Errorf("got %v", d)
 	}
 }

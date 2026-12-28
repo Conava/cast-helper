@@ -580,6 +580,7 @@ func TestMovingAMirrorToARendererKeepsIt(t *testing.T) {
 					isolate(t)
 					t.Setenv("DBUS_SYSTEM_BUS_ADDRESS", "unix:path=/nonexistent")
 					h := newHelper()
+					h.lookupSteps = 3
 					waitForSearches(t, h)
 					events := &testEvents{}
 					h.clients[newClient(events, nil)] = true
@@ -596,7 +597,15 @@ func TestMovingAMirrorToARendererKeepsIt(t *testing.T) {
 						}
 						return
 					}
-					if h.current() != s || toldToStop(s) || !slices.Equal(events.errors(), []string{"launchRefused"}) {
+					refused := func() bool { return slices.Contains(events.errors(), "launchRefused") }
+					if listed {
+						if !refused() {
+							t.Error("not refused at once")
+						}
+					} else { // it could have AirPlay
+						eventually(t, "the refusal", refused)
+					}
+					if h.current() != s || toldToStop(s) || count(events.errors(), "launchRefused") != 1 {
 						t.Errorf("errors %v, stopped: %v", events.errors(), toldToStop(s))
 					}
 				})

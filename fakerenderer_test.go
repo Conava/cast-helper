@@ -363,3 +363,5 @@ func waitForSearches(t *testing.T, h *helper) {
 func foundAt(location string) []byte {
 	return fmt.Appendf(nil, "HTTP/1.1 200 OK\r\nST: x\r\nLOCATION: %s\r\n\r\n", location)
 }
+
+func anyDevice(device) bool { return true }
