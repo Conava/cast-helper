@@ -444,6 +444,20 @@ func TestAGroupOfManySpeakers(t *testing.T) {
 	}
 }
 
+func TestAGroupOfRoomsWithNamesInCyrillic(t *testing.T) {
+	rooms := []string{"Гостиная комната", "Большая кухня", "Детская комната", "Рабочий кабинет"}
+	var b strings.Builder
+	b.WriteString(`<ZoneGroups><ZoneGroup Coordinator="0">`)
+	for i, r := range rooms {
+		fmt.Fprintf(&b, `<ZoneGroupMember UUID="%d" ZoneName="%s"/>`, i, r)
+	}
+	b.WriteString(`</ZoneGroup></ZoneGroups>`)
+	g, err := parseGroup([]byte(b.String()), "1")
+	if want := strings.Join(rooms, " + "); err != nil || g.name != want {
+		t.Errorf("got %+v %v, want %q", g, err, want)
+	}
+}
+
 // A speaker can refuse to say its group, not answer, or be in none.
 func TestTheGroupOfASpeaker(t *testing.T) {
 	speaker := newFakeRenderer(t, "Kitchen", true)

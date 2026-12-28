@@ -7,6 +7,7 @@ import (
 	"strconv"
 	"strings"
 	"time"
+	"unicode/utf8"
 )
 
 // Sonos speakers are UPnP renderers with groups on top: the coordinator of a
@@ -101,7 +102,7 @@ func parseGroup(data []byte, id string) (*sonosGroup, error) {
 			case slices.Contains(names, name):
 			case m.UUID == z.Coordinator && !led:
 				names, led = slices.Insert(names, 0, name), true
-			case len(strings.Join(names, " + ")) <= maxUPnPName: // the rest is cut off anyway
+			case utf8.RuneCountInString(strings.Join(names, " + ")) <= maxUPnPName: // the rest is cut off anyway
 				names = append(names, name)
 			}
 		}
