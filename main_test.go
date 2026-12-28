@@ -665,6 +665,7 @@ func TestAnEditBeforeTheCastBeginsPlays(t *testing.T) {
 // A TV that only its DLNA half is known of may have AirPlay, so moving a mirror
 // there waits for the search. What the user does meanwhile counts more.
 func TestAMoveThatWaitsForAirPlayCanBeOvertaken(t *testing.T) {
+	t.Setenv("DBUS_SYSTEM_BUS_ADDRESS", "unix:path=/nonexistent") // a second search fails, which clients see
 	mirror := func(h *helper) activeSession { return newSession(h, device{ID: "tv"}, castOptions{}) }
 	pending := func(h *helper) activeSession {
 		return h.reserveLocked("tv", func(d device) activeSession { return h.mirror(d, castOptions{}) })
@@ -691,40 +692,43 @@ func TestAMoveThatWaitsForAirPlayCanBeOvertaken(t *testing.T) {
 		"by its end":                 {mirror, []command{{Cmd: "ended"}}, false, "", nil},
 		"by its end and a start":     {mirror, []command{{Cmd: "ended"}, start}, true, "b", nil},
 	} {
-		t.Run(name, func(t *testing.T) {
-			synctest.Test(t, func(t *testing.T) {
-				known := device{ID: "b", Protocols: []string{"chromecast"}}
-				set(t, &stopWait, time.Hour) // only the wait for the search is meant
-				h := helperWithAStuckCast(t, c.cast, known)
-				events := &testEvents{}
-				client := newClient(events, nil)
-				h.clients[client] = true
-				h.handle(move("dlna:x"), client)
-				synctest.Wait()
-				for _, then := range c.then {
-					if then.Cmd == "ended" { // by itself
-						h.mu.Lock()
-						h.sess = nil
-						h.mu.Unlock()
-						continue
-					}
-					h.handle(then, client)
+		for _, shown := range []bool{true, false} {
+			t.Run(fmt.Sprintf("%s, list shown: %v", name, shown), func(t *testing.T) {
+				synctest.Test(t, func(t *testing.T) {
+					known := device{ID: "b", Protocols: []string{"chromecast"}}
+					set(t, &stopWait, time.Hour) // only the wait for the search is meant
+					h := helperWithAStuckCast(t, c.cast, known)
+					h.listShown = shown
+					events := &testEvents{}
+					client := newClient(events, nil)
+					h.clients[client] = true
+					h.handle(move("dlna:x"), client)
 					synctest.Wait()
-				}
-				if c.found {
-					h.setFound(t.Context(), "mdns", []device{known, {ID: "airplay:x", Host: "10.0.0.5", AirplayPort: 7000, Protocol: "airplay", Protocols: []string{"airplay"}}}, nil)
-					h.setFound(t.Context(), "upnp", []device{{ID: "dlna:x", Host: "10.0.0.5", Protocol: "dlna", Protocols: []string{"dlna"}, upnp: &upnpDevice{}}}, nil)
-				}
-				time.Sleep(10 * time.Second)
-				got := ""
-				if s := h.current(); s != nil {
-					got = s.deviceID()
-				}
-				if got != c.want || !slices.Equal(events.errors(), c.codes) {
-					t.Errorf("casts to %q with the errors %v, want %q and %v", got, events.errors(), c.want, c.codes)
-				}
+					for _, then := range c.then {
+						if then.Cmd == "ended" { // by itself
+							h.mu.Lock()
+							h.sess = nil
+							h.mu.Unlock()
+							continue
+						}
+						h.handle(then, client)
+						synctest.Wait()
+					}
+					if c.found {
+						h.setFound(t.Context(), "mdns", []device{known, {ID: "airplay:x", Host: "10.0.0.5", AirplayPort: 7000, Protocol: "airplay", Protocols: []string{"airplay"}}}, nil)
+						h.setFound(t.Context(), "upnp", []device{{ID: "dlna:x", Host: "10.0.0.5", Protocol: "dlna", Protocols: []string{"dlna"}, upnp: &upnpDevice{}}}, nil)
+					}
+					time.Sleep(10 * time.Second)
+					got := ""
+					if s := h.current(); s != nil {
+						got = s.deviceID()
+					}
+					if got != c.want || !slices.Equal(events.errors(), c.codes) {
+						t.Errorf("casts to %q with the errors %v, want %q and %v", got, events.errors(), c.want, c.codes)
+					}
+				})
 			})
-		})
+		}
 	}
 }
 
