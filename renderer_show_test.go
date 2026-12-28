@@ -647,6 +647,20 @@ func TestRepeatingAnItemTheDeviceRefuses(t *testing.T) {
 	castTo(t, f, queueOptions{Repeat: "item"}, 0, song(t, "a.mp3"), song(t, "b.mp3")).playing(t, 1)
 }
 
+// LinkPlay devices do that, once.
+func TestASongThatStartsWhereTheLastSeekWent(t *testing.T) {
+	f := newFakeRenderer(t, "WiiM", false)
+	f.seekSticks = true
+	cast := castTo(t, f, queueOptions{}, 0, song(t, "a.mp3"), song(t, "b.mp3"))
+	cast.playing(t, 0)
+	cast.control(command{Cmd: "seek", Position: 60})
+	cast.at(t, 60)
+	cast.control(command{Cmd: "next"})
+	cast.playing(t, 1)
+	cast.wait(t, "start of the song", func(map[string]any) bool { return f.has(func() bool { return f.pos == 0 }) })
+	cast.at(t, 0)
+}
+
 func TestThePositionAfterASeek(t *testing.T) {
 	setFor(t, &settleTime, time.Second)
 	f := newFakeRenderer(t, "Study", false)

@@ -521,6 +521,8 @@ type rendererLoop struct {
 	noNext    bool      // it can't take a next item
 	noMedia   bool      // it can't say what it has without the position
 	settled   time.Time // from then on its position counts
+	checked   bool      // it is known to have begun where it should
+	sought    float64   // where the last seek went
 	seeks     int       // tries to move an item to its start
 
 	state   string    // what it said last, "" when stopped
@@ -793,7 +795,7 @@ func (l *rendererLoop) take(g *given, at float64) {
 	m.st = playerStatus{SessionID: m.requestID, PlayerState: "BUFFERING", CurrentTime: at, at: now}
 	m.loaded = g.item
 	m.mu.Unlock()
-	l.playing, l.next, l.started, l.confirmed, l.seeks = g, nil, false, false, 0
+	l.playing, l.next, l.started, l.confirmed, l.checked, l.seeks = g, nil, false, false, false, 0
 	l.start, l.settled = startup{began: now}, now.Add(settleTime)
 }
 
@@ -1230,6 +1232,15 @@ func (l *rendererLoop) follow(r report) {
 	m.phase = "casting"
 	m.mu.Unlock()
 
+	if r.hasAt && settled && !l.checked && !moving {
+		l.checked = true
+		// LinkPlay devices start a song where the last seek went.
+		astray := l.sought > 2*endSlack && math.Abs(r.at-expected-l.sought) < endSlack
+		l.sought = 0
+		if astray {
+			changed = l.seek(0) == nil || changed
+		}
+	}
 	if r.state == "PLAYING" {
 		switch {
 		case moving:
@@ -1336,7 +1347,7 @@ func (l *rendererLoop) seek(to float64) error {
 	m.startItem = nil
 	m.st.CurrentTime, m.st.at = to, time.Now()
 	m.mu.Unlock()
-	l.settled = time.Now().Add(settleTime)
+	l.settled, l.checked, l.sought = time.Now().Add(settleTime), true, to
 	return nil
 }
 
