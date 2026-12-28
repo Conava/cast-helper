@@ -60,8 +60,6 @@ var errNoMirror = errors.New("DLNA and Sonos devices only play files and links")
 // refusedMirror is a mirroring cast to a device that only plays files.
 type refusedMirror struct{ dev device }
 
-func newRefusedMirror(d device) *refusedMirror { return &refusedMirror{d} }
-
 func (r *refusedMirror) deviceID() string { return r.dev.ID }
 func (r *refusedMirror) status() map[string]any {
 	return map[string]any{"device": r.dev.ID, "phase": "starting"}

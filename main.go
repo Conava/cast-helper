@@ -662,7 +662,7 @@ func (h *helper) mirror(d device, opts castOptions) activeSession {
 	case d.has("airplay") && (opts.Protocol == "airplay" || !d.has("chromecast")):
 		return newAirplaySession(h, d, opts)
 	case d.upnp != nil:
-		return newRefusedMirror(d)
+		return &refusedMirror{d}
 	}
 	return newSession(h, d, opts)
 }
