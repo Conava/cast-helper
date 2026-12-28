@@ -486,17 +486,23 @@ func TestTheScreenStaysOnPastABadPhoto(t *testing.T) {
 
 func TestAPhotoWhoseOrderIsntAnsweredIsShown(t *testing.T) {
 	setFor(t, &orderTimeout, 100*time.Millisecond)
-	f := newFakeTVRenderer(t)
-	f.late["Play"] = never(t)
-	f.after = func(action string) {
-		if action == "Play" {
-			f.state = "STOPPED"
-		}
-	}
-	cast := castTo(t, f, queueOptions{}, 0, photo(t, "a.jpg"), photo(t, "b.jpg"))
-	cast.playing(t, 0)
-	if n := count(f.did(), "Play"); n != 1 {
-		t.Errorf("did %v", f.did())
+	for name, silent := range map[string][]string{"to play": {"Play"}, "both": {"SetAVTransportURI", "Play"}} {
+		t.Run(name, func(t *testing.T) {
+			f := newFakeTVRenderer(t)
+			for _, action := range silent {
+				f.late[action] = never(t)
+			}
+			f.after = func(action string) {
+				if action == "Play" {
+					f.state = "STOPPED"
+				}
+			}
+			cast := castTo(t, f, queueOptions{}, 0, photo(t, "a.jpg"), photo(t, "b.jpg"))
+			cast.playing(t, 0)
+			if n := count(f.did(), "Play"); n != 1 {
+				t.Errorf("did %v", f.did())
+			}
+		})
 	}
 }
 

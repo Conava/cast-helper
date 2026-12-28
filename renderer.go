@@ -853,7 +853,8 @@ func notNow(err error) bool {
 // repeats an order that got lost, was refused or not followed, or gives up.
 func (l *rendererLoop) starting(r report, whose address) {
 	m, s := l.m, &l.start
-	ours := whose == current || whose == unnamed && s.taken
+	s.taken = s.taken || whose == current && !l.loud // also when it didn't answer that
+	ours := s.taken && (whose == current || whose == unnamed)
 	if whose == earlier && r.state == "PLAYING" && s.err == nil && time.Since(s.last) > repeatTime {
 		ours, l.vague, l.noNext = true, true, true // the earlier one was stopped
 	}
