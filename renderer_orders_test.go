@@ -1,6 +1,7 @@
 package main
 
 import (
+	"fmt"
 	"io"
 	"net/http"
 	"net/http/httptest"
@@ -224,8 +225,65 @@ func TestAPauseThatIsRefusedRightAfterTheStart(t *testing.T) {
 			if n := count(f.did(), "Pause"); n != c.pauses || cast.status()["paused"] != (name == "at first") {
 				t.Errorf("%d tries, state %v", n, cast.status()["playerState"])
 			}
+			if e, want := cast.lastEvent(), fmt.Sprintf(`"paused":%v`, name == "at first"); !strings.Contains(e, want) {
+				t.Errorf("clients were told %s, want %s", e, want)
+			}
 		})
 	}
+}
+
+// It was paused on the device before the pause of a client got through.
+func TestAHeldSongThatIsPausedAlready(t *testing.T) {
+	f := newFakeRenderer(t, "TV", false)
+	f.after = func(action string) {
+		if action == "Play" {
+			f.state = "TRANSITIONING"
+		}
+	}
+	cast := castTo(t, f, queueOptions{}, 0, song(t, "a.mp3"))
+	cast.did(t, "Play", 1)
+	cast.control(command{Cmd: "pause"})
+	cast.paused(t)
+	f.set(func() { f.state = "PAUSED_PLAYBACK" })
+	cast.state(t, "PAUSED")
+	cast.wait(t, "end of the pause that waited", func(map[string]any) bool { return !cast.hold.Load() })
+	f.set(func() { f.state = "PLAYING" }) // by somebody there
+	cast.state(t, "PLAYING")
+	cast.polled(t, 3)
+	if n := count(f.did(), "Pause"); n > 0 {
+		t.Errorf("paused again: %v", f.did())
+	}
+}
+
+// Some name the state of the song before for a moment.
+func TestAHeldSongAfterAPausedOne(t *testing.T) {
+	setFor(t, &settleTime, 300*time.Millisecond)
+	f := newFakeRenderer(t, "TV", false)
+	f.hideURI = true
+	cast := castTo(t, f, queueOptions{}, 0, song(t, "a.mp3"), song(t, "b.mp3"))
+	cast.playing(t, 0)
+	cast.prepared(t, 1)
+	release := cast.holdBack(1)
+	cast.control(command{Cmd: "next"})
+	cast.converting(t)
+	cast.control(command{Cmd: "pause"})
+	cast.paused(t)
+	pauses, asked := count(f.did(), "Pause"), 0
+	f.set(func() {
+		f.after = func(action string) {
+			switch {
+			case action == "Play":
+				f.state = "PAUSED_PLAYBACK"
+			case action == "GetTransportInfo" && count(f.calls, "Play") == 2:
+				if asked++; asked == 2 {
+					f.state = "PLAYING"
+				}
+			}
+		}
+	})
+	release()
+	cast.did(t, "Pause", pauses+1)
+	cast.state(t, "PAUSED")
 }
 
 func TestAPauseWhileTheNextSongIsPrepared(t *testing.T) {

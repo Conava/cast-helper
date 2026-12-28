@@ -1240,6 +1240,9 @@ func (l *rendererLoop) follow(r report) {
 			changed = l.seek(0) == nil || changed
 		}
 	}
+	if r.state == "PAUSED" && settled {
+		m.hold.Store(false) // done, by whoever it was
+	}
 	if r.state == "PLAYING" {
 		switch {
 		case moving:
@@ -1249,6 +1252,9 @@ func (l *rendererLoop) follow(r report) {
 			l.pause(command{Cmd: "pause"})
 			if l.holds == 5 { // some refuse it right after the start
 				m.hold.Store(false)
+				m.mu.Lock()
+				m.paused = m.st.PlayerState == "PAUSED"
+				m.mu.Unlock()
 			}
 			changed = true
 		}
