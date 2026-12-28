@@ -571,7 +571,8 @@ func (m *mediaSession) runRenderer(undo *cleanups, stopped func(string, error) (
 	}
 	var level float64
 	var canVolume bool
-	if r.learn(m.ctx) { // else it is asked later
+	learned := r.learn(m.ctx)
+	if learned { // else it is asked later
 		level, canVolume = r.volume(m.ctx)
 	}
 	m.mu.Lock()
@@ -581,8 +582,12 @@ func (m *mediaSession) runRenderer(undo *cleanups, stopped func(string, error) (
 	m.mu.Unlock()
 
 	l := &rendererLoop{m: m, r: r, state: "unknown", lastHeard: time.Now()}
-	if info, err := r.transport(m.ctx, "GetTransportInfo"); err == nil {
+	info, err := r.transport(m.ctx, "GetTransportInfo")
+	switch {
+	case err == nil:
 		l.now(playerStates[info["CurrentTransportState"]])
+	case !learned && switchedOff(err): // four times in a row, 3 seconds each
+		return stopped("deviceLost", err)
 	}
 	undo.add(func() {
 		if !l.touched {

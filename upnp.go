@@ -19,6 +19,7 @@ import (
 	"strconv"
 	"strings"
 	"sync"
+	"syscall"
 	"time"
 	"unicode"
 	"unicode/utf8"
@@ -357,6 +358,13 @@ func refused(err error) bool {
 func stillBusy(err error) bool {
 	var op *net.OpError
 	return errors.Is(err, context.DeadlineExceeded) && !(errors.As(err, &op) && op.Op == "dial")
+}
+
+// switchedOff tells a device that nothing reaches from one that is slow, or whose
+// server is only just starting.
+func switchedOff(err error) bool {
+	var op *net.OpError
+	return errors.As(err, &op) && op.Op == "dial" && !errors.Is(err, syscall.ECONNREFUSED)
 }
 
 // xmlText escapes the text of an element. Quotes stay as they are, since some

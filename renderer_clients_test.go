@@ -1,9 +1,14 @@
 package main
 
 import (
+	"context"
 	"encoding/json"
 	"errors"
+	"net"
+	"net/http"
 	"strings"
+	"sync/atomic"
+	"syscall"
 	"testing"
 	"testing/synctest"
 	"time"
@@ -107,5 +112,36 @@ func TestADeviceThatNeverSaysWhereItIsStays(t *testing.T) {
 	case <-cast.ended:
 		t.Errorf("ended with %q, though it answers other questions", cast.code)
 	default:
+	}
+}
+
+type roundTrip func(*http.Request) (*http.Response, error)
+
+func (f roundTrip) RoundTrip(r *http.Request) (*http.Response, error) { return f(r) }
+
+func TestAStartOnADeviceThatIsGone(t *testing.T) {
+	for name, c := range map[string]struct {
+		err  error
+		most int32 // requests, which each take seconds
+	}{
+		"switched off":      {&net.OpError{Op: "dial", Err: syscall.EHOSTUNREACH}, 4},
+		"there and silent":  {context.DeadlineExceeded, 1 << 30},
+		"about to be ready": {&net.OpError{Op: "dial", Err: syscall.ECONNREFUSED}, 1 << 30},
+	} {
+		t.Run(name, func(t *testing.T) {
+			f := newFakeRenderer(t, "Study", false)
+			dev := f.device()
+			var asked atomic.Int32
+			setFor(t, &upnpClient, &http.Client{Transport: roundTrip(func(*http.Request) (*http.Response, error) {
+				asked.Add(1)
+				return nil, c.err
+			})})
+			isolate(t)
+			m := newMediaSession(newHelper(), dev, []queueSource{song(t, "a.mp3")}, 0, queueOptions{})
+			code, _ := m.run()
+			if n := asked.Load(); code != "deviceLost" || n > c.most || c.most > 4 && n <= 4 {
+				t.Errorf("ended with %q after %d requests", code, n)
+			}
+		})
 	}
 }
