@@ -622,9 +622,7 @@ func (p *pendingSession) again() func(device) activeSession { return p.create }
 func (m *mediaSession) again() func(device) activeSession {
 	m.mu.Lock() // once for all of it, or an edit could come in between
 	index, opts, srcs := m.index, m.opts, m.sourcesLocked()
-	if !m.st.at.IsZero() { // otherwise it still starts, maybe after another move
-		opts.StartAt = m.positionLocked()
-	}
+	opts.StartAt = m.positionLocked() // also of an item that still waits to be moved there
 	m.mu.Unlock()
 	return func(d device) activeSession { return newMediaSession(m.h, d, srcs, index, opts) }
 }

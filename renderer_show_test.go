@@ -291,6 +291,40 @@ func TestTheStartOffsetIsForOneItem(t *testing.T) {
 	})
 }
 
+func TestMovingAQueueTwiceBeforeItPlays(t *testing.T) {
+	for name, jump := range map[string]bool{"the same song": false, "after a jump": true} {
+		t.Run(name, func(t *testing.T) {
+			isolate(t)
+			from, over, to := newFakeRenderer(t, "Study", false), newFakeRenderer(t, "Hall", false), newFakeRenderer(t, "Kitchen", false)
+			over.after = func(action string) {
+				if action == "Play" {
+					over.state = "TRANSITIONING"
+				}
+			}
+			h, c, events := castClient(t, from.device())
+			h.setFound(t.Context(), "upnp", []device{over.device(), to.device()}, nil)
+			h.handle(command{Cmd: "queue", Device: "dlna:Study", Items: []commandItem{{Path: song(t, "a.mp3").Source}, {Path: song(t, "b.mp3").Source}}}, c)
+			eventually(t, "the song plays", func() bool { return from.playsAt(0) })
+			from.set(func() { from.pos = 50 })
+			eventually(t, "its position", func() bool { return h.current().status()["position"] == 50.0 })
+			h.handle(command{Cmd: "move", Device: "dlna:Hall"}, c)
+			eventually(t, "the first move", func() bool { return count(over.did(), "Play") == 1 })
+			if jump {
+				h.handle(command{Cmd: "next"}, c)
+				eventually(t, "the next song", func() bool { return count(over.did(), "Play") == 2 })
+			}
+			h.handle(command{Cmd: "move", Device: "dlna:Kitchen"}, c)
+			eventually(t, "the second move", func() bool { return to.playsAt(map[bool]float64{false: 50, true: 0}[jump]) })
+			if i := h.current().status()["index"]; i != map[bool]int{false: 0, true: 1}[jump] || jump && count(to.did(), "Seek") > 0 {
+				t.Errorf("item %v, device did %v", i, to.did())
+			}
+			if n := count(over.did(), "Seek"); n > 0 || len(events.errors()) > 0 {
+				t.Errorf("errors %v, did %v", events.errors(), over.did())
+			}
+		})
+	}
+}
+
 func TestASeekBeforeTheSongPlaysIsWhereItStarts(t *testing.T) {
 	f := newFakeRenderer(t, "Study", false)
 	cast := castTo(t, f, queueOptions{}, 0, song(t, "a.mp3"), song(t, "b.mp3"))

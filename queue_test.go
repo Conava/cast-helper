@@ -183,6 +183,7 @@ type fakeTV struct {
 	loads    []string // file names of what was loaded
 	starts   []float64
 	fails    string // the file name that doesn't load
+	silent   bool   // doesn't say what becomes of a load
 	send     func(status map[string]any)
 }
 
@@ -290,8 +291,11 @@ func (f *fakeTV) serve(c net.Conn) {
 					status["mediaSessionId"] = media
 					c.Write(castFrame(app, nsMedia, map[string]any{"type": "MEDIA_STATUS", "requestId": 0, "status": []any{status}}))
 				}
-				fails := f.fails == name
+				fails, silent := f.fails == name, f.silent
 				f.mu.Unlock()
+				if silent {
+					continue
+				}
 				if fails {
 					c.Write(castFrame(app, nsMedia, map[string]any{"type": "LOAD_FAILED", "requestId": req.RequestID}))
 					continue

@@ -51,6 +51,29 @@ func TestAStartOffsetIsForOneItemOfTheQueue(t *testing.T) {
 	}
 }
 
+func TestMovingAgainBeforeTheReceiverSaysItPlays(t *testing.T) {
+	isolate(t)
+	tv := newFakeTV(t)
+	tv.silent = true
+	c := startCastOn(t, tv, queueOptions{StartAt: 50}, 0, linkA, linkB)
+	goesOnAt := func() (int, float64) {
+		m := c.again()(device{ID: "tv2"}).(*mediaSession)
+		return m.position()
+	}
+	if i, at := goesOnAt(); i != 0 || at != 50 {
+		t.Errorf("while it connects: item %d at %v", i, at)
+	}
+	c.waitLoads(t, 1)
+	if i, at := goesOnAt(); i != 0 || at != 50 {
+		t.Errorf("while it loads: item %d at %v", i, at)
+	}
+	c.control(command{Cmd: "next"})
+	c.waitLoads(t, 2)
+	if i, at := goesOnAt(); i != 1 || at != 0 {
+		t.Errorf("after a jump: item %d at %v", i, at)
+	}
+}
+
 // Moving the cast then would go on with the new item at the time of the old.
 func TestThePositionWhileTheNextItemIsPrepared(t *testing.T) {
 	isolate(t)

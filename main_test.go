@@ -407,7 +407,7 @@ func TestAMovedCastThatWaitsShowsItsQueue(t *testing.T) {
 
 func TestMovingAgainBeforeItPlaysKeepsThePosition(t *testing.T) {
 	m := newMediaSession(newHelper(), device{ID: "tv"}, asSources(linkA), 0, queueOptions{})
-	m.st = playerStatus{PlayerState: "PAUSED", CurrentTime: 50, at: time.Now()}
+	m.st, m.loaded = playerStatus{PlayerState: "PAUSED", CurrentTime: 50, at: time.Now()}, m.items[0]
 	next := m.again()(device{ID: "tv2"}).(*mediaSession)
 	last := next.again()(device{ID: "tv3"}).(*mediaSession)
 	if next.opts.StartAt != 50 || last.opts.StartAt != 50 {
