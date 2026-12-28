@@ -251,13 +251,15 @@ func (s *session) startMpris() func() {
 	return func() { conn.Close() }
 }
 
-// startMpris shows file playback with real controls.
+// startMpris shows file playback with real controls. They are for what is cast at
+// that time as well.
 func (m *mediaSession) startMpris() func() {
 	conn, err := dbus.ConnectSessionBus()
 	if err != nil {
 		log.Printf("mpris: %v", err)
 		return func() {}
 	}
+	send := func(cmd string, position float64) { m.h.handle(command{Cmd: cmd, Position: position}, nil) }
 	c := playerControls{
 		stop: m.h.stop,
 		playPause: func() {
@@ -265,9 +267,9 @@ func (m *mediaSession) startMpris() func() {
 			paused := m.paused || m.st.PlayerState == "PAUSED"
 			m.mu.Unlock()
 			if paused {
-				m.control(command{Cmd: "resume"})
+				send("resume", 0)
 			} else {
-				m.control(command{Cmd: "pause"})
+				send("pause", 0)
 			}
 		},
 		// MPRIS has SetPosition ignore anything outside the track.
@@ -276,7 +278,7 @@ func (m *mediaSession) startMpris() func() {
 			length := m.st.Duration
 			m.mu.Unlock()
 			if s >= 0 && s <= length {
-				m.control(command{Cmd: "seek", Position: s})
+				send("seek", s)
 			}
 		},
 		// Past the end it acts like Next, as MPRIS asks.
@@ -288,13 +290,13 @@ func (m *mediaSession) startMpris() func() {
 				return
 			}
 			if _, at := m.position(); at+s > length {
-				m.control(command{Cmd: "next"})
+				send("next", 0)
 			} else {
-				m.control(command{Cmd: "seek", Position: max(at+s, 0)})
+				send("seek", max(at+s, 0))
 			}
 		},
-		next:     func() { m.control(command{Cmd: "next"}) },
-		previous: func() { m.control(command{Cmd: "previous"}) },
+		next:     func() { send("next", 0) },
+		previous: func() { send("previous", 0) },
 	}
 	m.mu.Lock()
 	title, several := m.items[m.index].title, len(m.items) > 1

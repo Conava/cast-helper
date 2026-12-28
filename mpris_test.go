@@ -2,6 +2,7 @@ package main
 
 import (
 	"bufio"
+	"fmt"
 	"maps"
 	"os/exec"
 	"slices"
@@ -306,5 +307,35 @@ func TestMprisStopEndsWhatIsCastNow(t *testing.T) {
 				t.Error("the cast goes on")
 			}
 		})
+	}
+}
+
+// The buttons are for what is cast now, too.
+func TestMprisButtonsReachAMovedCast(t *testing.T) {
+	_, player := privateBus(t)
+	h := newHelper()
+	m := newMediaSession(h, device{ID: "tv"}, asSources(linkA, linkB), 0, queueOptions{})
+	m.st = playerStatus{PlayerState: "PAUSED", Duration: 100}
+	p := &pendingSession{id: "tv2"}
+	h.sess = p
+	t.Cleanup(m.startMpris())
+	invoke(t, player, "Next")
+	invoke(t, player, "Previous")
+	invoke(t, player, "PlayPause")
+	m.mu.Lock()
+	m.st.PlayerState = "PLAYING"
+	m.mu.Unlock()
+	invoke(t, player, "PlayPause")
+	invoke(t, player, "Seek", int64(5e6))
+	invoke(t, player, "Seek", int64(500e6))
+	invoke(t, player, "SetPosition", dbus.ObjectPath("/org/mpris/MediaPlayer2/cast/item"), int64(7e6))
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	var got string
+	for _, c := range p.early {
+		got += fmt.Sprintf("%s %v ", c.Cmd, c.Position)
+	}
+	if want := "next 0 previous 0 resume 0 pause 0 seek 5 next 0 seek 7 "; got != want {
+		t.Errorf("got %q, want %q", got, want)
 	}
 }
