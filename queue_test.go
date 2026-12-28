@@ -180,6 +180,7 @@ type fakeTV struct {
 	delay    time.Duration // how long a LAUNCH takes
 	launches []string
 	stops    []string // session ids of the apps told to stop
+	silenced int      // how often the media was stopped, not the app
 	loads    []string // file names of what was loaded
 	starts   []float64
 	fails    string // the file name that doesn't load
@@ -260,6 +261,14 @@ func (f *fakeTV) serve(c net.Conn) {
 		json.Unmarshal(m.payload, &req)
 		switch req.Type {
 		case "STOP":
+			if m.ns == nsMedia {
+				f.mu.Lock()
+				f.silenced++
+				f.mu.Unlock()
+				c.Write(castFrame(app, nsMedia, map[string]any{"type": "MEDIA_STATUS", "requestId": req.RequestID, "status": []any{map[string]any{
+					"mediaSessionId": media, "playerState": "IDLE", "idleReason": "CANCELLED"}}}))
+				continue
+			}
 			f.mu.Lock()
 			f.stops = append(f.stops, req.SessionID)
 			f.mu.Unlock()

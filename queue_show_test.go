@@ -171,6 +171,42 @@ func TestTheFileOfWhatPlaysStays(t *testing.T) {
 	c.wait(t, "cleanup", func() bool { _, err := os.Stat(file); return err != nil })
 }
 
+func TestAFailedItemSilencesTheOneBefore(t *testing.T) {
+	isolate(t)
+	silenced := func(c *testCast) int { c.tv.mu.Lock(); defer c.tv.mu.Unlock(); return c.tv.silenced }
+	c := startCast(t, queueOptions{}, 0, linkA, "/nonexistent/b.mp4", linkB, "/nonexistent/d.mp4")
+	c.playing(t)
+	c.wait(t, "failed item", func() bool { return c.status()["queue"].([]map[string]any)[1]["status"] == "failed" })
+	c.control(command{Cmd: "next"})
+	c.waitError(t, "unsupportedFile")
+	if st := c.status()["playerState"]; st != "IDLE" {
+		t.Errorf("state %v", st)
+	}
+	if loads := c.waitLoads(t, 2); loads[1] != "b.mp4" {
+		t.Errorf("loaded %v", loads)
+	}
+	c.playing(t)
+	if n := silenced(c); n != 1 {
+		t.Errorf("stopped the old item %d times", n)
+	}
+	// Nothing follows this one, and the cast stays.
+	c.wait(t, "failed item", func() bool { return c.status()["queue"].([]map[string]any)[3]["status"] == "failed" })
+	c.control(command{Cmd: "next"})
+	c.wait(t, "silence", func() bool { return silenced(c) == 2 && c.status()["playerState"] == "IDLE" })
+	c.control(command{Cmd: "jump", Index: 0})
+	c.waitLoads(t, 3)
+	c.playing(t)
+
+	// A photo doesn't disturb, and the screen would go dark.
+	c = startCast(t, queueOptions{}, 0, photoA, "/nonexistent/b.mp4", linkB)
+	c.playing(t)
+	c.control(command{Cmd: "next"})
+	c.waitLoads(t, 2)
+	if n := silenced(c); n != 0 {
+		t.Error("a photo was stopped")
+	}
+}
+
 func TestTheStateOfAnItemThatIsPrepared(t *testing.T) {
 	isolate(t)
 	c := startCast(t, queueOptions{}, 0, linkA, linkB)

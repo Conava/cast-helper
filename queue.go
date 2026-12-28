@@ -440,6 +440,23 @@ func (m *mediaSession) sendEarly() {
 	}
 }
 
+// silence stops the video or song that plays on when an item that can't be played
+// is shown. Without its session, the answer isn't taken for a stop on the device.
+func (m *mediaSession) silence() {
+	m.mu.Lock()
+	c, tr, sid := m.cast, m.transport, m.st.SessionID
+	plays := m.loaded != nil && !m.loaded.photo() && sid != 0 && m.st.PlayerState != "IDLE"
+	if plays {
+		m.st = playerStatus{PlayerState: "IDLE", at: time.Now()}
+	}
+	m.requestID++
+	id := m.requestID
+	m.mu.Unlock()
+	if plays {
+		c.send(tr, nsMedia, map[string]any{"type": "STOP", "mediaSessionId": sid, "requestId": id})
+	}
+}
+
 func (m *mediaSession) run() (code string, err error) {
 	defer close(m.done)
 	var undo cleanups
@@ -618,6 +635,7 @@ func (m *mediaSession) run() (code string, err error) {
 				failCode, failErr = it.code, it.err
 				return
 			}
+			m.silence()
 			m.setPhase("casting") // nothing may follow the last item
 			m.h.emitError(it.code, it.err)
 			if len(m.items) > 1 {
