@@ -562,3 +562,98 @@ func TestAMoveDuringEditsKeepsIndexAndQueueTogether(t *testing.T) {
 		}
 	}
 }
+
+// A client can send a queue and edit it before it plays, or during a move.
+func TestCommandsForACastThatWaitsReachIt(t *testing.T) {
+	seek := func(to float64) command { return command{Cmd: "seek", Position: to} }
+	edit := command{Cmd: "edit", Items: []commandItem{{URL: linkA}}}
+	next := command{Cmd: "next"}
+	many := []command{}
+	for i := range 2 * maxEarly {
+		many = append(many, seek(float64(i)))
+	}
+	replace := []command{{Cmd: "stop"}, {Cmd: "queue", Device: "a", Items: []commandItem{{URL: linkB}}}}
+	move := func(to string) command { return command{Cmd: "move", Device: to} }
+	for name, c := range map[string]struct{ sent, want []command }{
+		"in their order":                           {append(replace, seek(1), edit, next, seek(2), next), []command{seek(1), edit, next, seek(2), next}},
+		"not without end":                          {append(replace, many...), many[:maxEarly]},
+		"after a move":                             {[]command{move("a"), edit, next}, []command{edit, next}},
+		"also after a second move":                 {[]command{move("a"), edit, move("b"), next}, []command{edit, next}},
+		"also those the moved one had no time for": {[]command{edit, next, move("a"), seek(1)}, []command{edit, next, seek(1)}},
+		"but not after a stop":                     {append(slices.Clone(append(replace, edit)), append(replace, next)...), []command{next}},
+	} {
+		t.Run(name, func(t *testing.T) {
+			synctest.Test(t, func(t *testing.T) {
+				queue := func(h *helper) activeSession {
+					return newMediaSession(h, device{ID: "tv"}, asSources(linkA, linkB), 0, queueOptions{})
+				}
+				// These speak nothing, so their casts end before they read a command.
+				h := helperWithAStuckCast(t, queue, device{ID: "a"}, device{ID: "b"})
+				stuck := h.current()
+				for _, c := range c.sent {
+					h.handle(c, &client{w: io.Discard})
+				}
+				var begun *mediaSession
+				synctest.Wait() // it has its device, and waits for the stuck cast
+				h.mu.Lock()
+				waiting := h.sess.(*pendingSession)
+				create := waiting.create
+				waiting.create = func(d device) activeSession { begun = create(d).(*mediaSession); return begun }
+				h.mu.Unlock()
+				h.endSession(stuck, "", nil)
+				synctest.Wait()
+				got := begun.unread()
+				if len(got) != len(c.want) {
+					t.Fatalf("got %v, want %v", got, c.want)
+				}
+				for i, want := range c.want {
+					if got[i].Cmd != want.Cmd || got[i].Position != want.Position || len(got[i].sources) != len(want.Items) {
+						t.Errorf("command %d: %v, want %v", i, got[i], want)
+					}
+				}
+			})
+		})
+	}
+}
+
+// A renderer merges the commands that wait for it.
+func TestCommandsLeftByARenderer(t *testing.T) {
+	m := newMediaSession(newHelper(), device{upnp: &upnpDevice{}}, asSources(linkA), 0, queueOptions{})
+	names := func(cmds []command) (names []string) {
+		for _, c := range cmds {
+			names = append(names, c.Cmd)
+		}
+		return names
+	}
+	m.expect([]command{{Cmd: "next"}, {Cmd: "pause"}, {Cmd: "next"}})
+	if got := names(m.unread()); !slices.Equal(got, []string{"next", "next"}) {
+		t.Errorf("left %v", got)
+	}
+	m.orders.miss(command{Cmd: "seek"}) // the device didn't answer
+	m.expect([]command{{Cmd: "pause"}})
+	if got := names(m.unread()); !slices.Equal(got, []string{"seek", "pause"}) {
+		t.Errorf("left %v", got)
+	}
+	m.expect([]command{{Cmd: "previous"}, {Cmd: "previous"}, {Cmd: "next"}, {Cmd: "repeat"}})
+	if got := names(m.unread()); !slices.Equal(got, []string{"previous", "repeat"}) {
+		t.Errorf("left %v", got)
+	}
+}
+
+func TestAnEditBeforeTheCastBeginsPlays(t *testing.T) {
+	isolate(t)
+	tv := newFakeTV(t)
+	h, c, events := castClient(t, device{ID: "tv", Host: "127.0.0.1", Port: tv.port, Protocols: []string{"chromecast"}})
+	h.handle(command{Cmd: "play", Device: "tv", URL: linkA}, c)
+	events.has(t, `"playerState":"PLAYING"`)
+	first := h.current().(*mediaSession)
+	first.prep.Add(1) // its cleanup waits for a conversion
+	h.handle(command{Cmd: "stop"}, c)
+	h.handle(command{Cmd: "play", Device: "tv", URL: linkA}, c)
+	h.handle(command{Cmd: "edit", Items: []commandItem{{URL: linkB}}}, c)
+	first.prep.Done()
+	eventually(t, "the edited queue plays", func() bool {
+		_, loads := tv.log()
+		return loads[len(loads)-1] == "b.mp4"
+	})
+}

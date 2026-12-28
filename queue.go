@@ -324,6 +324,41 @@ func (m *mediaSession) control(c command) {
 	}
 }
 
+// expect takes the commands that came before the session, which doesn't run
+// yet. They all have to fit, as nothing reads them until it does.
+func (m *mediaSession) expect(early []command) {
+	m.cmds = make(chan command, cap(m.cmds)+len(early))
+	for _, c := range early {
+		m.control(c)
+	}
+}
+
+// unread takes the commands that a stopped session has left.
+func (m *mediaSession) unread() (left []command) {
+	m.orders.again()
+	for {
+		select {
+		case c := <-m.cmds:
+			left = append(left, c)
+			continue
+		default:
+		}
+		c, ok := m.orders.take()
+		if !ok {
+			return left
+		}
+		if c.Cmd != "step" {
+			left = append(left, c)
+			continue
+		}
+		c.Cmd = "next"
+		if c.Index < 0 {
+			c.Cmd, c.Index = "previous", -c.Index
+		}
+		left = append(left, slices.Repeat([]command{c}, c.Index)...)
+	}
+}
+
 // send issues a media command for the loaded media.
 func (m *mediaSession) send(typ string, extra map[string]any) {
 	m.mu.Lock()

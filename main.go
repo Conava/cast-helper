@@ -140,6 +140,19 @@ type pendingSession struct {
 	since  time.Time
 	create func(device) activeSession // may run more than once, so it has no effects
 	moved  activeSession              // never runs: what a moved cast will look like
+	early  []command                  // for the queue, once it runs
+}
+
+// maxEarly bounds the commands a waiting cast keeps, more than anyone sends in
+// a few seconds.
+const maxEarly = 100
+
+func (p *pendingSession) keepLocked(c command) {
+	if len(p.early) == maxEarly {
+		log.Printf("dropped %s: too many commands before the cast began", c.Cmd)
+		return
+	}
+	p.early = append(p.early, c)
 }
 
 func (p *pendingSession) deviceID() string { return p.id }
@@ -351,6 +364,9 @@ func (h *helper) handle(c command, from *client) {
 		}
 		h.mu.Lock()
 		m, _ := h.sess.(*mediaSession)
+		if p, waits := h.sess.(*pendingSession); waits {
+			p.keepLocked(c)
+		}
 		h.mu.Unlock()
 		if m != nil {
 			m.control(c)
@@ -715,6 +731,9 @@ func (h *helper) begin(p *pendingSession, from *client) {
 		return
 	}
 	s := p.create(d)
+	if m, ok := s.(*mediaSession); ok {
+		m.expect(p.early)
+	}
 	h.sess, h.running = s, &runningCast{s, h.owner, make(chan struct{})}
 	h.mu.Unlock()
 	h.emitState()
@@ -795,6 +814,12 @@ func (h *helper) move(id string, from *client) {
 	p := h.reserveLocked(id, create)
 	p.moved = moved
 	s.Stop()
+	switch s := s.(type) { // what it didn't get to
+	case *pendingSession:
+		p.early = s.early
+	case *mediaSession:
+		p.early = s.unread()
+	}
 	h.mu.Unlock()
 	h.emitState()
 	go h.begin(p, from)
