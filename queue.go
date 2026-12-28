@@ -89,6 +89,7 @@ type queueOptions struct {
 	ConvertVideos bool    // convert to formats the device plays: video above 4K or in other codecs, HEIC
 	Port          int     // file server port
 	StartAt       float64 // position in the first item, for a moved cast
+	Paused        bool    // it doesn't play until it is resumed, for a moved cast
 }
 
 // queueSource is one item as a client sends it. The metadata is optional; a
@@ -187,6 +188,11 @@ func newMediaSession(h *helper, d device, sources []queueSource, index int, opts
 		m.opts.Repeat = "show"
 	}
 	m.showLeft, m.itemLeft = m.opts.Times, m.opts.Times
+	if m.paused = opts.Paused; m.paused && d.upnp != nil {
+		m.hold.Store(true)
+	} else if m.paused {
+		m.early = []request{{m.items[m.index], "PAUSE", nil}}
+	}
 	return m
 }
 
@@ -400,19 +406,21 @@ func (m *mediaSession) did() {
 	}
 }
 
+// staysPaused says whether the cast is paused after a move. A skip while it is
+// paused plays the next video or song once that is there. Called with mu held.
+func (m *mediaSession) staysPaused() bool {
+	cur := m.items[m.index]
+	return m.paused && (cur == m.loaded || cur.photo() || m.hold.Load() || m.holds(cur, "PAUSE"))
+}
+
 // unread takes the commands that a stopped session has left, first those for the
 // item that it hadn't loaded, then the one it was at.
 func (m *mediaSession) unread() (left []command) {
 	m.mu.Lock()
 	cur := m.items[m.index]
-	if m.hold.Load() {
-		left = append(left, command{Cmd: "pause"})
-	}
 	for _, r := range m.early {
 		switch {
 		case r.it != cur:
-		case r.typ == "PAUSE" && m.paused: // or the slideshow was started again since
-			left = append(left, command{Cmd: "pause"})
 		case r.typ == "SEEK":
 			left = append(left, command{Cmd: "seek", Position: r.extra["currentTime"].(float64)})
 		case r.typ == "EDIT_TRACKS_INFO":
@@ -623,8 +631,8 @@ func (m *mediaSession) run() (code string, err error) {
 	}
 	playYouTube := func() error {
 		m.mu.Lock()
-		m.subsOn, m.paused = false, false
 		m.video = m.items[m.index]
+		m.subsOn, m.paused = false, m.paused && m.holds(m.video, "PAUSE") // the app itself can only start playing
 		m.loaded = m.video
 		yt, _ := parseYouTube(m.video.source)
 		yt.start = max(yt.start, int(m.startOf(m.video)))
@@ -1153,9 +1161,10 @@ func (m *mediaSession) load(it *queueItem) {
 	if !it.photo() && !m.holds(it, "PAUSE") {
 		m.paused = false // a video or song plays as soon as it is loaded
 	}
-	c, tr, media := m.cast, m.transport, it.media
+	c, tr, req := m.cast, m.transport, loadRequest(it.media, id, start)
+	req["autoplay"] = it.photo() || !m.holds(it, "PAUSE")
 	m.mu.Unlock()
-	c.send(tr, nsMedia, loadRequest(media, id, start))
+	c.send(tr, nsMedia, req)
 }
 
 func requestIDOf(p []byte) int64 {

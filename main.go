@@ -665,6 +665,7 @@ func (m *mediaSession) again() func(device) activeSession {
 	m.mu.Lock() // once for all of it, or an edit could come in between
 	index, opts, srcs := m.index, m.opts, m.sourcesLocked()
 	opts.StartAt = m.positionLocked() // also of an item that still waits to be moved there
+	opts.Paused = m.staysPaused()
 	if m.seeking != 0 && m.items[index] == m.loaded {
 		opts.StartAt = m.seekTo
 	}

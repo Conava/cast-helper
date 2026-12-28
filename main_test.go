@@ -896,7 +896,6 @@ func TestAMoveTakesWhatIsHeldForAnItem(t *testing.T) {
 		do     func(m *mediaSession)
 		want   []command
 	}{
-		"a pause":       {linkA, func(m *mediaSession) { m.paused = true; m.send("PAUSE", nil) }, []command{{Cmd: "pause"}}},
 		"a seek":        {linkA, func(m *mediaSession) { m.send("SEEK", seek) }, []command{{Cmd: "seek", Position: 30}}},
 		"subtitles off": {linkA, func(m *mediaSession) { m.send("EDIT_TRACKS_INFO", map[string]any{"activeTrackIds": []int{}}) }, []command{{Cmd: "subtitles"}}},
 		"subtitles on":  {linkA, func(m *mediaSession) { m.send("EDIT_TRACKS_INFO", map[string]any{"activeTrackIds": []int{1}}) }, []command{{Cmd: "subtitles", On: true}}},
@@ -908,10 +907,9 @@ func TestAMoveTakesWhatIsHeldForAnItem(t *testing.T) {
 			m.orders.miss(command{Cmd: "pause"})
 			m.control(command{Cmd: "edit", Index: 7})
 		}, []command{{Cmd: "pause"}, {Cmd: "edit"}}},
-		"subtitles that are off":          {linkA, func(m *mediaSession) { m.loaded = m.items[0]; m.items[0].media.subURL = linkB }, []command{{Cmd: "subtitles"}}},
-		"none that are on":                {linkA, func(m *mediaSession) { m.loaded, m.subsOn = m.items[0], true; m.items[0].media.subURL = linkB }, nil},
-		"none for another item":           {linkA, func(m *mediaSession) { m.send("SEEK", seek); m.index = 1 }, nil},
-		"no pause of a show that goes on": {"http://127.0.0.1:1/a.jpg", func(m *mediaSession) { m.paused = true; m.send("PAUSE", nil); m.paused = false }, nil},
+		"subtitles that are off": {linkA, func(m *mediaSession) { m.loaded = m.items[0]; m.items[0].media.subURL = linkB }, []command{{Cmd: "subtitles"}}},
+		"none that are on":       {linkA, func(m *mediaSession) { m.loaded, m.subsOn = m.items[0], true; m.items[0].media.subURL = linkB }, nil},
+		"none for another item":  {linkA, func(m *mediaSession) { m.send("SEEK", seek); m.index = 1 }, nil},
 	} {
 		t.Run(name, func(t *testing.T) {
 			synctest.Test(t, func(t *testing.T) {

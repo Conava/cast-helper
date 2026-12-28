@@ -214,6 +214,7 @@ func TestControllingARenderer(t *testing.T) {
 		return func(st map[string]any) bool { p := st["position"].(float64); return p >= want-1 && p <= want+1 }
 	}
 	cast.wait(t, "start at 0:30", at(30))
+	cast.did(t, "Seek", 1)
 	cast.wait(t, "volume", func(st map[string]any) bool { return st["canVolume"] == true && st["volume"] == 0.4 }) // 20 of 50
 
 	cast.control(command{Cmd: "pause"})

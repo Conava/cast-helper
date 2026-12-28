@@ -30,8 +30,9 @@ import (
 const (
 	dlnaFeatures = "DLNA.ORG_OP=01;DLNA.ORG_CI=0;DLNA.ORG_FLAGS=01700000000000000000000000000000"
 	// A song counts as played out when it stops this close to its end.
-	endSlack    = 3.0
-	startMisses = 3 // unanswered requests until a device that never played is given up on
+	endSlack     = 3.0
+	maxHeldSeeks = 3 // some can't be moved while they are paused
+	startMisses  = 3 // unanswered requests until a device that never played is given up on
 )
 
 var (
@@ -458,6 +459,7 @@ type rendererLoop struct {
 	checked   bool      // it is known to have begun where it should
 	sought    float64   // where the last seek went
 	seeks     int       // tries to move an item to its start
+	heldSeeks int       // the same while it is paused
 
 	state   string    // what it said last, "" when stopped
 	since   time.Time // when it began to say so
@@ -657,11 +659,12 @@ func (l *rendererLoop) run(stopped func(string, error) (string, error)) (string,
 func (l *rendererLoop) every() time.Duration {
 	l.m.mu.Lock()
 	paused := l.m.st.PlayerState == "PAUSED"
+	moving := paused && l.playing != nil && l.heldSeeks < maxHeldSeeks && l.m.startOf(l.playing.item) > 1
 	l.m.mu.Unlock()
 	switch {
 	case l.misses > 0:
 		return rendererPoll
-	case l.playing != nil && !l.started:
+	case l.playing != nil && !l.started, moving:
 		return rendererPoll / 3
 	case l.playing == nil || paused:
 		return 3 * rendererPoll
@@ -788,7 +791,7 @@ func (l *rendererLoop) take(g *given, at float64) {
 	m.mu.Unlock()
 	m.orders.forget("seek")
 	l.playing, l.next, l.photo = g, nil, g.photo
-	l.started, l.confirmed, l.checked, l.seeks, l.holds = false, false, false, 0, 0
+	l.started, l.confirmed, l.checked, l.seeks, l.heldSeeks, l.holds = false, false, false, 0, 0, 0
 	l.start, l.settled = startup{began: now}, now.Add(settleTime)
 }
 
@@ -854,8 +857,11 @@ func (l *rendererLoop) order(address bool) {
 	if !l.m.srv.fetched.Load() && l.unreachable == nil {
 		l.unreachable = time.After(unreachableAfter)
 	}
-	if l.playing.photo {
+	switch {
+	case l.playing.photo:
 		l.begin() // many show a photo and say they are stopped
+	case l.m.hold.Load() && s.repeats == 0:
+		l.do("Pause") // before it sounds; most take it only later, once it plays
 	}
 }
 
@@ -1282,24 +1288,28 @@ func (l *rendererLoop) follow(r report) {
 			changed = l.seek(0) == nil || changed
 		}
 	}
-	if r.state == "PAUSED" && settled {
-		m.hold.Store(false) // done, by whoever it was
-	}
-	if r.state == "PLAYING" {
-		switch {
-		case moving:
-			changed = l.moveToStart() || changed
-		case m.hold.Load():
-			l.holds++
-			l.pause(command{Cmd: "pause"})
-			if l.holds == 5 { // some refuse it right after the start
-				m.hold.Store(false)
-				m.mu.Lock()
-				m.paused = m.st.PlayerState == "PAUSED"
-				m.mu.Unlock()
-			}
-			changed = true
+	switch {
+	// Paused first and moved then, it doesn't sound from its beginning.
+	case r.state == "PLAYING" && m.hold.Load():
+		l.holds++
+		l.pause(command{Cmd: "pause"})
+		m.mu.Lock()
+		done := m.st.PlayerState == "PAUSED"
+		if l.holds == 5 && !done { // some refuse it right after the start
+			m.paused = false
+			m.hold.Store(false)
 		}
+		m.mu.Unlock()
+		if done && moving {
+			m.hold.Store(true) // some play on when they are moved
+		}
+		changed = true
+	case r.state == "PLAYING" && moving:
+		changed = l.moveToStart() || changed
+	case r.state == "PAUSED" && moving && l.heldSeeks < maxHeldSeeks:
+		changed = l.moveHeld() || changed
+	case r.state == "PAUSED" && settled:
+		m.hold.Store(false) // done, by whoever it was
 	}
 	if changed {
 		l.changed()
@@ -1353,6 +1363,24 @@ func (l *rendererLoop) moveToStart() bool {
 	m.st.CurrentTime, m.st.at = time.Since(l.start.first).Seconds(), time.Now()
 	m.mu.Unlock()
 	return true
+}
+
+// moveHeld moves a paused item to where it has to begin. A device that can't do
+// that is moved once it plays. It reports whether it is there.
+func (l *rendererLoop) moveHeld() bool {
+	m := l.m
+	m.mu.Lock()
+	at := m.startAt
+	m.mu.Unlock()
+	if at <= 1 {
+		l.heldSeeks = maxHeldSeeks
+		return false
+	}
+	err := l.seek(at)
+	if refused(err) {
+		l.heldSeeks++
+	}
+	return err == nil
 }
 
 // setNext tells the device what follows, so that it goes on without a gap. Only

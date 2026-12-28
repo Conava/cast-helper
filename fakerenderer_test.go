@@ -78,6 +78,7 @@ type fakeRenderer struct {
 	forgetsPlay    int  // Samsung: orders to play it takes and doesn't follow
 	playsByItself  bool // starts with the address and refuses the order to play
 	emptyNextStops bool // Denon HEOS: an empty next address stops the song
+	seekPlays      bool // plays on when it is moved while it is paused
 	seekSticks     bool // LinkPlay: a new song starts where the last seek went, once
 	stuckAt        float64
 	noQuotes       bool // Samsung: refuses descriptions with escaped quotes
@@ -322,6 +323,9 @@ func (f *fakeRenderer) act(action string, args map[string]string) (out map[strin
 		f.pos = float64(h*3600 + m*60 + s)
 		if f.seekSticks {
 			f.stuckAt = f.pos
+		}
+		if f.seekPlays && f.state == "PAUSED_PLAYBACK" {
+			f.play()
 		}
 	case "SnapshotGroupVolume":
 	default:

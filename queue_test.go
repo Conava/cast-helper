@@ -195,6 +195,7 @@ type fakeTV struct {
 	silenced int      // how often the media was stopped, not the app
 	loads    []string // file names of what was loaded
 	starts   []float64
+	held     []bool // whether each was to wait for PLAY
 	fails    string // the file name that doesn't load
 	tracks   int    // how often the subtitles were switched
 	silent   bool   // doesn't say what becomes of a load
@@ -258,7 +259,7 @@ func newFakeTV(t *testing.T) *fakeTV {
 func (f *fakeTV) serve(c net.Conn) {
 	defer c.Close()
 	r := bufio.NewReader(c)
-	app, media, photo, state := "web-0", 0, false, ""
+	app, media, photo, state, at := "web-0", 0, false, "", 0.0
 	for {
 		var n uint32
 		if binary.Read(r, binary.BigEndian, &n) != nil {
@@ -275,6 +276,7 @@ func (f *fakeTV) serve(c net.Conn) {
 			AppID     string  `json:"appId"`
 			SessionID string  `json:"sessionId"`
 			Start     float64 `json:"currentTime"`
+			Autoplay  bool
 			Media     struct {
 				ContentID string `json:"contentId"`
 			}
@@ -319,7 +321,6 @@ func (f *fakeTV) serve(c net.Conn) {
 			if photo && (req.Type == "PAUSE" || req.Type == "PLAY") {
 				continue
 			}
-			at := 0.0
 			if req.Type != "SEEK" {
 				state = "PLAYING"
 			}
@@ -328,7 +329,11 @@ func (f *fakeTV) serve(c net.Conn) {
 				photo = strings.HasSuffix(req.Media.ContentID, ".jpg")
 				name, media := req.Media.ContentID[strings.LastIndex(req.Media.ContentID, "/")+1:], media
 				at = req.Start
+				if !req.Autoplay {
+					state = "PAUSED"
+				}
 				f.mu.Lock()
+				f.held = append(f.held, !req.Autoplay)
 				f.loads, f.starts = append(f.loads, name), append(f.starts, req.Start)
 				f.send = func(status map[string]any) {
 					status["mediaSessionId"] = media

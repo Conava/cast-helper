@@ -226,17 +226,14 @@ func TestTheStateOfAnItemThatIsPrepared(t *testing.T) {
 	if st := c.status(); st["playerState"] != "BUFFERING" || st["paused"] != true {
 		t.Errorf("the state is that of the old item: %v", st)
 	}
+	held := len(c.events.told())
 	release()
 	c.waitLoads(t, 2)
 	c.wait(t, "the pause of the new item", func() bool { st := c.status(); return st["playerState"] == "PAUSED" && st["paused"] == true })
-	c.events.mu.Lock()
-	defer c.events.mu.Unlock()
-	// Nothing but BUFFERING until the new one is there.
-	_, since, _ := strings.Cut(c.events.b.String(), `"phase":"converting"`)
-	since, _, _ = strings.Cut(since, `"playerState":"PLAYING"`)
-	for _, state := range []string{"", "IDLE", "PAUSED"} {
-		if strings.Contains(since, `"playerState":"`+state+`"`) {
-			t.Errorf("shown as %q in between: %s", state, since)
+	// Nothing but BUFFERING until the new one is there, which never plays.
+	for i, s := range c.events.told() {
+		if state := s["playerState"]; s["index"] == 1.0 && state != "BUFFERING" && (state != "PAUSED" || i < held) {
+			t.Errorf("shown as %q in between: %v", state, s)
 		}
 	}
 }

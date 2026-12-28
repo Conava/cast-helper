@@ -838,6 +838,11 @@ func TestHowOftenTheDeviceIsAsked(t *testing.T) {
 	check("it plays", rendererPoll)
 	l.m.st.PlayerState = "PAUSED"
 	check("it is paused", 3*rendererPoll)
+	l.m.startAt = 40
+	l.playing.item = l.m.items[0]
+	check("it has to be moved to its start yet", rendererPoll/3)
+	l.heldSeeks = maxHeldSeeks
+	check("it can't be while it is paused", 3*rendererPoll)
 	l.misses = 1
 	check("the device didn't answer", rendererPoll)
 }
