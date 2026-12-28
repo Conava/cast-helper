@@ -489,10 +489,12 @@ func TestAPositionFromBeforeTheChange(t *testing.T) {
 	}
 }
 
-// Samsung TVs do that.
+// Samsung TVs do that, and answer nothing for a while when they are asked for
+// the position there.
 func TestADeviceThatStopsForAMomentBetweenSongs(t *testing.T) {
 	setFor(t, &gapTime, time.Second)
 	f := newFakeRenderer(t, "TV", false)
+	f.diesNearEnd = true
 	cast := castTo(t, f, queueOptions{}, 0, song(t, "a.mp3"), song(t, "b.mp3"))
 	cast.playing(t, 0)
 	cast.nextKnown(t)
@@ -507,6 +509,9 @@ func TestADeviceThatStopsForAMomentBetweenSongs(t *testing.T) {
 	cast.playing(t, 1)
 	if n := cast.loads(); n != 1 {
 		t.Errorf("the next song was loaded on top: %v", f.did())
+	}
+	if f.has(func() bool { return f.lost["GetPositionInfo"] > 0 }) {
+		t.Error("asked for the position near the end")
 	}
 }
 
@@ -584,6 +589,18 @@ func TestASongFromBeforeAJumpIsStopped(t *testing.T) {
 	if !f.has(func() bool { return f.state == "STOPPED" }) {
 		t.Errorf("a song from before goes on: %v", f.did())
 	}
+}
+
+func TestAChangeOfSongsThatIsSeenLate(t *testing.T) {
+	f := newFakeRenderer(t, "Study", false)
+	cast := castTo(t, f, queueOptions{}, 0, song(t, "a.mp3"), song(t, "b.mp3"))
+	cast.playing(t, 0)
+	cast.nextKnown(t)
+	f.set(func() { f.staleURI, f.staleMedia, f.pos = f.uri, true, 99 })
+	cast.at(t, 99)
+	f.set(func() { f.uri, f.next, f.pos, f.duration = f.next, "", 5, 200 })
+	cast.playing(t, 1)
+	cast.at(t, 5)
 }
 
 func TestASongMovedBackToItsStartOnTheDevice(t *testing.T) {

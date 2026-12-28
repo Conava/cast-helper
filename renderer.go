@@ -519,6 +519,7 @@ type rendererLoop struct {
 	confirmed bool      // it named our address as what it plays
 	vague     bool      // it goes on naming an old address after a change
 	noNext    bool      // it can't take a next item
+	noMedia   bool      // it can't say what it has without the position
 	settled   time.Time // from then on its position counts
 	seeks     int       // tries to move an item to its start
 
@@ -1017,6 +1018,18 @@ func (l *rendererLoop) ask() (r report, ok bool) {
 	}
 	r.state, r.broken = playerStates[info["CurrentTransportState"]], info["CurrentTransportStatus"] == "ERROR_OCCURRED"
 	l.now(r.state)
+	if !l.noMedia && l.nearEnd(r.state) {
+		media, err := l.r.transport(l.m.ctx, "GetMediaInfo")
+		if !l.answered(err) {
+			return r, false
+		}
+		// Only the next song counts: some always name the first they were given.
+		if l.next != nil && l.whose(media["CurrentURI"]) == following {
+			r.uri = media["CurrentURI"]
+		}
+		l.noMedia = err != nil
+		return r, true
+	}
 	where, err := l.r.transport(l.m.ctx, "GetPositionInfo")
 	if !l.answered(err) {
 		return r, false
@@ -1025,6 +1038,16 @@ func (l *rendererLoop) ask() (r report, ok bool) {
 	r.at, r.hasAt = parseClock(where["RelTime"])
 	r.length, _ = parseClock(where["TrackDuration"])
 	return r, true
+}
+
+// nearEnd says whether a song is about to end. Some Samsung TVs stop answering
+// for ten seconds when they are asked for the position then.
+func (l *rendererLoop) nearEnd(state string) bool {
+	if l.playing == nil || l.playing.photo || !l.started || l.pending != nil || state == "PAUSED" {
+		return false
+	}
+	length, past := l.pastEnd()
+	return length > 0 && math.Abs(past) < endSlack
 }
 
 // pastEnd is the length of what plays, 0 when it isn't known, and how many
