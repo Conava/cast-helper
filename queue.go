@@ -337,8 +337,23 @@ func (m *mediaSession) expect(early []command) {
 	}
 }
 
-// unread takes the commands that a stopped session has left.
+// unread takes the commands that a stopped session has left, first those for the
+// item that it hadn't loaded.
 func (m *mediaSession) unread() (left []command) {
+	m.mu.Lock()
+	cur := m.items[m.index]
+	for _, r := range m.early {
+		switch {
+		case r.it != cur:
+		case r.typ == "PAUSE" && m.paused: // or the slideshow was started again since
+			left = append(left, command{Cmd: "pause"})
+		case r.typ == "SEEK":
+			left = append(left, command{Cmd: "seek", Position: r.extra["currentTime"].(float64)})
+		case r.typ == "EDIT_TRACKS_INFO":
+			left = append(left, command{Cmd: "subtitles", On: len(r.extra["activeTrackIds"].([]int)) > 0})
+		}
+	}
+	m.mu.Unlock()
 	m.orders.again()
 	for {
 		select {

@@ -876,3 +876,38 @@ func TestNothingIsSentToAPlayerThatHasNothingYet(t *testing.T) {
 		t.Error("the pause wasn't sent")
 	}
 }
+
+func TestAMoveTakesWhatIsHeldForAnItem(t *testing.T) {
+	seek := map[string]any{"currentTime": 30.0}
+	for name, c := range map[string]struct {
+		source string
+		do     func(m *mediaSession)
+		want   []command
+	}{
+		"a pause":       {linkA, func(m *mediaSession) { m.paused = true; m.send("PAUSE", nil) }, []command{{Cmd: "pause"}}},
+		"a seek":        {linkA, func(m *mediaSession) { m.send("SEEK", seek) }, []command{{Cmd: "seek", Position: 30}}},
+		"subtitles off": {linkA, func(m *mediaSession) { m.send("EDIT_TRACKS_INFO", map[string]any{"activeTrackIds": []int{}}) }, []command{{Cmd: "subtitles"}}},
+		"subtitles on":  {linkA, func(m *mediaSession) { m.send("EDIT_TRACKS_INFO", map[string]any{"activeTrackIds": []int{1}}) }, []command{{Cmd: "subtitles", On: true}}},
+		"before later ones": {linkA, func(m *mediaSession) {
+			m.send("SEEK", seek)
+			m.control(command{Cmd: "seek", Position: 40})
+		}, []command{{Cmd: "seek", Position: 30}, {Cmd: "seek", Position: 40}}},
+		"none for another item":           {linkA, func(m *mediaSession) { m.send("SEEK", seek); m.index = 1 }, nil},
+		"no pause of a show that goes on": {"http://127.0.0.1:1/a.jpg", func(m *mediaSession) { m.paused = true; m.send("PAUSE", nil); m.paused = false }, nil},
+	} {
+		t.Run(name, func(t *testing.T) {
+			synctest.Test(t, func(t *testing.T) {
+				h := helperWithAStuckCast(t, func(h *helper) activeSession {
+					m := newMediaSession(h, device{ID: "tv"}, asSources(c.source, linkB), 0, queueOptions{})
+					c.do(m)
+					return m
+				}, device{ID: "a"})
+				h.handle(command{Cmd: "move", Device: "a"}, &client{w: io.Discard})
+				got := h.current().(*pendingSession).early
+				if !slices.EqualFunc(got, c.want, func(a, b command) bool { return a.Cmd == b.Cmd && a.Position == b.Position && a.On == b.On }) {
+					t.Errorf("took %v, want %v", got, c.want)
+				}
+			})
+		})
+	}
+}
