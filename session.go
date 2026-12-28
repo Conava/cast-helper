@@ -366,7 +366,7 @@ func (s *session) run() (code string, err error) {
 		go sendSound(apipe.Pull, audio.rtpNow, func(packet []byte, rtp uint32) { audio.enqueue(packet, true, rtp) })
 	}
 
-	stopMpris := startMirrorMpris(s.dev.Name, s.Stop)
+	stopMpris := s.startMpris()
 	undo.add(stopMpris)
 
 	// The driver can break after its test passed, by a suspend for example, so

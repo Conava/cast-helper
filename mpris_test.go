@@ -250,3 +250,39 @@ func nextChange(t *testing.T, signals <-chan *dbus.Signal) map[string]any {
 		}
 	}
 }
+
+// The player of the last cast is still there while the next one waits for it.
+func TestMprisStopEndsWhatIsCastNow(t *testing.T) {
+	for name, start := range map[string]func(h *helper) (activeSession, func() func()){
+		"queue": func(h *helper) (activeSession, func() func()) {
+			m := newMediaSession(h, device{ID: "tv"}, asSources(linkA), 0, queueOptions{})
+			return m, m.startMpris
+		},
+		"mirror": func(h *helper) (activeSession, func() func()) {
+			s := newSession(h, device{ID: "tv"}, castOptions{})
+			return s, s.startMpris
+		},
+	} {
+		t.Run(name, func(t *testing.T) {
+			_, player := privateBus(t)
+			h := newHelper()
+			s, startMpris := start(h)
+			h.sess = s
+			t.Cleanup(startMpris())
+			h.mu.Lock()
+			h.reserveLocked("tv2", nil) // a move
+			h.mu.Unlock()
+			invoke(t, player, "Stop")
+			if h.current() != nil {
+				t.Error("the moved cast goes on")
+			}
+			h.mu.Lock()
+			h.sess = s
+			h.mu.Unlock()
+			invoke(t, player, "Stop")
+			if !toldToStop(s) {
+				t.Error("the cast goes on")
+			}
+		})
+	}
+}

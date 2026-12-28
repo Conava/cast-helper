@@ -236,15 +236,16 @@ func equalVariant(a, b any) bool {
 	return a == b
 }
 
-// startMirrorMpris shows a mirroring cast until the returned function runs.
-// Failing to register only costs that display.
-func startMirrorMpris(device string, stop func()) func() {
+// startMpris shows a mirroring cast until the returned function runs.
+// Failing to register only costs that display. The stop button is for what is
+// cast at that time, which can be a moved cast already.
+func (s *session) startMpris() func() {
 	conn, err := dbus.ConnectSessionBus()
 	if err != nil {
 		log.Printf("mpris: %v", err)
 		return func() {}
 	}
-	if _, err := StartPlayer(conn, "Casting to "+device, playerControls{stop: stop}); err != nil {
+	if _, err := StartPlayer(conn, "Casting to "+s.dev.Name, playerControls{stop: s.h.stop}); err != nil {
 		log.Printf("mpris: %v", err)
 	}
 	return func() { conn.Close() }
@@ -258,7 +259,7 @@ func (m *mediaSession) startMpris() func() {
 		return func() {}
 	}
 	c := playerControls{
-		stop: m.Stop,
+		stop: m.h.stop,
 		playPause: func() {
 			m.mu.Lock()
 			paused := m.paused || m.st.PlayerState == "PAUSED"
