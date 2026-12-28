@@ -21,6 +21,15 @@ import (
 func init() {
 	ssdp.from = func() []netip.Prefix { return nil }
 	rendererPoll = 20 * time.Millisecond
+	settleTime = 50 * time.Millisecond
+}
+
+// setFor changes one of the package's settings for a test.
+func setFor[T any](t *testing.T, setting *T, to T) {
+	t.Helper()
+	was := *setting
+	*setting = to
+	t.Cleanup(func() { *setting = was })
 }
 
 // fakeRenderer is a DLNA renderer or a Sonos speaker on loopback. It fetches
@@ -31,28 +40,47 @@ type fakeRenderer struct {
 	sonos     bool
 	topology  string // Sonos: the groups it reports
 
-	mu       sync.Mutex
-	sink     string // what GetProtocolInfo lists
-	delay    time.Duration
-	hangup   bool                 // stops answering
-	onlyStop bool                 // answers nothing but Stop
-	status   string               // CurrentTransportStatus, OK when empty
-	noDescs  int                  // how often it fails to describe itself first
-	descs    int                  // how often it was asked to
-	hears    func(round int) bool // whether it answers the search, always when nil
-	refuses  map[string]string    // action -> error code
-	hideURI  bool                 // doesn't report what it plays
-	staleURI string               // reports this instead
-	deaf     bool                 // never fetches what it is given
-	state    string
-	uri      string
-	meta     string
-	next     string
-	pos      float64
-	duration float64
-	volume   int
-	calls    []string // actions in order, without the ones that only read
-	fetched  []fetch
+	mu         sync.Mutex
+	sink       string // what GetProtocolInfo lists
+	delay      time.Duration
+	hangup     bool                 // stops answering
+	onlyStop   bool                 // answers nothing but Stop
+	status     string               // CurrentTransportStatus, OK when empty
+	noDescs    int                  // how often it fails to describe itself first
+	descs      int                  // how often it was asked to
+	hears      func(round int) bool // whether it answers the search, always when nil
+	refuses    map[string]string    // action -> error code
+	hideURI    bool                 // doesn't report what it plays
+	staleURI   string               // reports this instead
+	staleMedia bool                 // in its media info too
+	deaf       bool                 // never fetches what it is given
+	state      string
+	uri        string
+	meta       string
+	next       string
+	pos        float64
+	duration   float64
+	volume     int
+	calls      []string // actions in order, without the ones that only read
+	fetched    []fetch
+	questions  map[string]int                 // how often it answered each question
+	hang       map[string]int                 // action -> how often it doesn't get through
+	lost       map[string]int                 // action -> how often it didn't
+	late       map[string]chan struct{}       // action -> it is followed at once and answered when this closes
+	old        func() (length, at float64)    // the position it reports instead of its own
+	after      func(action string)            // called with mu held once it followed an action
+	loads      func(uri string) (code string) // refuses to take some addresses
+
+	// What real devices do.
+	goesOnWithOld  bool // gmrender-resurrect: a new address doesn't replace what plays or is paused
+	forgetsPlay    int  // Samsung: orders to play it takes and doesn't follow
+	playsByItself  bool // starts with the address and refuses the order to play
+	emptyNextStops bool // Denon HEOS: an empty next address stops the song
+	seekSticks     bool // LinkPlay: a new song starts where the last seek went, once
+	stuckAt        float64
+	noQuotes       bool // Samsung: refuses descriptions with escaped quotes
+	refusesMeta    bool // refuses any description
+	diesNearEnd    bool // Samsung: doesn't answer when asked for the position there
 }
 
 type fetch struct {
@@ -65,7 +93,8 @@ type fetch struct {
 func newFakeRenderer(t *testing.T, name string, sonos bool) *fakeRenderer {
 	t.Helper()
 	f := &fakeRenderer{udn: "uuid:" + strings.ReplaceAll(name, " ", "-"), name: name, sonos: sonos, state: "NO_MEDIA_PRESENT",
-		sink: "http-get:*:audio/mpeg:*,http-get:*:audio/x-flac:*", duration: 100, volume: 20, refuses: map[string]string{}}
+		sink: "http-get:*:audio/mpeg:*,http-get:*:audio/x-flac:*", duration: 100, volume: 20, refuses: map[string]string{},
+		questions: map[string]int{}, hang: map[string]int{}, lost: map[string]int{}, late: map[string]chan struct{}{}}
 	f.Server = httptest.NewServer(f)
 	t.Cleanup(f.Close)
 	return f
@@ -126,6 +155,17 @@ var soapArg = regexp.MustCompile(`(?s)<(\w+)>([^<]*)</\w+>`)
 func (f *fakeRenderer) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	f.mu.Lock()
 	delay, hangup := f.delay, f.hangup || f.onlyStop && !strings.HasSuffix(r.Header.Get("Soapaction"), `#Stop"`)
+	_, asked, _ := strings.Cut(strings.Trim(r.Header.Get("Soapaction"), `"`), "#")
+	if f.hang[asked] > 0 {
+		f.hang[asked]--
+		f.lost[asked]++
+		hangup = true
+	}
+	if f.diesNearEnd && asked == "GetPositionInfo" && f.duration-f.pos < 3 {
+		f.lost[asked]++
+		hangup = true
+	}
+	late := f.late[asked]
 	f.mu.Unlock()
 	time.Sleep(delay)
 	if hangup {
@@ -146,6 +186,10 @@ func (f *fakeRenderer) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	body, _ := io.ReadAll(r.Body)
+	if f.noQuotes && strings.Contains(string(body), "&#34;") {
+		http.Error(w, "no", http.StatusInternalServerError)
+		return
+	}
 	args := map[string]string{}
 	for _, m := range soapArg.FindAllStringSubmatch(string(body), -1) {
 		args[m[1]] = html.UnescapeString(m[2])
@@ -154,6 +198,13 @@ func (f *fakeRenderer) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	out, code := f.act(action, args)
 	if r.URL.Path == "/server/ConnectionManager" { // the music library of a Sonos speaker plays nothing itself
 		out = map[string]string{"Source": "http-get:*:audio/mpeg:*", "Sink": ""}
+	}
+	if late != nil {
+		select {
+		case <-late:
+		case <-r.Context().Done():
+			return
+		}
 	}
 	if code != "" {
 		w.WriteHeader(http.StatusInternalServerError)
@@ -187,6 +238,11 @@ func (f *fakeRenderer) act(action string, args map[string]string) (out map[strin
 			}
 		}
 		f.calls = append(f.calls, call)
+	} else {
+		f.questions[action]++
+	}
+	if f.after != nil {
+		defer f.after(action)
 	}
 	if code := f.refuses[action]; code != "" {
 		return nil, code
@@ -203,7 +259,17 @@ func (f *fakeRenderer) act(action string, args map[string]string) (out map[strin
 		} else if f.staleURI != "" {
 			uri = f.staleURI
 		}
+		if f.old != nil {
+			length, at := f.old()
+			return map[string]string{"TrackDuration": upnpClock(length), "RelTime": upnpClock(at), "TrackURI": uri}, ""
+		}
 		return map[string]string{"TrackDuration": upnpClock(f.duration), "RelTime": upnpClock(f.pos), "TrackURI": uri}, ""
+	case "GetMediaInfo":
+		uri := f.uri
+		if f.staleMedia {
+			uri = f.staleURI
+		}
+		return map[string]string{"NrTracks": "1", "CurrentURI": uri}, ""
 	case "GetVolume", "GetGroupVolume":
 		return map[string]string{"CurrentVolume": fmt.Sprint(f.volume)}, ""
 	case "GetZoneGroupState":
@@ -211,14 +277,38 @@ func (f *fakeRenderer) act(action string, args map[string]string) (out map[strin
 	case "SetVolume", "SetGroupVolume":
 		fmt.Sscan(args["DesiredVolume"], &f.volume)
 	case "SetAVTransportURI":
+		if f.loads != nil {
+			if code := f.loads(args["CurrentURI"]); code != "" {
+				return nil, code
+			}
+		}
+		if f.refusesMeta && args["CurrentURIMetaData"] != "" {
+			return nil, "402"
+		}
+		if f.goesOnWithOld && (f.state == "PLAYING" || f.state == "PAUSED_PLAYBACK") {
+			break
+		}
+		defer func() {
+			f.pos, f.stuckAt = f.stuckAt, 0
+			if f.playsByItself {
+				f.play()
+			}
+		}()
 		f.uri, f.meta, f.next, f.pos, f.state = args["CurrentURI"], args["CurrentURIMetaData"], "", 0, "STOPPED"
 	case "SetNextAVTransportURI":
 		f.next = args["NextURI"]
-	case "Play":
-		if f.state != "PAUSED_PLAYBACK" && !f.deaf {
-			go f.fetch(f.uri, "")
+		if f.next == "" && f.emptyNextStops {
+			f.state = "STOPPED"
 		}
-		f.state = "PLAYING"
+	case "Play":
+		if f.playsByItself {
+			return nil, "701"
+		}
+		if f.forgetsPlay > 0 {
+			f.forgetsPlay--
+			break
+		}
+		f.play()
 	case "Pause":
 		f.state = "PAUSED_PLAYBACK"
 	case "Stop":
@@ -227,11 +317,22 @@ func (f *fakeRenderer) act(action string, args map[string]string) (out map[strin
 		var h, m, s int
 		fmt.Sscanf(args["Target"], "%d:%d:%d", &h, &m, &s)
 		f.pos = float64(h*3600 + m*60 + s)
+		if f.seekSticks {
+			f.stuckAt = f.pos
+		}
 	case "SnapshotGroupVolume":
 	default:
 		return nil, "401"
 	}
 	return nil, ""
+}
+
+// play is called with mu held.
+func (f *fakeRenderer) play() {
+	if f.state != "PAUSED_PLAYBACK" && !f.deaf {
+		go f.fetch(f.uri, "")
+	}
+	f.state = "PLAYING"
 }
 
 func (f *fakeRenderer) fetch(link, rangeHeader string) {
@@ -253,20 +354,26 @@ func (f *fakeRenderer) fetch(link, rangeHeader string) {
 	})
 }
 
-// finish plays the current song to its end, and goes on with the next one when
-// it has been told of it.
-func (f *fakeRenderer) finish(t *testing.T) {
-	t.Helper()
-	f.set(func() { f.pos = f.duration - 1 })
-	time.Sleep(5 * rendererPoll)
-	f.set(func() {
-		if f.next == "" {
-			f.state = "STOPPED"
-			return
-		}
-		f.uri, f.next, f.pos = f.next, "", 0
-		go f.fetch(f.uri, "")
-	})
+// goOn ends the song, and plays the next one when it has been told of it. That
+// can have a length of its own.
+func (f *fakeRenderer) goOn(length ...float64) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	for _, l := range length {
+		f.duration = l
+	}
+	if f.next == "" {
+		f.state = "STOPPED"
+		return
+	}
+	f.uri, f.next, f.pos, f.state = f.next, "", 0, "STOPPED"
+	f.play()
+}
+
+func (f *fakeRenderer) has(ok func() bool) bool {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	return ok()
 }
 
 // loopback is where tests search.

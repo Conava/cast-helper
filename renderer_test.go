@@ -5,6 +5,7 @@ import (
 	"fmt"
 	"io"
 	"log"
+	"math"
 	"net/http"
 	"net/http/httptest"
 	"os"
@@ -49,7 +50,7 @@ func castTo(t *testing.T, f *fakeRenderer, opts queueOptions, index int, items .
 
 func (c *rendererCast) wait(t *testing.T, what string, ok func(st map[string]any) bool) {
 	t.Helper()
-	for end := time.Now().Add(5 * time.Second); !ok(c.status()); time.Sleep(5 * time.Millisecond) {
+	for end := time.Now().Add(30 * time.Second); !ok(c.status()); time.Sleep(5 * time.Millisecond) {
 		if time.Now().After(end) {
 			t.Fatalf("no %s: the device did %v, state %v, errors %v", what, c.f.did(), c.status(), c.events.errors())
 		}
@@ -68,10 +69,36 @@ func (c *rendererCast) waitEnd(t *testing.T) (code string) {
 	select {
 	case <-c.ended:
 		return c.code
-	case <-time.After(10 * time.Second):
+	case <-time.After(30 * time.Second):
 		t.Fatalf("the session didn't end: %v, device did %v", c.status(), c.f.did())
 		return ""
 	}
+}
+
+// at waits until the cast knows of a position of the song.
+func (c *rendererCast) at(t *testing.T, want float64) {
+	t.Helper()
+	c.wait(t, fmt.Sprintf("position %.0f", want), func(map[string]any) bool {
+		_, at := c.position()
+		return math.Abs(at-want) < 1
+	})
+}
+
+// finish plays the current song to its end.
+func (c *rendererCast) finish(t *testing.T) {
+	t.Helper()
+	var end float64
+	c.f.set(func() { c.f.pos = c.f.duration - 1; end = c.f.pos })
+	c.at(t, end)
+	c.f.goOn()
+}
+
+// polled waits until the device was asked so many more times.
+func (c *rendererCast) polled(t *testing.T, times int) {
+	t.Helper()
+	asked := func() (n int) { c.f.set(func() { n = c.f.questions["GetTransportInfo"] }); return n }
+	was := asked()
+	c.wait(t, "polls", func(map[string]any) bool { return asked() >= was+times })
 }
 
 func count(calls []string, action string) (n int) {
@@ -118,7 +145,7 @@ func TestQueueOnARenderer(t *testing.T) {
 			if c.gapless {
 				cast.wait(t, "next song", func(map[string]any) bool { return count(f.did(), "SetNextAVTransportURI") > 0 })
 			}
-			f.finish(t)
+			cast.finish(t)
 			cast.playing(t, 1)
 			want := map[bool]int{true: 1, false: 2}[c.gapless]
 			if got := count(f.did(), "SetAVTransportURI"); got != want {
@@ -131,7 +158,7 @@ func TestQueueOnARenderer(t *testing.T) {
 					t.Errorf("fetched %+v", got)
 				}
 			})
-			f.finish(t)
+			cast.finish(t)
 			cast.wait(t, "end of the queue", func(st map[string]any) bool { return st["playerState"] == "IDLE" })
 			cast.Stop()
 			if code := cast.waitEnd(t); code != "" {
@@ -154,9 +181,9 @@ func TestADeviceThatNamesAnOldAddressIsFollowed(t *testing.T) {
 	cast.playing(t, 0)
 	cast.wait(t, "next song", func(map[string]any) bool { f.mu.Lock(); defer f.mu.Unlock(); return f.next != "" })
 	f.set(func() { f.staleURI = f.uri })
-	f.finish(t)
+	cast.finish(t)
 	cast.playing(t, 1)
-	f.finish(t)
+	cast.finish(t)
 	cast.playing(t, 2)
 	if errs := cast.events.errors(); len(errs) > 0 {
 		t.Errorf("errors %v", errs)
@@ -397,7 +424,7 @@ func TestEditingTheQueueOnARenderer(t *testing.T) {
 	}
 	cast.control(command{Cmd: "repeat", Repeat: "item"})
 	time.Sleep(3 * rendererPoll)
-	f.finish(t)
+	cast.finish(t)
 	cast.wait(t, "the song again", func(map[string]any) bool { return count(f.did(), "SetAVTransportURI") == 2 })
 }
 
@@ -407,7 +434,7 @@ func TestRepeatingOnARenderer(t *testing.T) {
 	for _, i := range []int{0, 1, 0, 1} {
 		cast.playing(t, i)
 		time.Sleep(3 * rendererPoll)
-		f.finish(t)
+		cast.finish(t)
 	}
 	cast.wait(t, "end after the second round", func(st map[string]any) bool { return st["playerState"] == "IDLE" })
 }
@@ -683,7 +710,7 @@ func TestAShortNetworkGapDoesntEndTheCast(t *testing.T) {
 	f.set(func() { f.hangup = true })
 	time.Sleep(20 * rendererPoll)
 	f.set(func() { f.hangup = false })
-	f.finish(t)
+	cast.finish(t)
 	cast.playing(t, 1)
 
 	// Longer than that, it is over, and the device is told when it still hears.

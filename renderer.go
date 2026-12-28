@@ -30,7 +30,6 @@ const (
 	endSlack = 3.0
 	// Devices report the old position, volume or address for a moment after a
 	// change, and take a while to load.
-	settleTime  = 3 * time.Second
 	loadTime    = 15 * time.Second
 	startMisses = 3 // unanswered requests before the first song plays
 )
@@ -38,6 +37,8 @@ const (
 // lostAfter is how long a device may be silent while it plays, such as while
 // Wi-Fi changes access points.
 var lostAfter = 30 * time.Second
+
+var settleTime = 3 * time.Second
 
 var rendererPoll = time.Second // while playing; slower otherwise
 
