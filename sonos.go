@@ -2,6 +2,7 @@ package main
 
 import (
 	"context"
+	"errors"
 	"slices"
 	"strconv"
 	"strings"
@@ -13,25 +14,47 @@ import (
 // coordinator, and it also takes the volume of the whole group.
 
 type sonosGroup struct {
-	coordinator string // the id of its description
+	coordinator string // the id of its description, empty for a speaker that isn't listed
 	name        string
-	speakers    int
+	speakers    int  // 0 when it isn't known
+	guess       bool // worked out from what the speaker plays
 }
 
-// readGroup asks a speaker which group it is in, nil when that can't be told.
-// Each speaker is only believed about its own group, so that one can't rename
-// or hide another.
-func readGroup(ctx context.Context, d *upnpDevice) *sonosGroup {
+// readGroup asks a speaker which group it is in. Without an answer that is what
+// was known before, nil when nothing was. Each speaker is only believed about
+// its own group, so that one can't rename or hide another.
+func readGroup(ctx context.Context, d *upnpDevice, known *sonosGroup) *sonosGroup {
 	topology, ok := d.services[svcTopology]
 	if !ok {
 		return nil
 	}
 	answer, err := topology.call(ctx, "GetZoneGroupState")
-	if err != nil {
+	if err == nil {
+		var group *sonosGroup
+		if group, err = parseGroup([]byte(answer["ZoneGroupState"]), d.id); err == nil {
+			return group
+		}
+	} else if !refused(err) {
 		debugf("renderers: groups of %s: %v", d.host, err)
-		return nil
+		return known
 	}
-	return parseGroup([]byte(answer["ZoneGroupState"]), d.id)
+	debugf("renderers: groups of %s: %.*v", d.host, maxLogged, err)
+	return groupByTrack(ctx, d, known)
+}
+
+// groupByTrack is for a speaker that can't say its group, such as one in a
+// system of more than about 20. What it plays tells whether it follows another.
+func groupByTrack(ctx context.Context, d *upnpDevice, known *sonosGroup) *sonosGroup {
+	answer, err := d.services[svcTransport].call(ctx, "GetPositionInfo", "InstanceID", "0")
+	switch {
+	case err != nil:
+		return known
+	case strings.HasPrefix(strings.TrimSpace(answer["TrackURI"]), "x-rincon:"):
+		return &sonosGroup{guess: true}
+	case known != nil && !known.guess:
+		return known
+	}
+	return &sonosGroup{coordinator: d.id, name: d.name, guess: true}
 }
 
 type zoneGroup struct {
@@ -43,15 +66,21 @@ type zoneGroup struct {
 	} `xml:"ZoneGroupMember"`
 }
 
-func parseGroup(data []byte, id string) *sonosGroup {
+// parseGroup finds the group of a speaker. One in no visible group, such as a
+// surround speaker, gets an empty one.
+func parseGroup(data []byte, id string) (*sonosGroup, error) {
 	var state struct {
 		Groups []zoneGroup `xml:"ZoneGroups>ZoneGroup"`
 		Older  []zoneGroup `xml:"ZoneGroup"` // the list itself is the root before S2
 	}
 	if err := decodeXML(data, &state); err != nil {
-		return nil
+		return nil, err
 	}
-	for _, z := range append(state.Groups, state.Older...) {
+	groups := append(state.Groups, state.Older...)
+	if len(groups) == 0 {
+		return nil, errors.New("no groups in the answer")
+	}
+	for _, z := range groups {
 		g := &sonosGroup{coordinator: z.Coordinator}
 		var names []string
 		member := false
@@ -74,10 +103,11 @@ func parseGroup(data []byte, id string) *sonosGroup {
 		}
 		if member && len(names) > 0 {
 			g.name = cleanText(strings.Join(names, " + "))
-			return g
+			return g, nil
 		}
 	}
-	return nil
+	debugf("renderers: %s is in none of %d groups", id, len(groups))
+	return &sonosGroup{}, nil
 }
 
 // groupVolume is the volume of a group of Sonos speakers, 0 to 100.

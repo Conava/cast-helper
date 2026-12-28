@@ -425,6 +425,15 @@ type searchAnswer struct {
 	unusable bool // err is about what the description says
 }
 
+// groupUnknown says whether a speaker has yet to tell its group.
+func (a searchAnswer) groupUnknown() bool {
+	if a.dev == nil || !a.dev.sonos || a.group != nil {
+		return false
+	}
+	_, grouped := a.dev.services[svcTopology]
+	return grouped
+}
+
 type foundDevice struct {
 	searchAnswer
 	order  int // when it was first read with this id
@@ -441,7 +450,7 @@ func (e *foundDevice) due(round int) bool {
 	if e.asking || e.tries >= 3 {
 		return false
 	}
-	return e.read == 0 || round-e.read >= rereadAfter || e.dev != nil && e.dev.sonos && e.read != round
+	return e.read == 0 || round-e.read >= rereadAfter || e.dev != nil && e.dev.sonos && e.read != round || e.groupUnknown()
 }
 
 type foundDevices map[string]*foundDevice // by the address of the description
@@ -526,9 +535,6 @@ func (f foundDevices) described(a searchAnswer, round int) (check []*foundDevice
 		e.dev = a.dev
 		check = f.others(e)
 	}
-	if a.group == nil {
-		a.group = e.group // it didn't say, so nothing is known to have changed
-	}
 	e.dev, e.group, e.read, e.fails = a.dev, a.group, round, 0
 	return check
 }
@@ -596,9 +602,9 @@ func searchRenderers(ctx context.Context, s searchSettings, again <-chan struct{
 			}
 			e.asking = true
 			e.tries++
-			location := e.location
+			was := e.searchAnswer
 			reading.Go(func() {
-				a := describe(ctx, location)
+				a := describe(ctx, was)
 				select {
 				case answers <- a:
 				case <-ctx.Done():
@@ -645,17 +651,21 @@ func searchRenderers(ctx context.Context, s searchSettings, again <-chan struct{
 	}
 }
 
-func describe(ctx context.Context, location string) searchAnswer {
-	a := searchAnswer{location: location}
-	data, err := upnpGet(ctx, location)
+// describe reads what was found at an address, again when it is known already.
+func describe(ctx context.Context, was searchAnswer) searchAnswer {
+	a := searchAnswer{location: was.location}
+	data, err := upnpGet(ctx, a.location)
 	if err != nil {
 		a.err = err
 		return a
 	}
-	if a.dev, a.err = parseDescription(location, data); a.err != nil {
+	if a.dev, a.err = parseDescription(a.location, data); a.err != nil {
 		a.unusable = true
 	} else if a.dev.sonos {
-		a.group = readGroup(ctx, a.dev)
+		if was.dev != nil && was.dev.id == a.dev.id {
+			a.group = was.group
+		}
+		a.group = readGroup(ctx, a.dev, a.group)
 	}
 	return a
 }
@@ -731,10 +741,9 @@ func renderers(found []searchAnswer) []device {
 		}
 		seen[d.ID] = true
 		if f.dev.sonos {
-			_, grouped := f.dev.services[svcTopology]
 			switch g := f.group; {
-			case g == nil && grouped, g != nil && g.coordinator != f.dev.id:
-				continue // unknown yet, or part of another one
+			case f.groupUnknown(), g != nil && g.coordinator != f.dev.id: // or part of another one
+				continue
 			case g != nil:
 				d.Name, d.Speakers = g.name, g.speakers
 			}

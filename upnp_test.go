@@ -402,17 +402,60 @@ func TestSonosGroups(t *testing.T) {
 		xml, id string
 		want    *sonosGroup
 	}{
-		"alone":                    {groups, "Kitchen", &sonosGroup{coordinator: "Kitchen", name: "Kitchen", speakers: 1}},
-		"the coordinator":          {groups, "Living-room", both},
-		"a follower":               {groups, "Hallway", both},
-		"half of a stereo pair":    {groups, "Pair", both},
-		"in no group":              {groups, "Bath", nil},
+		"alone":                 {groups, "Kitchen", &sonosGroup{coordinator: "Kitchen", name: "Kitchen", speakers: 1}},
+		"the coordinator":       {groups, "Living-room", both},
+		"a follower":            {groups, "Hallway", both},
+		"half of a stereo pair": {groups, "Pair", both},
+		"in no group":           {groups, "Bath", &sonosGroup{}},
+		"a surround speaker": {`<ZoneGroups><ZoneGroup Coordinator="Bar"><ZoneGroupMember UUID="Bar" ZoneName="TV"><Satellite UUID="Rear" ZoneName="TV" Invisible="1"/></ZoneGroupMember></ZoneGroup></ZoneGroups>`,
+			"Rear", &sonosGroup{}},
+		"a bridge":                 {`<ZoneGroups><ZoneGroup Coordinator="B"><ZoneGroupMember UUID="B" ZoneName="BRIDGE" Invisible="1"/></ZoneGroup></ZoneGroups>`, "B", &sonosGroup{}},
 		"the format of older ones": {`<ZoneGroups>` + kitchen + `</ZoneGroups>`, "Kitchen", &sonosGroup{coordinator: "Kitchen", name: "Kitchen", speakers: 1}},
 		"entities":                 {`<!DOCTYPE x []>` + groups, "Kitchen", nil},
 		"nothing":                  {"", "Kitchen", nil},
+		"no groups":                {`<ZoneGroupState><ZoneGroups/></ZoneGroupState>`, "Kitchen", nil},
 	} {
-		if got := parseGroup([]byte(c.xml), c.id); !reflect.DeepEqual(got, c.want) {
+		if got, err := parseGroup([]byte(c.xml), c.id); !reflect.DeepEqual(got, c.want) || (err != nil) != (c.want == nil) {
+			t.Errorf("%s: got %+v %v, want %+v", name, got, err, c.want)
+		}
+	}
+}
+
+// A speaker can refuse to say its group, not answer, or be in none.
+func TestTheGroupOfASpeaker(t *testing.T) {
+	speaker := newFakeRenderer(t, "Kitchen", true)
+	d := speaker.device().upnp
+	own := &sonosGroup{coordinator: "Kitchen", name: "Kitchen + Hallway", speakers: 2}
+	other := &sonosGroup{coordinator: "Hallway", name: "Hallway + Kitchen", speakers: 2}
+	room, follows, none := &sonosGroup{coordinator: "Kitchen", name: "Kitchen", guess: true}, &sonosGroup{guess: true}, &sonosGroup{}
+	for name, c := range map[string]struct {
+		topology, refuses, playing string
+		known, want                *sonosGroup
+	}{
+		"refused":                          {"", "501", "", nil, room},
+		"refused, plays its queue":         {"", "501", "x-rincon-queue:Kitchen#0", nil, room},
+		"refused, follows another":         {"", "501", "x-rincon:Hallway", nil, follows},
+		"refused, known":                   {"", "501", "", own, own},
+		"refused, known to follow":         {"", "501", "", other, other},
+		"refused, known, follows another":  {"", "501", " x-rincon:Hallway", own, follows},
+		"refused, followed another before": {"", "501", "", follows, room},
+		"refused, known to be hidden":      {"", "501", "", none, none},
+		"refused, listed by its room":      {"", "501", "", room, room},
+		"unreadable":                       {"<", "", "", nil, room},
+		"in no group":                      {`<ZoneGroups>` + joined + `</ZoneGroups>`, "", "", own, none},
+	} {
+		speaker.set(func() {
+			speaker.topology, speaker.uri = c.topology, c.playing
+			speaker.refuses["GetZoneGroupState"] = c.refuses
+		})
+		if got := readGroup(t.Context(), d, c.known); !reflect.DeepEqual(got, c.want) {
 			t.Errorf("%s: got %+v, want %+v", name, got, c.want)
+		}
+	}
+	speaker.set(func() { speaker.hangup = true })
+	for _, known := range []*sonosGroup{nil, own} {
+		if got := readGroup(t.Context(), d, known); got != known {
+			t.Errorf("no answer: got %+v, want %+v", got, known)
 		}
 	}
 }
@@ -476,10 +519,13 @@ func startSearch(t *testing.T) (lists *deviceLists, again chan struct{}) {
 func TestADescriptionThatFailsOnceIsReadAgainInTheSameRound(t *testing.T) {
 	f := newFakeRenderer(t, "Study", false)
 	f.noDescs = 1
-	answerSearches(t, f)
-	ssdp.every = 5 * time.Second // it asks a second time after a tenth of that
+	rounds := answerSearches(t, f).rounds
+	ssdp.every = 10 * time.Second // it asks a second time after a tenth of that
 	lists, _ := startSearch(t)
-	eventually(t, "found in the first round", func() bool { return lists.get() != "" })
+	eventually(t, "found", func() bool { return lists.get() != "" })
+	if n := rounds(); n != 1 {
+		t.Errorf("found in round %d", n)
+	}
 }
 
 func TestSearchFindsRenderersAndSonosGroups(t *testing.T) {
@@ -537,6 +583,61 @@ func TestAFailedGroupRequestKeepsTheGroup(t *testing.T) {
 	if got := lists.all(); !slices.Equal(got, []string{`{"id":"sonos:Living-room","name":"Living room + Hallway","speakers":2}`}) {
 		t.Errorf("lists %q", got)
 	}
+}
+
+// A start waits 6 seconds, so the next round is too late.
+func TestASpeakerIsAskedForItsGroupAgainInTheSameRound(t *testing.T) {
+	f := newFakeRenderer(t, "Kitchen", true)
+	f.topology = `<ZoneGroups>` + kitchen + `</ZoneGroups>`
+	var asked atomic.Int32
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if strings.Contains(r.Header.Get("Soapaction"), "#GetZoneGroupState") && asked.Add(1) == 1 {
+			panic(http.ErrAbortHandler)
+		}
+		f.ServeHTTP(w, r)
+	}))
+	f.Close()
+	f.Server = srv
+	answerSearches(t, f)
+	ssdp.every = time.Hour
+	lists, again := startSearch(t)
+	eventually(t, "the speaker", func() bool {
+		select {
+		case again <- struct{}{}: // as a start does that waits for it
+		default:
+		}
+		return strings.Contains(lists.get(), "Kitchen")
+	})
+}
+
+// Systems with more than about 20 speakers refuse to list their groups.
+func TestSpeakersOfALargeSystem(t *testing.T) {
+	kitchen, hall := newFakeRenderer(t, "Kitchen", true), newFakeRenderer(t, "Hallway", true)
+	for _, f := range []*fakeRenderer{kitchen, hall} {
+		f.refuses["GetZoneGroupState"] = "501"
+	}
+	hall.uri = "x-rincon:Kitchen"
+	rounds := answerSearches(t, kitchen, hall).rounds
+	lists, _ := startSearch(t)
+	eventually(t, "some rounds", func() bool { return rounds() > 3 })
+	const one, two = `{"id":"sonos:Kitchen","name":"Kitchen","speakers":0}`, `{"id":"sonos:Hallway","name":"Hallway","speakers":0}`
+	if got := lists.all(); !slices.Equal(got, []string{one}) {
+		t.Errorf("lists %q", got)
+	}
+	hall.set(func() { hall.uri = "" })
+	eventually(t, "both", func() bool { return strings.Contains(lists.get(), one) && strings.Contains(lists.get(), two) })
+}
+
+func TestASpeakerThatBecomesASurroundSpeakerIsNoLongerListed(t *testing.T) {
+	rear := newFakeRenderer(t, "Rear", true)
+	rear.topology = `<ZoneGroups><ZoneGroup Coordinator="Rear"><ZoneGroupMember UUID="Rear" ZoneName="Rear"/></ZoneGroup></ZoneGroups>`
+	answerSearches(t, rear)
+	lists, _ := startSearch(t)
+	eventually(t, "the speaker", func() bool { return lists.get() != "" })
+	rear.set(func() {
+		rear.topology = `<ZoneGroups><ZoneGroup Coordinator="Bar"><ZoneGroupMember UUID="Bar" ZoneName="TV"><Satellite UUID="Rear" ZoneName="TV" Invisible="1"/></ZoneGroupMember></ZoneGroup></ZoneGroups>`
+	})
+	eventually(t, "an empty list", func() bool { return lists.get() == "" })
 }
 
 func TestASpeakerWithoutAKnownGroupIsNotListed(t *testing.T) {
