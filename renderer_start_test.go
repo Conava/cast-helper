@@ -5,6 +5,7 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"os"
+	"path"
 	"path/filepath"
 	"slices"
 	"strings"
@@ -342,6 +343,78 @@ func wavFile(t *testing.T, name string, seconds int) string {
 		t.Skip("needs GStreamer")
 	}
 	return file
+}
+
+// The formats a device lists aren't always those it plays.
+func TestASongTheDeviceDoesntPlayIsConvertedOnce(t *testing.T) {
+	isolate(t)
+	file := wavFile(t, "a.wav", 2)
+	if !hasElement("flacenc") {
+		t.Skip("needs flacenc")
+	}
+	srv := httptest.NewServer(http.FileServer(http.Dir(filepath.Dir(file))))
+	defer srv.Close()
+	for name, c := range map[string]struct {
+		source  string
+		refuses func(f *fakeRenderer)
+		plays   bool
+	}{
+		"a file it refuses":     {file, func(f *fakeRenderer) { f.loads = onlyFLAC }, true},
+		"a link it refuses":     {srv.URL + "/a.wav", func(f *fakeRenderer) { f.loads = onlyFLAC }, true},
+		"a file it can't play":  {file, func(f *fakeRenderer) { f.after = brokenUnlessFLAC(f) }, true},
+		"a file, in any format": {file, func(f *fakeRenderer) { f.refuses["SetAVTransportURI"] = "714" }, false},
+	} {
+		t.Run(name, func(t *testing.T) {
+			f := newFakeRenderer(t, "Study", false)
+			f.sink += ",http-get:*:audio/wav:*,http-get:*:audio/x-wav:*"
+			c.refuses(f)
+			cast := castTo(t, f, queueOptions{}, 0, queueSource{Source: c.source})
+			if !c.plays {
+				if code := cast.waitEnd(t); code != "loadFailed" {
+					t.Errorf("ended with %q", code)
+				}
+				return
+			}
+			cast.playing(t, 0)
+			cast.wait(t, "FLAC", func(map[string]any) bool {
+				return f.has(func() bool {
+					return slices.ContainsFunc(f.fetched, func(got fetch) bool { return strings.HasPrefix(got.body, "fLaC") })
+				})
+			})
+			cast.noErrors(t)
+		})
+	}
+}
+
+func onlyFLAC(uri string) string {
+	if path.Ext(uri) != ".flac" {
+		return "714"
+	}
+	return ""
+}
+
+func brokenUnlessFLAC(f *fakeRenderer) func(string) {
+	return func(action string) {
+		if action == "Play" {
+			f.status = ""
+			if onlyFLAC(f.uri) != "" {
+				f.state, f.status = "STOPPED", "ERROR_OCCURRED"
+			}
+		}
+	}
+}
+
+// Without a converter, the song fails with why the device didn't play it, and
+// can be tried again.
+func TestASongThatCantBeConvertedEither(t *testing.T) {
+	f := newFakeRenderer(t, "Study", false)
+	f.refuses["SetAVTransportURI"] = "714"
+	cast := castTo(t, f, queueOptions{Repeat: "show"}, 0, song(t, "a.mp3"), song(t, "b.mp3"))
+	cast.waitError(t, "loadFailed")
+	f.set(func() { delete(f.refuses, "SetAVTransportURI") })
+	cast.playing(t, 1)
+	cast.control(command{Cmd: "previous"})
+	cast.playing(t, 0)
 }
 
 func TestLostRequestsAtTheStart(t *testing.T) {

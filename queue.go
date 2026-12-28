@@ -96,21 +96,23 @@ type queueSource struct {
 }
 
 type queueItem struct {
-	source   string // absolute path or http(s) link
-	title    string
-	named    bool   // the title came from the client, not the file or link
-	artist   string // songs
-	album    string
-	art      string
-	kind     string // image, video, audio, link, youtube
-	status   string // waiting, preparing, ready, failed
-	progress float64
-	media    mediaInfo
-	files    []string // temporary files to delete
-	origin   origin   // of the link
-	artFrom  origin   // of the cover's link
-	err      error
-	code     string
+	source    string // absolute path or http(s) link
+	title     string
+	named     bool   // the title came from the client, not the file or link
+	artist    string // songs
+	album     string
+	art       string
+	kind      string // image, video, audio, link, youtube
+	status    string // waiting, preparing, ready, failed
+	progress  float64
+	media     mediaInfo
+	files     []string // temporary files to delete
+	origin    origin   // of the link
+	artFrom   origin   // of the cover's link
+	err       error
+	code      string
+	refused   error // why the device didn't play it as it is; it is converted then
+	converted bool  // it is a song that didn't fit the device
 }
 
 // photo says whether the item stays on screen until the slideshow moves on. A

@@ -310,6 +310,7 @@ func (m *mediaSession) prepareRelay(ctx context.Context, it *queueItem) error {
 		return err
 	}
 	name, ok := m.renderer.accepts(ct)
+	ok = ok && it.refused == nil
 	media := mediaInfo{contentType: name, title: it.title}
 	switch {
 	case !ok && !isSong(ct):
@@ -392,7 +393,7 @@ func extByType(ct string) string {
 func (m *mediaSession) fitRenderer(ctx context.Context, it *queueItem, file, ct string) (string, string, error) {
 	ct = exactType(ct, file, headOf(file))
 	name, ok := m.renderer.accepts(ct)
-	if ok && !(m.dev.upnp.sonos && isSong(ct) && m.tooFine(probeSound(file))) {
+	if ok && it.refused == nil && !(m.dev.upnp.sonos && isSong(ct) && m.tooFine(probeSound(file))) {
 		return file, name, nil
 	}
 	unsupported := fmt.Errorf("%s doesn't play %s", m.dev.Name, ct)
@@ -404,7 +405,11 @@ func (m *mediaSession) fitRenderer(ctx context.Context, it *queueItem, file, ct 
 			return "", "", unsupported
 		}
 	}
-	return m.convertSong(ctx, it, file)
+	out, name, err := m.convertSong(ctx, it, file)
+	m.mu.Lock()
+	it.converted = err == nil
+	m.mu.Unlock()
+	return out, name, err
 }
 
 const (
@@ -705,6 +710,9 @@ func (l *rendererLoop) show(i int) {
 	it := m.showing(i)
 	m.st = playerStatus{PlayerState: "BUFFERING", CurrentTime: m.startOf(it), at: time.Now()}
 	status, code, err, title := it.status, it.code, it.err, it.title
+	if status == "failed" && it.refused != nil { // converting it didn't help, as it is it may play another time
+		it.status, code, err = "ready", "loadFailed", it.refused
+	}
 	m.mu.Unlock()
 	debugf("showing %d of %d: %q (%s)", i+1, len(m.items), title, status)
 	switch status {
@@ -752,12 +760,27 @@ func (l *rendererLoop) failed(code string, err error) {
 	l.advance = time.After(2 * rendererPoll)
 }
 
-// notPlayed gives up on what the device was given.
+// notPlayed gives up on what the device was given. A song gets a second try
+// first, converted: not every device lists what it really plays.
 func (l *rendererLoop) notPlayed(err error) {
-	if title := l.playing.media.title; title != "" {
-		err = fmt.Errorf("%s: %w", title, err)
+	m, g := l.m, l.playing
+	if g.media.title != "" {
+		err = fmt.Errorf("%s: %w", g.media.title, err)
 	}
-	l.failed("loadFailed", err)
+	m.mu.Lock()
+	again := isSong(g.media.contentType) && g.item.refused == nil && !g.item.converted && g.item.status == "ready"
+	if again {
+		g.item.refused, g.item.status = err, "waiting"
+	}
+	m.mu.Unlock()
+	if !again {
+		l.failed("loadFailed", err)
+		return
+	}
+	debugf("renderer: %v, so it is converted", err)
+	l.stop()
+	l.playing, l.next = nil, nil
+	l.show(m.index)
 }
 
 // take notes what the device has to play from now on.
