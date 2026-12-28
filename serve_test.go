@@ -8,6 +8,7 @@ import (
 	"os/exec"
 	"path/filepath"
 	"runtime"
+	"slices"
 	"strconv"
 	"strings"
 	"syscall"
@@ -30,23 +31,49 @@ func TestMain(m *testing.M) {
 		main()
 		os.Exit(0)
 	}
-	if os.Getenv("CAST_TEST_REGISTRY") == "" {
+	if os.Getenv("GST_REGISTRY") == "" || !registryFolder(os.Getenv(ownRegistry)) {
 		restartWithOwnRegistry()
 	}
 	code := m.Run()
-	if os.Getenv("CAST_TEST_REGISTRY") == strconv.Itoa(os.Getpid()) { // not a child of a test
-		os.RemoveAll(filepath.Dir(os.Getenv("GST_REGISTRY")))
+	if dir := os.Getenv(ownRegistry); registryFolder(dir) && os.Getenv(registryOwner) == strconv.Itoa(os.Getpid()) { // not a child of a test
+		os.RemoveAll(dir)
 	}
 	os.Exit(code)
+}
+
+const (
+	registryPrefix = "cast-test-registry-"
+	ownRegistry    = "CAST_TEST_REGISTRY"       // the folder made for the tests
+	registryOwner  = "CAST_TEST_REGISTRY_OWNER" // the process that deletes it
+)
+
+// registryFolder says whether a path is one restartWithOwnRegistry makes. No
+// other one may be deleted, wherever the path comes from.
+func registryFolder(dir string) bool {
+	st, err := os.Lstat(dir)
+	return err == nil && st.IsDir() && dir == filepath.Clean(dir) &&
+		filepath.Dir(dir) == filepath.Clean(os.TempDir()) && strings.HasPrefix(filepath.Base(dir), registryPrefix)
+}
+
+// withoutRegistry drops the variables that name a registry. GStreamer and Go
+// take the first of two entries with the same name.
+func withoutRegistry(env []string) []string {
+	return slices.DeleteFunc(slices.Clone(env), func(entry string) bool {
+		name, _, _ := strings.Cut(entry, "=")
+		return slices.Contains([]string{"GST_REGISTRY", "GST_REGISTRY_1_0", ownRegistry, registryOwner}, name)
+	})
 }
 
 // restartWithOwnRegistry keeps the tests away from GStreamer's registry file,
 // which all apps of the user share. GStreamer reads the variable when it starts,
 // so the process starts over with it. A copy saves scanning every plugin.
 func restartWithOwnRegistry() {
-	dir, err := os.MkdirTemp("", "cast-test-registry-")
+	dir, err := os.MkdirTemp("", registryPrefix)
 	if err != nil {
 		panic(err)
+	}
+	if !registryFolder(dir) { // it would start over for ever
+		panic("the folder for temporary files can't be used: " + dir)
 	}
 	file := filepath.Join(dir, "registry.bin")
 	if cache, err := os.UserCacheDir(); err == nil {
@@ -57,9 +84,59 @@ func restartWithOwnRegistry() {
 	}
 	self, err := os.Executable()
 	if err == nil {
-		err = syscall.Exec(self, os.Args, append(os.Environ(), "GST_REGISTRY="+file, "CAST_TEST_REGISTRY="+strconv.Itoa(os.Getpid())))
+		err = syscall.Exec(self, os.Args, append(withoutRegistry(os.Environ()), "GST_REGISTRY="+file, ownRegistry+"="+dir, registryOwner+"="+strconv.Itoa(os.Getpid())))
 	}
 	panic(err)
+}
+
+// The tests delete the registry they made, and nothing they were given.
+func TestTheTestsDeleteOnlyTheirOwnRegistry(t *testing.T) {
+	self, err := os.Executable()
+	if err != nil {
+		t.Fatal(err)
+	}
+	for name, given := range map[string][]string{
+		"a registry":                           {"GST_REGISTRY=$victim/registry.bin"},
+		"a registry under its other name":      {"GST_REGISTRY_1_0=$victim/registry.bin"},
+		"a forged folder":                      {"GST_REGISTRY=$victim/registry.bin", ownRegistry + "=$victim"},
+		"a forged folder and owner":            {"GST_REGISTRY=$victim/registry.bin", ownRegistry + "=$victim", registryOwner + "=$pid"},
+		"a folder with the name elsewhere":     {ownRegistry + "=$victim/" + registryPrefix + "1", registryOwner + "=$pid"},
+		"a way out of the temporary folder":    {ownRegistry + "=$tmp/" + registryPrefix + "2/../../victim", registryOwner + "=$pid"},
+		"a link with the name":                 {ownRegistry + "=$tmp/" + registryPrefix + "3", registryOwner + "=$pid"},
+		"the folder of another test run":       {ownRegistry + "=$tmp/" + registryPrefix + "2", registryOwner + "=1"},
+		"a process number instead of a folder": {"GST_REGISTRY=$victim/registry.bin", ownRegistry + "=$pid"},
+	} {
+		for _, run := range []string{"^$", "^TestLookAhead$"} {
+			t.Run(name+", run "+run, func(t *testing.T) {
+				dir := t.TempDir()
+				victim, tmp := filepath.Join(dir, "victim"), filepath.Join(dir, "tmp")
+				others := []string{filepath.Join(victim, "notes.txt"), filepath.Join(victim, registryPrefix+"1", "notes.txt"), filepath.Join(tmp, registryPrefix+"2", "notes.txt")}
+				for _, file := range others {
+					os.MkdirAll(filepath.Dir(file), 0o700)
+					os.WriteFile(file, []byte("keep"), 0o600)
+				}
+				os.Symlink(victim, filepath.Join(tmp, registryPrefix+"3"))
+				before, _ := os.ReadDir(tmp)
+
+				// The shell knows the process number before the tests start.
+				script := `pid=$$; for entry in "$@"; do export "$(eval "echo \"$entry\"")"; done; exec "$self" -test.run "$run"`
+				cmd := exec.Command("sh", append([]string{"-c", script, "sh"}, given...)...)
+				cmd.Env = append(withoutRegistry(os.Environ()), "TMPDIR="+tmp, "victim="+victim, "tmp="+tmp, "self="+self, "run="+run)
+				cmd.Dir = dir
+				if out, err := cmd.CombinedOutput(); err != nil {
+					t.Fatalf("%v: %s", err, out)
+				}
+				for _, file := range others {
+					if b, err := os.ReadFile(file); err != nil || string(b) != "keep" {
+						t.Errorf("%s: %v", strings.TrimPrefix(file, dir), err)
+					}
+				}
+				if after, _ := os.ReadDir(tmp); len(after) != len(before) {
+					t.Errorf("left %v", after)
+				}
+			})
+		}
+	}
 }
 
 func TestTwoClientsShareOneServer(t *testing.T) {
