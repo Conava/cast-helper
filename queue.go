@@ -70,6 +70,7 @@ type mediaSession struct {
 	loaded    *queueItem // what st is about: another item is shown while that is prepared, or failed
 	startItem *queueItem // begins at startAt, until the device has been told
 	startAt   float64
+	early     []request // for the current item, which the device hasn't loaded yet
 	orders    *orders   // commands for a DLNA renderer or Sonos speaker
 	renderer  *renderer // while playing on a DLNA renderer or Sonos speaker
 }
@@ -359,10 +360,25 @@ func (m *mediaSession) unread() (left []command) {
 	}
 }
 
-// send issues a media command for the loaded media.
+// request is a media command for one item.
+type request struct {
+	it    *queueItem
+	typ   string
+	extra map[string]any
+}
+
+// send issues a media command for the loaded media, or keeps it until that is
+// loaded.
 func (m *mediaSession) send(typ string, extra map[string]any) {
 	m.mu.Lock()
 	c, tr, sid := m.cast, m.transport, m.st.SessionID
+	if sid == 0 {
+		cur := m.items[m.index]
+		m.early = slices.DeleteFunc(m.early, func(r request) bool {
+			return r.it != cur || r.typ == typ || r.typ == "PLAY" && typ == "PAUSE" || r.typ == "PAUSE" && typ == "PLAY"
+		})
+		m.early = append(m.early, request{cur, typ, extra})
+	}
 	m.requestID++
 	id := m.requestID
 	m.mu.Unlock()
@@ -374,6 +390,23 @@ func (m *mediaSession) send(typ string, extra map[string]any) {
 		req[k] = v
 	}
 	c.send(tr, nsMedia, req)
+}
+
+// sendEarly issues what came before the current item was loaded.
+func (m *mediaSession) sendEarly() {
+	m.mu.Lock()
+	var now []request
+	if m.st.SessionID != 0 && m.st.PlayerState != "IDLE" && m.loaded == m.items[m.index] {
+		now, m.early = m.early, nil
+	}
+	now = slices.DeleteFunc(now, func(r request) bool { return r.it != m.loaded })
+	for _, r := range now {
+		m.paused = m.paused || r.typ == "PAUSE"
+	}
+	m.mu.Unlock()
+	for _, r := range now {
+		m.send(r.typ, r.extra)
+	}
 }
 
 func (m *mediaSession) run() (code string, err error) {
@@ -775,6 +808,7 @@ func (m *mediaSession) run() (code string, err error) {
 				cur := m.items[m.index]
 				title, photo := cur.title, cur.photo()
 				m.mu.Unlock()
+				m.sendEarly()
 				m.player.update(m)
 				if pending != nil && idle != "CANCELLED" {
 					continue // the one before may go on or end meanwhile

@@ -727,3 +727,57 @@ func TestAMoveThatWaitsForAirPlayCanBeOvertaken(t *testing.T) {
 		})
 	}
 }
+
+// The device can only be told once it has loaded the item.
+func TestCommandsBeforeAnItemIsLoadedReachIt(t *testing.T) {
+	seek := func(to float64) command { return command{Cmd: "seek", Position: to} }
+	pause, resume, next := command{Cmd: "pause"}, command{Cmd: "resume"}, command{Cmd: "next"}
+	for name, c := range map[string]struct {
+		sent  []command
+		load  string // the last one
+		state string
+		at    float64
+	}{
+		"a pause":                     {[]command{pause}, "a.mp4", "PAUSED", 0},
+		"a pause taken back":          {[]command{pause, resume}, "a.mp4", "PLAYING", 0},
+		"the last seek":               {[]command{seek(20), seek(30)}, "a.mp4", "PLAYING", 30},
+		"none for another item":       {[]command{pause, seek(30), next}, "b.mp4", "PLAYING", 0},
+		"one for the item it goes to": {[]command{next, seek(30)}, "b.mp4", "PLAYING", 30},
+	} {
+		t.Run(name, func(t *testing.T) {
+			isolate(t)
+			tv := newFakeTV(t)
+			m := newMediaSession(newHelper(), device{ID: "tv", Host: "127.0.0.1", Port: tv.port, Protocols: []string{"chromecast"}}, asSources(linkA, linkB), 0, queueOptions{})
+			for _, c := range c.sent {
+				m.control(c)
+			}
+			go m.run()
+			t.Cleanup(func() { m.Stop(); m.Wait(5 * time.Second) })
+			done := func() bool {
+				_, loads := tv.log()
+				st := m.status()
+				return len(loads) > 0 && loads[len(loads)-1] == c.load && st["playerState"] == c.state && st["paused"] == (c.state == "PAUSED") && st["position"] == c.at
+			}
+			eventually(t, "the commands took effect", done)
+			if early(func() bool { return !done() }) {
+				t.Errorf("it changed again: %v", m.status())
+			}
+		})
+	}
+}
+
+// Loading takes the hold off for a song, so the pause that comes after it has
+// to put it back.
+func TestAPauseDuringAConversionHolds(t *testing.T) {
+	m := newMediaSession(newHelper(), device{}, asSources(linkA), 0, queueOptions{})
+	m.send("PAUSE", nil)
+	m.sendEarly()
+	if m.paused || len(m.early) != 1 {
+		t.Error("sent before the song was loaded")
+	}
+	m.loaded, m.st = m.items[0], playerStatus{SessionID: 1, PlayerState: "BUFFERING"}
+	m.sendEarly()
+	if !m.paused || len(m.early) > 0 {
+		t.Errorf("held: %v, %d still to send", m.paused, len(m.early))
+	}
+}
