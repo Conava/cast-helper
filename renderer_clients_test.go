@@ -20,6 +20,32 @@ func (e *testEvents) told() (sessions []map[string]any) {
 	return sessions
 }
 
+func TestAnItemTheDeviceDoesntPlayIsShownAsOver(t *testing.T) {
+	f := newFakeRenderer(t, "Study", false)
+	cast := castTo(t, f, queueOptions{}, 0, song(t, "a.mp3"), song(t, "b.mp3"))
+	cast.playing(t, 0)
+	cast.mu.Lock()
+	a := cast.items[0].media.url
+	cast.mu.Unlock()
+	cast.server().note(strings.TrimPrefix(a, cast.server().url("")), true)
+	f.set(func() { f.state = "STOPPED" })
+	cast.waitError(t, "loadFailed")
+	cast.shows(t, 1)
+	failed := false
+	for _, s := range cast.events.told() {
+		switch {
+		case s == nil:
+			failed = true
+		case failed && s["index"] == 0.0:
+			if s["playerState"] != "IDLE" {
+				t.Errorf("after the error it is %v", s["playerState"])
+			}
+			return
+		}
+	}
+	t.Error("only the error was sent")
+}
+
 func TestAnItemThatLoadsIsntBeingConverted(t *testing.T) {
 	f := newFakeRenderer(t, "TV", false)
 	cast := castTo(t, f, queueOptions{}, 0, song(t, "a.mp3"), song(t, "b.mp3"))

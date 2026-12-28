@@ -719,6 +719,7 @@ func (l *rendererLoop) failed(code string, err error) {
 	}
 	m.h.emitError(code, err)
 	l.advance = time.After(2 * rendererPoll)
+	l.changed()
 }
 
 // notPlayed gives up on what the device was given. A song gets a second try

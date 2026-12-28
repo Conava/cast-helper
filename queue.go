@@ -688,6 +688,7 @@ func (m *mediaSession) run() (code string, err error) {
 			pending, unreachable = it, nil // the device has nothing to fetch meanwhile
 		}
 		m.prepareAhead()
+		m.player.update(m)
 		m.h.emitState()
 	}
 	// step moves by delta, wrapping while the show repeats; it reports false at an

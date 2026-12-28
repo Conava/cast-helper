@@ -139,6 +139,18 @@ func TestMprisPlaysWhileASongLoads(t *testing.T) {
 	}
 }
 
+func TestMprisShowsAFailedItem(t *testing.T) {
+	_, player := privateBus(t)
+	c := startCast(t, queueOptions{}, 0, linkA, "/nonexistent/b.mp4")
+	c.playing(t)
+	c.wait(t, "failed item", func() bool { return c.status()["queue"].([]map[string]any)[1]["status"] == "failed" })
+	c.control(command{Cmd: "next"})
+	c.wait(t, "its title", func() bool {
+		md, _ := property(player, "Metadata").(map[string]dbus.Variant)
+		return md["xesam:title"].Value() == "b.mp4" && property(player, "PlaybackStatus") == "Paused"
+	})
+}
+
 func TestMprisButtonsFollowAnEdit(t *testing.T) {
 	_, player := privateBus(t)
 	c := startCast(t, queueOptions{}, 0, linkA)
