@@ -181,7 +181,8 @@ type helper struct {
 	noCast       []string
 	stopDiscover context.CancelFunc
 	searchAgain  chan struct{} // makes the search for renderers ask again at once
-	searchDone   chan struct{} // closed once that search has given back its port
+	portFree     chan struct{} // closed once that search has given back its port
+	searchDone   chan struct{} // closed once nothing of this search and the ones before runs
 	listShown    bool          // some client shows the device list
 	lookups      int           // starts waiting for their device
 	sess         activeSession
@@ -500,16 +501,20 @@ func (h *helper) updateDiscoveryLocked() {
 	if wanted && h.stopDiscover == nil {
 		ctx, cancel := context.WithCancel(context.Background())
 		h.stopDiscover = cancel
-		settings, again, last, done := ssdp, make(chan struct{}, 1), h.searchDone, make(chan struct{})
-		h.searchAgain, h.searchDone = again, done
-		go func() {
-			defer close(done)
-			if last != nil {
-				<-last
+		settings, again := ssdp, make(chan struct{}, 1)
+		lastPort, portFree := h.portFree, make(chan struct{})
+		last, done := h.searchDone, make(chan struct{})
+		h.searchAgain, h.portFree, h.searchDone = again, portFree, done
+		var running sync.WaitGroup
+		// Not the whole last search: looking for missing packages can take a while.
+		running.Go(func() {
+			defer close(portFree)
+			if lastPort != nil {
+				<-lastPort
 			}
 			searchRenderers(ctx, settings, again, func(devs []device) { h.setFound(ctx, "upnp", devs, nil) })
-		}()
-		go func() {
+		})
+		running.Go(func() {
 			err := discover(ctx, func(devs []device, noCast []string) { h.setFound(ctx, "mdns", devs, noCast) })
 			if err != nil && ctx.Err() == nil {
 				if missing := need("discovery"); missing != nil {
@@ -518,6 +523,13 @@ func (h *helper) updateDiscoveryLocked() {
 					h.emitError("avahi", err)
 				}
 			}
+		})
+		go func() {
+			running.Wait()
+			if last != nil {
+				<-last
+			}
+			close(done)
 		}()
 	}
 	if !wanted && h.stopDiscover != nil {

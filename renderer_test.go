@@ -503,6 +503,7 @@ func TestCastingToAFoundRenderer(t *testing.T) {
 	f := newFakeRenderer(t, "Study", false)
 	answerSearches(t, f)
 	h := newHelper()
+	waitForSearches(t, h)
 	events := &testEvents{}
 	in, out := io.Pipe()
 	served := make(chan struct{})

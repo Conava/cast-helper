@@ -340,6 +340,26 @@ func answerSearches(t *testing.T, fakes ...*fakeRenderer) *searches {
 	return s
 }
 
+// waitForSearches makes a test last until its searches have ended, so that they
+// can't get in the way of the next one. The test has to end them itself.
+func waitForSearches(t *testing.T, h *helper) {
+	t.Helper()
+	t.Cleanup(func() {
+		eventually(t, "the search ends", func() bool { h.mu.Lock(); defer h.mu.Unlock(); return h.stopDiscover == nil })
+		h.mu.Lock()
+		done := h.searchDone
+		h.mu.Unlock()
+		if done == nil {
+			return
+		}
+		select {
+		case <-done:
+		case <-time.After(30 * time.Second):
+			t.Error("something of the search still runs")
+		}
+	})
+}
+
 func foundAt(location string) []byte {
 	return fmt.Appendf(nil, "HTTP/1.1 200 OK\r\nST: x\r\nLOCATION: %s\r\n\r\n", location)
 }

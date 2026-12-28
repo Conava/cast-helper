@@ -88,6 +88,7 @@ func TestStaleRemuxCleanupSparesRunningHelpers(t *testing.T) {
 func TestDiscoveryLastsAsLongAsAnyLookup(t *testing.T) {
 	t.Setenv("DBUS_SYSTEM_BUS_ADDRESS", "unix:path=/nonexistent")
 	h := newHelper()
+	waitForSearches(t, h)
 	found := map[string]chan string{}
 	for _, id := range []string{"first", "second"} {
 		c := make(chan string, 1)

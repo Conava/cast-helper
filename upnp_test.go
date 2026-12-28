@@ -1013,6 +1013,7 @@ func TestASearchWaitsForThePortOfTheLastOne(t *testing.T) {
 		return nil
 	}
 	h := newHelper()
+	waitForSearches(t, h)
 	c := newClient(io.Discard, nil)
 	h.clients[c] = true
 	h.setDiscovery(c, true)
@@ -1026,7 +1027,6 @@ func TestASearchWaitsForThePortOfTheLastOne(t *testing.T) {
 	close(release)
 	<-starts
 	h.setDiscovery(c, false)
-	<-h.searchDone
 }
 
 func TestNetworksToSearch(t *testing.T) {
@@ -1089,6 +1089,7 @@ func TestALookupDoesntWaitForTheNextRound(t *testing.T) {
 	rounds := answerSearches(t, f).rounds
 	ssdp.every = time.Hour
 	h := newHelper()
+	waitForSearches(t, h)
 	c := newClient(io.Discard, nil)
 	h.clients[c] = true
 	h.setDiscovery(c, true)
@@ -1102,6 +1103,7 @@ func TestALookupDoesntWaitForTheNextRound(t *testing.T) {
 func TestTheDeviceOfACastIsForgottenWithTheListClosed(t *testing.T) {
 	t.Setenv("DBUS_SYSTEM_BUS_ADDRESS", "unix:path=/nonexistent")
 	h := newHelper()
+	waitForSearches(t, h)
 	c := newClient(io.Discard, nil)
 	h.clients[c] = true
 	h.setDiscovery(c, true)
