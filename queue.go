@@ -905,7 +905,14 @@ func (m *mediaSession) run() (code string, err error) {
 				}
 				cur := m.items[m.index]
 				title, photo := cur.title, cur.photo()
+				passedOver := cur.status == "failed" && cur != m.loaded
 				m.mu.Unlock()
+				if passedOver { // the item before had not answered its LOAD yet
+					m.silence()
+					if err != nil {
+						continue // it doesn't matter any more
+					}
+				}
 				m.sendEarly()
 				m.player.update(m)
 				if pending != nil && idle != "CANCELLED" {

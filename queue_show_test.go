@@ -338,3 +338,22 @@ func TestAPauseDuringAFailedItemIsOverWithASkip(t *testing.T) {
 		t.Errorf("state %v", st)
 	}
 }
+
+func TestAnItemThatStillLoadedWhenAFailedOneIsShown(t *testing.T) {
+	isolate(t)
+	tv := newFakeTV(t)
+	tv.silent = true
+	c := startCastOn(t, tv, queueOptions{}, 0, linkA, "/nonexistent/b.mp4")
+	c.waitLoads(t, 1)
+	c.wait(t, "failed item", func() bool { return c.status()["queue"].([]map[string]any)[1]["status"] == "failed" })
+	c.control(command{Cmd: "next"})
+	c.waitError(t, "unsupportedFile")
+	tv.mu.Lock()
+	answer := tv.answer
+	tv.mu.Unlock()
+	answer()
+	c.wait(t, "silence", func() bool { tv.mu.Lock(); defer tv.mu.Unlock(); return tv.silenced == 1 })
+	if st := c.status(); st["playerState"] != "IDLE" {
+		t.Errorf("state %v", st)
+	}
+}
