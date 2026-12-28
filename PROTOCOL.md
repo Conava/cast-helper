@@ -252,4 +252,4 @@ Playback:
 - A device has 30 seconds to start an item, or 60 while it says that it is loading. After that a song is converted, if it wasn't yet, and anything else fails with `loadFailed`.
 - A slow device can take seconds to follow a command. Commands sent meanwhile are merged, so several `next` become one step. `stop` and `volume` don't wait.
 - A `pause` or `seek` that the device can't follow yet, because an item is loading or the network is gone, is carried out later.
-- If somebody stops the playback on the device or plays something else there, the cast ends with `receiverStopped`. If the device doesn't answer for 30 seconds, it ends with `deviceLost`, and sooner if nothing has played yet.
+- If somebody stops the playback on the device or plays something else there, the cast ends with `receiverStopped`. If the device doesn't answer for 30 to 36 seconds, it ends with `deviceLost`, and sooner if nothing has played yet.

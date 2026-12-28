@@ -461,10 +461,11 @@ type rendererLoop struct {
 	since   time.Time // when it began to say so
 	heard   string    // the same with whose address it named, for the log
 	polls   int
-	touched bool      // it was given something of ours, so it is stopped at the end
-	played  bool      // some item of this cast has
-	misses  int       // unanswered requests in a row
-	silent  time.Time // when the first of them was
+	touched bool // it was given something of ours, so it is stopped at the end
+	played  bool // some item of this cast has
+	misses  int  // unanswered requests in a row
+
+	lastHeard time.Time // when it answered last
 
 	failures int // items in a row that didn't play
 
@@ -483,21 +484,27 @@ func (l *rendererLoop) end(code string, err error) {
 // got its first item is given up on sooner.
 func (l *rendererLoop) answered(err error) bool {
 	if err == nil || refused(err) {
-		l.misses = 0
+		l.misses, l.lastHeard = 0, time.Now()
 		return true
 	}
 	if l.m.ctx.Err() == nil {
-		if l.misses++; l.misses == 1 {
-			l.silent = time.Now()
-		}
-		if l.touched && !l.played && l.misses >= startMisses || time.Since(l.silent) >= lostAfter {
+		l.misses++
+		if l.touched && !l.played && l.misses >= startMisses || time.Since(l.lastHeard) >= lostAfter {
 			l.end("deviceLost", err)
 		}
 	}
 	return false
 }
 
-// do gives the device an order. One that is still busy with it counts as there.
+// busy notes that the device didn't answer an order in time, which counts as a
+// sign of it unless a question got no answer before.
+func (l *rendererLoop) busy() {
+	if l.misses == 0 {
+		l.lastHeard = time.Now()
+	}
+}
+
+// do gives the device an order.
 func (l *rendererLoop) do(action string, args ...string) error {
 	about := ""
 	if len(args) > 1 {
@@ -515,7 +522,9 @@ func (l *rendererLoop) do(action string, args ...string) error {
 	} else { // it names the action
 		debugf("renderer: %v %s", err, about)
 	}
-	if !stillBusy(err) {
+	if stillBusy(err) {
+		l.busy()
+	} else {
 		l.answered(err)
 	}
 	return err
@@ -571,7 +580,7 @@ func (m *mediaSession) runRenderer(undo *cleanups, stopped func(string, error) (
 	m.renderer = r
 	m.mu.Unlock()
 
-	l := &rendererLoop{m: m, r: r, state: "unknown"}
+	l := &rendererLoop{m: m, r: r, state: "unknown", lastHeard: time.Now()}
 	if info, err := r.transport(m.ctx, "GetTransportInfo"); err == nil {
 		l.now(playerStates[info["CurrentTransportState"]])
 	}
