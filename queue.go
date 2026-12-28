@@ -687,7 +687,9 @@ func (m *mediaSession) run() (code string, err error) {
 		m.prepareAhead()
 		m.h.emitState()
 	}
-	// step moves by delta, wrapping while the show repeats; it reports false at an end.
+	// step moves by delta, wrapping while the show repeats; it reports false at an
+	// end. Like every command for another item, it gives the device the full time
+	// to fetch that. A slideshow doesn't start this wait over.
 	step := func(delta int) bool {
 		m.mu.Lock()
 		if youtube {
@@ -698,6 +700,7 @@ func (m *mediaSession) run() (code string, err error) {
 		if i < 0 {
 			return false
 		}
+		unreachable = nil
 		show(i)
 		return true
 	}
@@ -799,6 +802,7 @@ func (m *mediaSession) run() (code string, err error) {
 				step(-1)
 			case "jump":
 				if c.Index >= 0 && c.Index < len(m.items) {
+					unreachable = nil
 					show(c.Index)
 				}
 			case "edit":
@@ -831,6 +835,7 @@ func (m *mediaSession) run() (code string, err error) {
 					if youtube && !switchApp(false) {
 						continue
 					}
+					unreachable = nil
 					show(m.index)
 					continue
 				}

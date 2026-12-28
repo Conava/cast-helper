@@ -398,3 +398,29 @@ func TestAPauseAndAResumeOnTheTV(t *testing.T) {
 	send(map[string]any{"playerState": "PLAYING"})
 	c.wait(t, "resume there", func() bool { return c.status()["paused"] == false }) // or a media key would resume it again
 }
+
+func TestASkipGivesAChromecastTimeToFetch(t *testing.T) {
+	isolate(t)
+	setFor(t, &unreachableAfter, 1200*time.Millisecond)
+	for name, skip := range map[string]command{"next": {Cmd: "next"}, "jump": {Cmd: "jump", Index: 1}, "edit": {Cmd: "edit", sources: asSources(linkA, linkB)}} {
+		t.Run(name, func(t *testing.T) {
+			a, b := mediaFile(t, "a.mp4"), mediaFile(t, "b.mp4")
+			c := startCast(t, queueOptions{}, 0, a, b, a)
+			if name == "edit" {
+				skip.sources = asSources(b)
+			}
+			c.waitLoads(t, 1) // the fake TV fetches nothing
+			c.wait(t, "second item", func() bool { return c.status()["queue"].([]map[string]any)[1]["status"] == "ready" })
+			time.Sleep(unreachableAfter / 2)
+			skipped := time.Now()
+			c.control(skip)
+			select {
+			case <-c.ended:
+			case <-time.After(30 * time.Second):
+			}
+			if d := time.Since(skipped); c.code != "serverUnreachable" || d < unreachableAfter {
+				t.Errorf("ended with %q %v after the skip", c.code, d)
+			}
+		})
+	}
+}

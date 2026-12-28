@@ -1361,8 +1361,11 @@ func (l *rendererLoop) seek(to float64) error {
 	return nil
 }
 
-// newItem drops what was meant for the item shown until now.
+// newItem drops what was meant for the item shown until now, when a command asks
+// for another one. The device gets the full time to fetch that. A slideshow that
+// goes on by itself doesn't start this wait over, or it would never end.
 func (l *rendererLoop) newItem() {
+	l.unreachable = nil
 	l.m.hold.Store(false)
 	l.m.orders.forget(forOneItem...)
 }

@@ -602,6 +602,21 @@ func TestTheDeviceNeedsntFetchWhileTheNextItemIsPrepared(t *testing.T) {
 	}
 }
 
+func TestASkipGivesTheDeviceTimeToFetch(t *testing.T) {
+	setFor(t, &unreachableAfter, time.Second)
+	f := newFakeRenderer(t, "TV", false)
+	f.deaf = true
+	cast := castTo(t, f, queueOptions{}, 0, song(t, "a.mp3"), song(t, "b.mp3"))
+	cast.playing(t, 0)
+	cast.prepared(t, 1)
+	time.Sleep(unreachableAfter / 2)
+	skipped := time.Now()
+	cast.control(command{Cmd: "next"})
+	if code, d := cast.waitEnd(t), time.Since(skipped); code != "serverUnreachable" || d < unreachableAfter {
+		t.Errorf("ended with %q %v after the skip", code, d)
+	}
+}
+
 // Skipping from photo to photo doesn't start the wait over.
 func TestASlideshowOnADeviceThatCantReachThisComputer(t *testing.T) {
 	setFor(t, &unreachableAfter, 1500*time.Millisecond)
