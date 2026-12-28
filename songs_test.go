@@ -183,11 +183,12 @@ func TestSongsADeviceDoesntPlayAreConverted(t *testing.T) {
 		dlna                          bool // else Sonos
 		want                          string
 	}{
-		"Opus":                            {"a.opus", "48000", "2", "opusenc ! oggmux", sonos, false, "converted"},
-		"Opus named .ogg":                 {"a.ogg", "48000", "2", "opusenc ! oggmux", sonos, false, "converted"},
+		"Opus":            {"a.opus", "48000", "2", "opusenc ! oggmux", sonos, false, "converted"},
+		"Opus named .ogg": {"a.ogg", "48000", "2", "opusenc ! oggmux", sonos, false, "converted"},
+		"Vorbis on a device with Opus in Ogg only": {"a.ogg", "44100", "2", "vorbisenc ! oggmux", `http-get:*:audio/ogg;codecs=opus:*,http-get:*:audio/flac:*`, true, "converted"},
 		"Vorbis":                          {"a.ogg", "44100", "2", "vorbisenc ! oggmux", sonos, false, "application/ogg"},
 		"Opus on a device that lists it":  {"a.opus", "48000", "2", "opusenc ! oggmux", "http-get:*:audio/opus:*,http-get:*:audio/flac:*", true, "audio/opus"},
-		"Opus listed as a codec":          {"a.opus", "48000", "2", "opusenc ! oggmux", `http-get:*:audio/ogg;codecs=opus:*,http-get:*:audio/flac:*`, true, "audio/opus"},
+		"Opus listed as a codec":          {"a.opus", "48000", "2", "opusenc ! oggmux", `http-get:*:audio/x-ogg;codecs=OPUS:*,http-get:*:audio/flac:*`, true, "audio/x-ogg"},
 		"Opus on a device without a list": {"a.opus", "48000", "2", "opusenc ! oggmux", "", true, "audio/ogg"},
 		"AAC":                             {"a.aac", "44100", "2", "avenc_aac ! aacparse ! audio/mpeg,stream-format=adts", sonos, false, "audio/aac"},
 		"AAC on a device with MP4 only":   {"a.aac", "44100", "2", "avenc_aac ! aacparse ! audio/mpeg,stream-format=adts", "http-get:*:audio/mp4:*,http-get:*:audio/flac:*", true, "converted"},

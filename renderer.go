@@ -155,10 +155,13 @@ func playableTypes(sink string) (types []string) {
 			continue
 		}
 		t, _, _ := strings.Cut(strings.ToLower(strings.TrimSpace(f[2])), ";")
-		if strings.Contains(strings.ToLower(f[2]), "opus") && slices.Contains(namesOf("audio/ogg"), t) {
-			t = "audio/opus" // "audio/ogg;codecs=opus"
+		if t != "*" && t != "*/*" && !strings.HasSuffix(t, "/*") && !isMediaType(t) {
+			continue
 		}
-		if (t == "*" || t == "*/*" || strings.HasSuffix(t, "/*") || isMediaType(t)) && !slices.Contains(types, t) {
+		if strings.Contains(strings.ToLower(f[2]), "opus") && slices.Contains(namesOf("audio/ogg"), t) {
+			t += opusIn
+		}
+		if !slices.Contains(types, t) {
 			types = append(types, t)
 		}
 	}
@@ -206,6 +209,8 @@ func namesOf(ct string) []string {
 	return []string{ct}
 }
 
+const opusIn = ";codecs=opus" // after the name of an Ogg type in a sink
+
 // accepts finds the name the device has for a media type, if it plays it. A
 // device that lists nothing gets everything, and so does a Chromecast.
 func (r *renderer) accepts(ct string) (string, bool) {
@@ -219,6 +224,13 @@ func (r *renderer) accepts(ct string) (string, bool) {
 	for _, name := range namesOf(ct) {
 		if slices.Contains(r.sink, name) {
 			return name, true
+		}
+	}
+	if ct == "audio/opus" {
+		for _, name := range namesOf("audio/ogg") {
+			if slices.Contains(r.sink, name+opusIn) {
+				return name, true
+			}
 		}
 	}
 	kind, _, _ := strings.Cut(ct, "/")
