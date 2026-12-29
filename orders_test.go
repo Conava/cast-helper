@@ -65,7 +65,7 @@ func TestMissedCommands(t *testing.T) {
 		for _, w := range c.later {
 			o.add(command{Cmd: w}, 3)
 		}
-		o.again()
+		o.again(func(command, refusal) bool { return true })
 		if got := names(o); !slices.Equal(got, c.want) {
 			t.Errorf("%s: %v, want %v", name, got, c.want)
 		}

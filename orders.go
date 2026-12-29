@@ -4,6 +4,7 @@ import (
 	"log"
 	"slices"
 	"sync"
+	"time"
 )
 
 // orders are the commands waiting for a cast. Adding one never waits. For a
@@ -12,11 +13,21 @@ import (
 type orders struct {
 	mu      sync.Mutex
 	waiting []command
-	missed  []command     // didn't reach the device
+	missed  []command // didn't reach the device, or came too early for it
+	refused map[string]refusal
 	added   chan struct{} // has a value while something waits
 }
 
-func newOrders() *orders { return &orders{added: make(chan struct{}, 1)} }
+// refusal is how often the device refused a kind of command since a client sent
+// the last one, and when it did so last.
+type refusal struct {
+	times int
+	last  time.Time
+}
+
+func newOrders() *orders {
+	return &orders{refused: map[string]refusal{}, added: make(chan struct{}, 1)}
+}
 
 var (
 	forOneItem = []string{"pause", "resume", "seek"} // mean the item that plays at that point
@@ -100,7 +111,7 @@ func (o *orders) add(c command, items int) {
 		kept = append(kept, c)
 	}
 	o.waiting = kept
-	o.missed = slices.DeleteFunc(o.missed, ofKind(replaces))
+	o.forgetLocked(replaces...)
 	o.wake()
 }
 
@@ -148,11 +159,26 @@ func (o *orders) take() (c command, ok bool) {
 	return c, true
 }
 
-// miss keeps a pause, resume or seek the device didn't get, unless a later
-// command has made it pointless.
+// miss keeps a pause, resume or seek the device didn't get or can't follow yet,
+// unless a later command has made it pointless.
 func (o *orders) miss(c command) {
 	o.mu.Lock()
 	defer o.mu.Unlock()
+	o.missLocked(c)
+}
+
+// refuse is miss for a command the device refused, until it did so too often.
+func (o *orders) refuse(c command) {
+	o.mu.Lock()
+	defer o.mu.Unlock()
+	times := o.refused[c.Cmd].times + 1
+	o.refused[c.Cmd] = refusal{times, time.Now()}
+	if times < maxRefusals {
+		o.missLocked(c)
+	}
+}
+
+func (o *orders) missLocked(c command) {
 	same := []string{c.Cmd}
 	if c.Cmd != "seek" {
 		same = []string{"pause", "resume"}
@@ -162,32 +188,52 @@ func (o *orders) miss(c command) {
 	}
 }
 
-// again puts what the device didn't get back in line, now that it answers. While
-// the item can still change, that waits: it was meant for the one shown now.
-func (o *orders) again() {
+// again puts what the device missed back in line, as far as it can follow that
+// now. While the item can still change, that waits: it was meant for the one
+// shown now.
+func (o *orders) again(can func(command, refusal) bool) {
 	o.mu.Lock()
 	defer o.mu.Unlock()
-	if !slices.ContainsFunc(o.waiting, ofKind(forTheShow)) {
-		o.restoreLocked()
+	if slices.ContainsFunc(o.waiting, ofKind(forTheShow)) {
+		return
 	}
+	var now, later []command
+	for _, c := range o.missed {
+		if can(c, o.refused[c.Cmd]) {
+			now = append(now, c)
+		} else {
+			later = append(later, c)
+		}
+	}
+	o.waiting, o.missed = append(now, o.waiting...), later
+	o.wake()
 }
 
 // restore is again for a cast that is over: the next one finds out whether the
-// item changes.
+// item changes, and what its device can follow.
 func (o *orders) restore() {
 	o.mu.Lock()
 	defer o.mu.Unlock()
-	o.restoreLocked()
-}
-
-func (o *orders) restoreLocked() {
 	o.waiting, o.missed = append(o.missed, o.waiting...), nil
 	o.wake()
 }
 
-// forget drops what the device didn't get for an item that isn't shown any more.
+// forget drops what the device missed of these kinds.
 func (o *orders) forget(kinds ...string) {
 	o.mu.Lock()
 	defer o.mu.Unlock()
+	o.forgetLocked(kinds...)
+}
+
+func (o *orders) forgetLocked(kinds ...string) {
 	o.missed = slices.DeleteFunc(o.missed, ofKind(kinds))
+	for _, k := range kinds {
+		delete(o.refused, k)
+	}
+}
+
+func (o *orders) refusal(kind string) refusal {
+	o.mu.Lock()
+	defer o.mu.Unlock()
+	return o.refused[kind]
 }

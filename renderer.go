@@ -33,6 +33,7 @@ const (
 	endSlack     = 3.0
 	maxHeldSeeks = 3 // some can't be moved while they are paused
 	startMisses  = 3 // unanswered requests until a device that never played is given up on
+	maxRefusals  = 5 // of a pause, resume or seek until it is dropped
 )
 
 var (
@@ -468,6 +469,8 @@ type rendererLoop struct {
 	since   time.Time // when it began to say so
 	heard   string    // the same with whose address it named, for the log
 	polls   int
+	told    string // the state it was ordered into last, until it says so
+	toldAt  time.Time
 	touched bool // it was given something of ours, so it is stopped at the end
 	played  bool // some item of this cast has
 	misses  int  // unanswered requests in a row
@@ -534,6 +537,9 @@ func (l *rendererLoop) do(action string, args ...string) error {
 		l.busy()
 	} else {
 		l.answered(err)
+	}
+	if state := map[string]string{"Play": "PLAYING", "Pause": "PAUSED"}[action]; state != "" && sent(err) {
+		l.told, l.toldAt = state, time.Now()
 	}
 	return err
 }
@@ -1055,6 +1061,9 @@ func (l *rendererLoop) askWithin(ctx context.Context) (r report, err error) {
 	l.answered(err)
 	r.state, r.broken = playerStates[info["CurrentTransportState"]], info["CurrentTransportStatus"] == "ERROR_OCCURRED"
 	l.now(r.state)
+	if r.state == l.told {
+		l.told = ""
+	}
 	if !l.noMedia && l.nearEnd(r.state) {
 		media, err := l.r.transport(ctx, "GetMediaInfo")
 		if err != nil && !refused(err) {
@@ -1133,7 +1142,7 @@ func (l *rendererLoop) poll() {
 	if !ok {
 		return
 	}
-	defer l.m.orders.again() // once it is known whether the song is still the same
+	defer l.again(r.state) // once it is known whether the song is still the same
 	if l.polls++; l.polls%5 == 0 {
 		l.pollVolume()
 	}
@@ -1168,6 +1177,28 @@ func (l *rendererLoop) poll() {
 		}
 		l.follow(r)
 	}
+}
+
+// asksFor is the state a command leads to.
+var asksFor = map[string]string{"pause": "PAUSED", "resume": "PLAYING"}
+
+// again repeats what the device missed. What it refused waits while it loads,
+// and while it says it already does what was asked: some name the old state for
+// a moment. Only the first repeat comes at once, since some refuse for seconds.
+func (l *rendererLoop) again(state string) {
+	o := l.m.orders
+	for kind, goal := range asksFor {
+		if r := o.refusal(kind); state == goal && r.times > 0 && time.Since(r.last) > settleTime {
+			o.forget(kind)
+		}
+	}
+	o.again(func(c command, r refusal) bool {
+		if r.times == 0 {
+			return true
+		}
+		due := r.times == 1 || time.Since(r.last) >= rendererPoll
+		return due && (state == "PLAYING" || state == "PAUSED") && state != asksFor[c.Cmd]
+	})
 }
 
 func (l *rendererLoop) pollVolume() {
@@ -1505,18 +1536,31 @@ func (l *rendererLoop) command(c command) {
 		l.startTimer()
 		l.changed()
 	case "pause", "resume":
-		l.pause(c)
+		l.tryLater(c, l.pause(c))
 		m.h.repeatState()
 		l.changed()
 	case "seek":
-		l.moveTo(c)
+		l.tryLater(c, l.moveTo(c))
 		m.h.repeatState()
 		l.changed()
 	}
 }
 
-// pause also takes "resume".
-func (l *rendererLoop) pause(c command) {
+// tryLater keeps a command the device refused, if it may take it in a moment and
+// wasn't doing that already. Until it follows the opposite order, what it says
+// can be the old state.
+func (l *rendererLoop) tryLater(c command, err error) {
+	l.m.mu.Lock()
+	state := l.m.st.PlayerState
+	l.m.mu.Unlock()
+	old := l.told != "" && l.told != asksFor[c.Cmd] && time.Since(l.toldAt) < settleTime
+	if notNow(err) && (state != asksFor[c.Cmd] || old) {
+		l.m.orders.refuse(c)
+	}
+}
+
+// pause also takes "resume". It returns what came of the order to the device.
+func (l *rendererLoop) pause(c command) (err error) {
 	m := l.m
 	pause := c.Cmd == "pause"
 	at := m.position()
@@ -1526,12 +1570,12 @@ func (l *rendererLoop) pause(c command) {
 		if !pause {
 			args = []string{"Play", "Speed", "1"}
 		}
-		if err := l.do(args[0], args[1:]...); !sent(err) {
+		if err = l.do(args[0], args[1:]...); !sent(err) {
 			if !refused(err) {
 				m.orders.miss(c)
 			}
 			if l.pending == nil {
-				return
+				return err
 			}
 		}
 	}
@@ -1550,10 +1594,11 @@ func (l *rendererLoop) pause(c command) {
 	}
 	m.mu.Unlock()
 	l.startTimer()
+	return err
 }
 
 // moveTo follows a seek. An item that doesn't play yet begins there.
-func (l *rendererLoop) moveTo(c command) {
+func (l *rendererLoop) moveTo(c command) error {
 	m := l.m
 	switch {
 	case l.pending == nil && l.playing == nil: // nothing to move
@@ -1563,8 +1608,11 @@ func (l *rendererLoop) moveTo(c command) {
 		m.st.CurrentTime = m.startAt
 		m.mu.Unlock()
 	case !l.playing.photo:
-		if err := l.seek(c.Position); err != nil && !refused(err) {
+		err := l.seek(c.Position)
+		if err != nil && !refused(err) {
 			m.orders.miss(c)
 		}
+		return err
 	}
+	return nil
 }

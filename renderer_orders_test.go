@@ -388,11 +388,282 @@ func TestAMissedPauseSurvivesWhatChangesNothing(t *testing.T) {
 		}
 		for _, ok := o.take(); ok; _, ok = o.take() {
 		}
-		o.again()
+		o.again(func(command, refusal) bool { return true })
 		if c, _ := o.take(); c.Cmd != "pause" {
 			t.Errorf("%s dropped it", name)
 		}
 	}
+}
+
+// loadsAfter makes the device load after an action, for so many questions, and
+// refuse others meanwhile.
+func (f *fakeRenderer) loadsAfter(action string, questions int, refuses ...string) {
+	f.set(func() {
+		left := 0
+		f.after = func(did string) {
+			switch {
+			case did == action && f.refuses[did] == "":
+				left, f.state = questions, "TRANSITIONING"
+				for _, r := range refuses {
+					f.refuses[r] = "701"
+				}
+			case did == "GetTransportInfo" && left > 0:
+				if left--; left == 0 {
+					f.state = "PLAYING"
+					for _, r := range refuses {
+						delete(f.refuses, r)
+					}
+				}
+			}
+		}
+	})
+}
+
+// The device takes longer to load than a command is tried.
+func TestWhatADeviceRefusesWhileItLoadsIsDoneLater(t *testing.T) {
+	f := newFakeRenderer(t, "Study", false)
+	cast := castTo(t, f, queueOptions{}, 0, song(t, "a.mp3"))
+	cast.playing(t, 0)
+	cast.control(command{Cmd: "pause"})
+	cast.state(t, "PAUSED")
+	f.loadsAfter("Play", 3*maxRefusals, "Pause", "Seek")
+	cast.control(command{Cmd: "resume"})
+	cast.did(t, "Play", 2)
+	cast.control(command{Cmd: "pause"})
+	cast.control(command{Cmd: "seek", Position: 19})
+	cast.wait(t, "pause and seek on the device", func(st map[string]any) bool {
+		return st["playerState"] == "PAUSED" && st["paused"] == true && f.has(func() bool { return f.state == "PAUSED_PLAYBACK" && f.pos == 19 })
+	})
+	cast.polled(t, 5)
+	if did := f.did(); count(did, "Pause") != 3 || count(did, "Seek") != 2 {
+		t.Errorf("asked while it was loading, or again after it followed: %v", did)
+	}
+}
+
+func TestAResumeThatIsRefusedWhileTheDeviceLoads(t *testing.T) {
+	f := newFakeRenderer(t, "Study", false)
+	cast := castTo(t, f, queueOptions{}, 0, song(t, "a.mp3"))
+	cast.playing(t, 0)
+	cast.control(command{Cmd: "pause"})
+	cast.state(t, "PAUSED")
+	f.set(func() { f.state, f.refuses["Play"] = "TRANSITIONING", "701" })
+	cast.control(command{Cmd: "resume"})
+	cast.did(t, "Play", 2)
+	cast.polled(t, 2*maxRefusals)
+	f.set(func() { f.state = "PAUSED_PLAYBACK"; delete(f.refuses, "Play") })
+	cast.wait(t, "resume", func(st map[string]any) bool { return st["playerState"] == "PLAYING" && st["paused"] == false })
+	if n := count(f.did(), "Play"); n != 3 {
+		t.Errorf("sent %d times: %v", n, f.did())
+	}
+}
+
+func TestADeviceThatRefusesForGoodIsNotAskedForever(t *testing.T) {
+	for name, c := range map[string]struct {
+		cmd          command
+		action, code string
+		times        int
+	}{
+		"a pause it may take later": {command{Cmd: "pause"}, "Pause", "701", maxRefusals},
+		"a seek it may take later":  {command{Cmd: "seek", Position: 40}, "Seek", "705", maxRefusals},
+		"a pause it can't follow":   {command{Cmd: "pause"}, "Pause", "401", 1},
+		"a seek it can't follow":    {command{Cmd: "seek", Position: 40}, "Seek", "710", 1},
+	} {
+		t.Run(name, func(t *testing.T) {
+			f := newFakeRenderer(t, "Study", false)
+			cast := castTo(t, f, queueOptions{}, 0, song(t, "a.mp3"))
+			cast.playing(t, 0)
+			f.set(func() { f.refuses[c.action] = c.code })
+			cast.control(c.cmd)
+			cast.did(t, c.action, c.times)
+			cast.polled(t, 5)
+			if n := count(f.did(), c.action); n != c.times {
+				t.Errorf("asked %d times, want %d", n, c.times)
+			}
+			if st := cast.status(); st["playerState"] != "PLAYING" || st["paused"] != false {
+				t.Errorf("shown as %v, paused %v", st["playerState"], st["paused"])
+			}
+		})
+	}
+}
+
+func TestAResumeWinsOverARefusedPause(t *testing.T) {
+	f := newFakeRenderer(t, "Study", false)
+	cast := castTo(t, f, queueOptions{}, 0, song(t, "a.mp3"))
+	cast.playing(t, 0)
+	f.set(func() { f.state, f.refuses["Pause"] = "TRANSITIONING", "701" })
+	cast.state(t, "BUFFERING")
+	cast.control(command{Cmd: "pause"})
+	cast.missed(t)
+	cast.control(command{Cmd: "resume"})
+	cast.did(t, "Play", 2)
+	f.set(func() { delete(f.refuses, "Pause") })
+	cast.state(t, "PLAYING")
+	cast.polled(t, 5)
+	if n := count(f.did(), "Pause"); n != 1 {
+		t.Errorf("paused after the resume: %v", f.did())
+	}
+}
+
+// Somebody pauses and resumes on the device after it refused the pause.
+func TestAResumeOnTheDeviceWinsOverARefusedPause(t *testing.T) {
+	for name, state := range map[string]string{"while it loads": "TRANSITIONING", "while it is paused": "PAUSED_PLAYBACK"} {
+		t.Run(name, func(t *testing.T) {
+			f := newFakeRenderer(t, "Study", false)
+			cast := castTo(t, f, queueOptions{}, 0, song(t, "a.mp3"))
+			cast.playing(t, 0)
+			f.set(func() { f.state, f.refuses["Pause"] = state, "701" })
+			cast.state(t, playerStates[state])
+			cast.control(command{Cmd: "pause"})
+			cast.did(t, "Pause", 1)
+			if state == "TRANSITIONING" {
+				cast.missed(t)
+				f.set(func() { f.state = "PAUSED_PLAYBACK" })
+				cast.state(t, "PAUSED")
+				cast.wait(t, "end of the pause that waited", func(map[string]any) bool {
+					cast.orders.mu.Lock()
+					defer cast.orders.mu.Unlock()
+					return len(cast.orders.missed) == 0
+				})
+			}
+			f.set(func() { f.state = "PLAYING"; delete(f.refuses, "Pause") })
+			cast.state(t, "PLAYING")
+			cast.polled(t, 5)
+			if n := count(f.did(), "Pause"); n != 1 {
+				t.Errorf("paused again: %v", f.did())
+			}
+		})
+	}
+}
+
+// Some go on naming the old state for a moment.
+func TestARefusedCommandWhileTheDeviceNamesTheOldState(t *testing.T) {
+	setFor(t, &settleTime, time.Minute)
+	for name, c := range map[string]struct {
+		before        []string
+		cmd           string
+		action, other string
+		old, now      string
+		want          string
+	}{
+		"a pause after a resume": {[]string{"pause", "resume"}, "pause", "Pause", "Play", "PAUSED_PLAYBACK", "PLAYING", "PAUSED"},
+		"a resume after a pause": {[]string{"pause"}, "resume", "Play", "Pause", "PLAYING", "PAUSED_PLAYBACK", "PLAYING"},
+	} {
+		t.Run(name, func(t *testing.T) {
+			f := newFakeRenderer(t, "Study", false)
+			cast := castTo(t, f, queueOptions{}, 0, song(t, "a.mp3"))
+			cast.playing(t, 0)
+			for i, cmd := range c.before {
+				if i == len(c.before)-1 {
+					f.set(func() {
+						f.refuses[c.action] = "701"
+						f.after = func(action string) {
+							if action == c.other {
+								f.state = c.old
+							}
+						}
+					})
+				}
+				cast.control(command{Cmd: cmd})
+				cast.did(t, map[string]string{"pause": "Pause", "resume": "Play"}[cmd], 1+i)
+			}
+			cast.polled(t, 3)
+			cast.state(t, playerStates[c.old])
+			tries := count(f.did(), c.action)
+			cast.control(command{Cmd: c.cmd})
+			cast.did(t, c.action, tries+1)
+			cast.polled(t, 2*maxRefusals)
+			f.set(func() { f.after, f.state = nil, c.now; delete(f.refuses, c.action) })
+			cast.did(t, c.action, tries+2)
+			cast.state(t, c.want)
+			cast.polled(t, 5)
+			if n := count(f.did(), c.action); n != tries+2 || !f.has(func() bool { return playerStates[f.state] == c.want }) {
+				t.Errorf("did %v", f.did())
+			}
+		})
+	}
+}
+
+// Somebody pauses on the device right after it followed a resume, and resumes.
+func TestAPauseOfADeviceThatWasPausedAfterItFollowed(t *testing.T) {
+	setFor(t, &settleTime, time.Minute)
+	f := newFakeRenderer(t, "Study", false)
+	cast := castTo(t, f, queueOptions{}, 0, song(t, "a.mp3"))
+	cast.playing(t, 0)
+	cast.control(command{Cmd: "pause"})
+	cast.state(t, "PAUSED")
+	cast.control(command{Cmd: "resume"})
+	cast.did(t, "Play", 2)
+	cast.polled(t, 3)
+	f.set(func() { f.state, f.refuses["Pause"] = "PAUSED_PLAYBACK", "701" })
+	cast.state(t, "PAUSED")
+	cast.control(command{Cmd: "pause"})
+	cast.did(t, "Pause", 2)
+	f.set(func() { f.state = "PLAYING"; delete(f.refuses, "Pause") })
+	cast.state(t, "PLAYING")
+	cast.polled(t, 5)
+	if n := count(f.did(), "Pause"); n != 2 {
+		t.Errorf("paused again: %v", f.did())
+	}
+}
+
+// Somebody resumes on the device after a client paused it twice.
+func TestASecondPauseThatIsRefusedIsNotKept(t *testing.T) {
+	setFor(t, &settleTime, time.Minute)
+	f := newFakeRenderer(t, "Study", false)
+	cast := castTo(t, f, queueOptions{}, 0, song(t, "a.mp3"))
+	cast.playing(t, 0)
+	cast.control(command{Cmd: "pause"})
+	cast.state(t, "PAUSED")
+	f.set(func() { f.refuses["Pause"] = "701" })
+	cast.control(command{Cmd: "pause"})
+	cast.did(t, "Pause", 2)
+	f.set(func() { f.state = "PLAYING"; delete(f.refuses, "Pause") })
+	cast.state(t, "PLAYING")
+	cast.polled(t, 5)
+	if n := count(f.did(), "Pause"); n != 2 {
+		t.Errorf("paused again: %v", f.did())
+	}
+}
+
+// It says that it plays, and refuses for longer than quick repeats would last.
+func TestADeviceThatRefusesForAWhile(t *testing.T) {
+	setFor(t, &rendererPoll, 600*time.Millisecond)
+	f := newFakeRenderer(t, "Study", false)
+	cast := castTo(t, f, queueOptions{}, 0, song(t, "a.mp3"))
+	cast.playing(t, 0)
+	until := time.Now().Add(1500 * time.Millisecond)
+	f.set(func() {
+		f.refuses["Pause"], f.refuses["Seek"] = "701", "701"
+		f.after = func(string) {
+			if time.Now().After(until) {
+				delete(f.refuses, "Pause")
+				delete(f.refuses, "Seek")
+			}
+		}
+	})
+	cast.control(command{Cmd: "pause"})
+	cast.control(command{Cmd: "seek", Position: 19})
+	cast.wait(t, "pause and seek on the device", func(map[string]any) bool {
+		return f.has(func() bool { return f.state == "PAUSED_PLAYBACK" && f.pos == 19 })
+	})
+}
+
+// Most take it a moment later. No question follows the first one here.
+func TestARefusedPauseIsRepeatedSoon(t *testing.T) {
+	setFor(t, &rendererPoll, time.Hour)
+	f := newFakeRenderer(t, "Study", false)
+	cast := castTo(t, f, queueOptions{}, 0, song(t, "a.mp3"))
+	cast.playing(t, 0)
+	f.set(func() {
+		f.refuses["Pause"] = "701"
+		f.after = func(action string) {
+			if action == "Pause" {
+				delete(f.refuses, "Pause")
+			}
+		}
+	})
+	cast.control(command{Cmd: "pause"})
+	cast.state(t, "PAUSED")
 }
 
 func TestAStoppedDeviceIsAskedAgain(t *testing.T) {
