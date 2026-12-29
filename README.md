@@ -22,8 +22,8 @@ You install it once, and every app that uses it shares the same cast, so you can
 | Chromecast, Google TV, TVs with Chromecast built-in | Yes | Yes |
 | Apple TV and TVs with AirPlay | Yes, through doubletake | Not yet, except on TVs that also have DLNA |
 | HomePod and other AirPlay speakers | No | Not yet |
-| Sonos speakers and groups | No | Yes, new and not yet tested on real speakers |
-| DLNA devices: many TVs, AV receivers and network speakers | No | Yes, new and not yet tested on real devices |
+| Sonos speakers and groups | No | Yes |
+| DLNA devices: many TVs, AV receivers and network speakers | No | Yes |
 
 A TV that speaks both Chromecast and AirPlay allows to select the connection protocol with Chromecast as the default. AirPlay has fewer features, but may offer better quality and lower latency. 
 A TV with AirPlay and DLNA, but without Chromecast, is listed once. It mirrors over AirPlay and plays files, music and links over DLNA.
@@ -193,8 +193,6 @@ Some web radio stations, and songs from servers that don't state their length, c
 Sonos speakers that play as a group are listed as one device.
 If a speaker is missing from the list, check in the Sonos app whether UPnP is switched off.
 With more than about 20 speakers, a group can have the name of only one of its rooms.
-
-The support is new, and so far it has only been tested against simulated devices. Please [report](https://github.com/Conava/cast-helper/issues/new/choose) what works and what doesn't on yours.
 
 ### Firewall
 
