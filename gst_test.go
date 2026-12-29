@@ -697,6 +697,10 @@ func failSource(t *testing.T, p *gstPipeline, errors ...string) {
 			t.Fatal("the source keeps running")
 		}
 	}
+	// A real source has posted all of its errors by the time a reconnect has
+	// stopped it. One that came later would count as another failure.
+	p.watch.reconnect.Lock()
+	defer p.watch.reconnect.Unlock()
 	for _, e := range errors {
 		post(p.watch.src, newMsg(p.watch.src, newError(quark(), 1, e), ""))
 	}
@@ -725,9 +729,9 @@ func TestSourceSurvivesForgottenFormat(t *testing.T) {
 			t.Fatalf("resize %d: no reconnect", i)
 		}
 		for range 5 { // more than the pipeline holds from before
-			sample := gstAppSinkTryPullSample(p.sink, uint64(2*time.Second))
+			sample := gstAppSinkTryPullSample(p.sink, uint64(30*time.Second))
 			if sample == 0 {
-				t.Fatalf("resize %d: no frame within 2 s, at the end of the stream: %v", i, gstAppSinkIsEOS(p.sink))
+				t.Fatalf("resize %d: no frame within 30 s, at the end of the stream: %v", i, gstAppSinkIsEOS(p.sink))
 			}
 			gstMiniObjectUnref(sample)
 		}

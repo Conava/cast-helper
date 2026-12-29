@@ -6,6 +6,7 @@ import (
 	"os/exec"
 	"path/filepath"
 	"strings"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -75,6 +76,7 @@ type fakePortal struct {
 	asked   chan dbus.ObjectPath // the session of each OpenPipeWireRemote
 	address string               // of the bus
 	conn    *dbus.Conn
+	token   atomic.Value // for restoring the share, none when unset
 }
 
 // respond answers a request that asks the user, who agrees at once.
@@ -99,8 +101,12 @@ func (f *fakePortal) Start(sender dbus.Sender, _ dbus.ObjectPath, _ string, opti
 		Node  uint32
 		Props map[string]dbus.Variant
 	}
-	return f.respond(sender, options, map[string]dbus.Variant{"streams": dbus.MakeVariant(
-		[]stream{{7, map[string]dbus.Variant{"source_type": dbus.MakeVariant(uint32(sourceMonitor))}}})})
+	results := map[string]dbus.Variant{"streams": dbus.MakeVariant(
+		[]stream{{7, map[string]dbus.Variant{"source_type": dbus.MakeVariant(uint32(sourceMonitor))}}})}
+	if token := f.token.Load(); token != nil {
+		results["restore_token"] = dbus.MakeVariant(token)
+	}
+	return f.respond(sender, options, results)
 }
 
 func (f *fakePortal) OpenPipeWireRemote(session dbus.ObjectPath, _ map[string]dbus.Variant) (dbus.UnixFD, *dbus.Error) {

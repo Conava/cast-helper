@@ -2,6 +2,8 @@ package main
 
 import (
 	"bufio"
+	"fmt"
+	"maps"
 	"os/exec"
 	"slices"
 	"strings"
@@ -115,6 +117,40 @@ func TestMprisPlaysAndPausesAPhotoShow(t *testing.T) {
 	status("Playing")
 }
 
+func TestMprisPlaysWhileASongLoads(t *testing.T) {
+	_, player := privateBus(t)
+	c := startCast(t, queueOptions{}, 0, linkA, linkB)
+	c.playing(t)
+	for _, s := range []struct {
+		state, item, want string
+		paused            bool
+	}{
+		{"BUFFERING", "ready", "Playing", false}, {"BUFFERING", "ready", "Paused", true},
+		{"", "ready", "Playing", false}, {"", "failed", "Paused", false},
+		{"PLAYING", "ready", "Playing", false}, {"IDLE", "ready", "Paused", false},
+	} {
+		c.mu.Lock()
+		c.st.PlayerState, c.paused, c.items[0].status = s.state, s.paused, s.item
+		c.mu.Unlock()
+		c.player.update(c.mediaSession)
+		if got := property(player, "PlaybackStatus"); got != s.want {
+			t.Errorf("%q, %s, paused %v: %v, want %s", s.state, s.item, s.paused, got, s.want)
+		}
+	}
+}
+
+func TestMprisShowsAFailedItem(t *testing.T) {
+	_, player := privateBus(t)
+	c := startCast(t, queueOptions{}, 0, linkA, "/nonexistent/b.mp4")
+	c.playing(t)
+	c.wait(t, "failed item", func() bool { return c.status()["queue"].([]map[string]any)[1]["status"] == "failed" })
+	c.control(command{Cmd: "next"})
+	c.wait(t, "its title", func() bool {
+		md, _ := property(player, "Metadata").(map[string]dbus.Variant)
+		return md["xesam:title"].Value() == "b.mp4" && property(player, "PlaybackStatus") == "Paused"
+	})
+}
+
 func TestMprisButtonsFollowAnEdit(t *testing.T) {
 	_, player := privateBus(t)
 	c := startCast(t, queueOptions{}, 0, linkA)
@@ -177,5 +213,141 @@ func TestPositionTicksOnlyWhilePlayingWithAPlayer(t *testing.T) {
 		if m.ticking() != c.want {
 			t.Errorf("player %v, %q: ticking %v", c.player != nil, c.state, !c.want)
 		}
+	}
+}
+
+// godbus encodes an answer after giving up its lock, so a map it was given
+// must not change any more: that can end the process.
+func TestMprisMetadataIsReplacedNotChanged(t *testing.T) {
+	conn, player := privateBus(t)
+	changes := make(chan *dbus.Signal, 16)
+	conn.Signal(changes)
+	if err := conn.AddMatchSignal(dbus.WithMatchInterface(propertiesInterface), dbus.WithMatchMember("PropertiesChanged")); err != nil {
+		t.Fatal(err)
+	}
+	own, err := dbus.ConnectSessionBus()
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { own.Close() })
+	p, err := StartPlayer(own, "first", playerControls{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	p.set("Metadata", metadata("song", 100))
+	answer, _ := p.props.Get(mprisPlayer, "Metadata")
+	all, _ := p.props.GetAll(mprisPlayer)
+	p.set("Metadata", metadata("radio", 0))
+	for _, held := range []any{answer.Value(), all["Metadata"].Value()} {
+		if md := held.(map[string]dbus.Variant); len(md) != 3 || md["xesam:title"].Value() != "song" {
+			t.Errorf("an answer that is being sent changed to %v", md)
+		}
+	}
+	// The length of the last song doesn't stay either, also not in the signal.
+	want := metadata("radio", 0)
+	var props map[string]dbus.Variant
+	if err := player.Call(propertiesInterface+".GetAll", 0, mprisPlayer).Store(&props); err != nil {
+		t.Fatal(err)
+	}
+	for how, md := range map[string]any{"Get": property(player, "Metadata"), "GetAll": props["Metadata"].Value()} {
+		if !equalVariant(md, want) {
+			t.Errorf("%s answers %v, want %v", how, md, want)
+		}
+	}
+	p.set("Metadata", metadata("radio", 0)) // the same again, no signal
+	p.set("CanSeek", true)
+	for _, want := range []map[string]any{{"Metadata": "song"}, {"Metadata": "radio"}, {"CanSeek": true}} {
+		got := nextChange(t, changes)
+		if md, ok := got["Metadata"].(map[string]dbus.Variant); ok {
+			got["Metadata"] = md["xesam:title"].Value()
+		}
+		if !maps.Equal(got, want) {
+			t.Errorf("signal %v, want %v", got, want)
+		}
+	}
+}
+
+func nextChange(t *testing.T, signals <-chan *dbus.Signal) map[string]any {
+	t.Helper()
+	for {
+		select {
+		case s := <-signals:
+			if s.Name != propertiesInterface+".PropertiesChanged" {
+				continue
+			}
+			got := map[string]any{}
+			for name, v := range s.Body[1].(map[string]dbus.Variant) {
+				got[name] = v.Value()
+			}
+			return got
+		case <-time.After(30 * time.Second):
+			t.Fatal("no signal")
+		}
+	}
+}
+
+// The player of the last cast is still there while the next one waits for it.
+func TestMprisStopEndsWhatIsCastNow(t *testing.T) {
+	for name, start := range map[string]func(h *helper) (activeSession, func() func()){
+		"queue": func(h *helper) (activeSession, func() func()) {
+			m := newMediaSession(h, device{ID: "tv"}, asSources(linkA), 0, queueOptions{})
+			return m, m.startMpris
+		},
+		"mirror": func(h *helper) (activeSession, func() func()) {
+			s := newSession(h, device{ID: "tv"}, castOptions{})
+			return s, s.startMpris
+		},
+	} {
+		t.Run(name, func(t *testing.T) {
+			_, player := privateBus(t)
+			h := newHelper()
+			s, startMpris := start(h)
+			h.sess = s
+			t.Cleanup(startMpris())
+			h.mu.Lock()
+			h.reserveLocked("tv2", nil) // a move
+			h.mu.Unlock()
+			invoke(t, player, "Stop")
+			if h.current() != nil {
+				t.Error("the moved cast goes on")
+			}
+			h.mu.Lock()
+			h.sess = s
+			h.mu.Unlock()
+			invoke(t, player, "Stop")
+			if !toldToStop(s) {
+				t.Error("the cast goes on")
+			}
+		})
+	}
+}
+
+// The buttons are for what is cast now, too.
+func TestMprisButtonsReachAMovedCast(t *testing.T) {
+	_, player := privateBus(t)
+	h := newHelper()
+	m := newMediaSession(h, device{ID: "tv"}, asSources(linkA, linkB), 0, queueOptions{})
+	m.st = playerStatus{PlayerState: "PAUSED", Duration: 100}
+	p := &pendingSession{id: "tv2"}
+	h.sess = p
+	t.Cleanup(m.startMpris())
+	invoke(t, player, "Next")
+	invoke(t, player, "Previous")
+	invoke(t, player, "PlayPause")
+	m.mu.Lock()
+	m.st.PlayerState = "PLAYING"
+	m.mu.Unlock()
+	invoke(t, player, "PlayPause")
+	invoke(t, player, "Seek", int64(5e6))
+	invoke(t, player, "Seek", int64(500e6))
+	invoke(t, player, "SetPosition", dbus.ObjectPath("/org/mpris/MediaPlayer2/cast/item"), int64(7e6))
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	var got string
+	for _, c := range p.early {
+		got += fmt.Sprintf("%s %v ", c.Cmd, c.Position)
+	}
+	if want := "next 0 previous 0 resume 0 pause 0 seek 5 next 0 seek 7 "; got != want {
+		t.Errorf("got %q, want %q", got, want)
 	}
 }

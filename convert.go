@@ -12,8 +12,6 @@ import (
 	"strings"
 	"time"
 	"unsafe"
-
-	"github.com/ebitengine/purego"
 )
 
 // The TV decodes up to 4K in H.264, HEVC, VP9 and VP8. Anything beyond that
@@ -77,7 +75,7 @@ var loadDiscoverer = loadOnce(func() error {
 	if err := loadGst(); err != nil {
 		return err
 	}
-	for name, fns := range map[string]map[string]any{
+	return loadSymbols(map[string]map[string]any{
 		"libgstpbutils-1.0.so.0": {
 			"gst_discoverer_new": &discovererNew, "gst_discoverer_discover_uri": &discovererDiscoverURI,
 			"gst_discoverer_info_get_video_streams": &discovererVideoStreams,
@@ -93,53 +91,56 @@ var loadDiscoverer = loadOnce(func() error {
 			"gst_element_query_duration": &gstElementQueryDuration,
 		},
 		"libgobject-2.0.so.0": {"g_object_unref": &gObjectUnref},
-	} {
-		lib, err := purego.Dlopen(name, purego.RTLD_NOW|purego.RTLD_GLOBAL)
-		if err != nil {
-			return err
-		}
-		for sym, fn := range fns {
-			purego.RegisterLibFunc(fn, lib, sym)
-		}
-	}
-	return nil
+	})
 })
 
-// probeVideo reads the first video stream's size and codec.
-func probeVideo(file string) (videoInfo, error) {
+// probeFile has GStreamer look into a file. read gets what it found, which is
+// gone afterwards.
+func probeFile(file string, read func(info uintptr)) error {
 	if err := loadDiscoverer(); err != nil {
-		return videoInfo{}, err
+		return err
 	}
 	defer useGst()()
 	var gerr *gError
 	d := discovererNew(uint64(10*time.Second), unsafe.Pointer(&gerr))
 	if d == 0 {
-		return videoInfo{}, fmt.Errorf("discoverer: %s", gerrorMessage(gerr))
+		return fmt.Errorf("discoverer: %s", gerrorMessage(gerr))
 	}
 	defer gObjectUnref(d)
 	info := discovererDiscoverURI(d, (&url.URL{Scheme: "file", Path: file}).String(), unsafe.Pointer(&gerr))
 	if info == 0 {
-		return videoInfo{}, fmt.Errorf("probe: %s", gerrorMessage(gerr))
+		return fmt.Errorf("probe: %s", gerrorMessage(gerr))
 	}
 	defer gObjectUnref(info)
+	read(info)
+	return nil
+}
 
-	var v videoInfo
-	videos := discovererVideoStreams(info)
-	if videos == nil {
-		return v, fmt.Errorf("no video stream")
+// probeVideo reads the first video stream's size and codec.
+func probeVideo(file string) (v videoInfo, err error) {
+	found := false
+	err = probeFile(file, func(info uintptr) {
+		videos := discovererVideoStreams(info)
+		if videos == nil {
+			return
+		}
+		defer discovererListFree(videos)
+		found = true
+		first := videos.data
+		v.width, v.height = int(discovererVideoWidth(first)), int(discovererVideoHeight(first))
+		if caps := discovererStreamCaps(first); caps != 0 {
+			v.codec = goString(gstStructureGetName(gstCapsGetStructure(caps, 0)))
+			gstMiniObjectUnref(caps)
+		}
+		if audios := discovererAudioStreams(info); audios != nil {
+			v.audio = true
+			discovererListFree(audios)
+		}
+	})
+	if err == nil && !found {
+		err = errors.New("no video stream")
 	}
-	defer discovererListFree(videos)
-	first := videos.data
-	v.width, v.height = int(discovererVideoWidth(first)), int(discovererVideoHeight(first))
-	if caps := discovererStreamCaps(first); caps != 0 {
-		v.codec = goString(gstStructureGetName(gstCapsGetStructure(caps, 0)))
-		gstMiniObjectUnref(caps)
-	}
-	if audios := discovererAudioStreams(info); audios != nil {
-		v.audio = true
-		discovererListFree(audios)
-	}
-	return v, nil
+	return v, err
 }
 
 // convertPipeline is the VA-API conversion, where the picture stays on the GPU.
@@ -300,5 +301,3 @@ func cacheDir() (string, error) {
 	dir := filepath.Join(cache, "dms", "cast")
 	return dir, os.MkdirAll(dir, 0o700)
 }
-
-type gList struct{ data, next, prev uintptr }

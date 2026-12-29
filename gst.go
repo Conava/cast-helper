@@ -67,6 +67,14 @@ var (
 	gstRegistryRemovePlugin func(registry, plugin uintptr)
 	gstPluginIsLoaded       func(plugin uintptr) bool
 	gstUpdateRegistry       func() bool
+
+	gstFactoryList     func(kind uint64, minRank uint32) *gList
+	gstFactoryMetadata func(factory uintptr, key string) *byte
+	gstFeatureGetRank  func(feature uintptr) uint32
+	gstFeatureSetRank  func(feature uintptr, rank uint32)
+	gstFeatureListFree func(list *gList)
+	gstObjectRef       func(obj uintptr) uintptr
+	gstCoreErrors      func() uint32
 )
 
 const (
@@ -114,7 +122,10 @@ var loadGst = loadOnce(func() error {
 			"gst_util_set_object_arg": &gstUtilSetObjectArg,
 			"gst_registry_get":        &gstRegistryGet, "gst_registry_find_plugin": &gstRegistryFindPlugin,
 			"gst_registry_remove_plugin": &gstRegistryRemovePlugin, "gst_plugin_is_loaded": &gstPluginIsLoaded,
-			"gst_update_registry":      &gstUpdateRegistry,
+			"gst_update_registry":                   &gstUpdateRegistry,
+			"gst_element_factory_list_get_elements": &gstFactoryList, "gst_element_factory_get_metadata": &gstFactoryMetadata,
+			"gst_plugin_feature_get_rank": &gstFeatureGetRank, "gst_plugin_feature_set_rank": &gstFeatureSetRank,
+			"gst_plugin_feature_list_free": &gstFeatureListFree, "gst_object_ref": &gstObjectRef, "gst_core_error_quark": &gstCoreErrors,
 			"gst_element_factory_find": &gstElementFactoryFind, "gst_element_factory_make": &gstElementFactoryMake,
 			"gst_plugin_feature_get_plugin": &gstFeatureGetPlugin, "gst_plugin_get_version": &gstPluginGetVersion,
 			"gst_element_get_factory": &gstElementGetFactory, "gst_plugin_get_name": &gstPluginGetName,
@@ -129,6 +140,16 @@ var loadGst = loadOnce(func() error {
 			"gst_video_event_new_upstream_force_key_unit": &gstForceKeyUnit,
 		},
 	}
+	if err := loadSymbols(libs); err != nil {
+		return err
+	}
+	gstInit(nil, nil)
+	keepClosed()
+	return nil
+})
+
+// loadSymbols points the variables at the functions of each library.
+func loadSymbols(libs map[string]map[string]any) error {
 	for name, fns := range libs {
 		lib, err := purego.Dlopen(name, purego.RTLD_NOW|purego.RTLD_GLOBAL)
 		if err != nil {
@@ -138,9 +159,45 @@ var loadGst = loadOnce(func() error {
 			purego.RegisterLibFunc(fn, lib, sym)
 		}
 	}
-	gstInit(nil, nil)
 	return nil
-})
+}
+
+// gList is a linked list of GLib.
+type gList struct {
+	data       uintptr
+	next, prev *gList
+}
+
+// openers are the demuxers that open the addresses their file names, on the
+// network or on this disk, with the ranks they had: those of HLS, DASH and Smooth
+// Streaming playlists and of editing projects. Guarded by registryMu.
+var openers = map[uintptr]uint32{}
+
+// keepClosed takes the openers out of the choice for a file. A song from a
+// server or an odd file could make this computer open anything with them. They
+// are found by their class, since other plugins can bring more.
+func keepClosed() {
+	const demuxers, marginal = 1 << 5, 64
+	list := gstFactoryList(demuxers, marginal)
+	defer gstFeatureListFree(list)
+	for l := list; l != nil; l = l.next {
+		class := goString(gstFactoryMetadata(l.data, "klass"))
+		if strings.Contains(class, "Adaptive") || strings.Contains(class, "Editing") {
+			openers[gstObjectRef(l.data)] = gstFeatureGetRank(l.data)
+			gstFeatureSetRank(l.data, 0)
+		}
+	}
+}
+
+// letOpen undoes keepClosed. An update of the registry saves the ranks to a file
+// that all GStreamer apps of the user share.
+func letOpen() {
+	for feature, rank := range openers {
+		gstFeatureSetRank(feature, rank)
+		gstObjectUnref(feature)
+	}
+	clear(openers)
+}
 
 // gstPipeline is a running pipeline with an encoder named "enc" and an appsink
 // named "out".
@@ -349,7 +406,16 @@ func (p *gstPipeline) watchScreen() {
 }
 
 // errorMessage is the text of an error message from the bus, in one line.
-func errorMessage(msg uintptr) string {
+func errorMessage(msg uintptr) string { return errorOf(msg).Error() }
+
+// noPluginError is the failure of a pipeline that a plugin is missing for, such
+// as a decoder. Its text is translated, so it can't be told by that.
+type noPluginError string
+
+func (e noPluginError) Error() string { return string(e) }
+
+func errorOf(msg uintptr) error {
+	const missingPlugin = 12
 	var gerr *gError
 	var debug *byte
 	gstMessageParseError(msg, unsafe.Pointer(&gerr), unsafe.Pointer(&debug))
@@ -357,7 +423,11 @@ func errorMessage(msg uintptr) string {
 	if gerr != nil {
 		defer gstErrorFree(gerr)
 	}
-	return addReason(gerrorMessage(gerr), goString(debug))
+	text := addReason(gerrorMessage(gerr), goString(debug))
+	if gerr != nil && gerr.domain == gstCoreErrors() && gerr.code == missingPlugin {
+		return noPluginError(text)
+	}
+	return errors.New(text)
 }
 
 // addReason completes messages like "Internal data stream error." with the
@@ -845,7 +915,9 @@ func rescanRegistry() {
 		}
 		gstObjectUnref(plugin)
 	}
+	letOpen()
 	gstUpdateRegistry()
+	keepClosed()
 }
 
 func hasPlugin(name string) bool {

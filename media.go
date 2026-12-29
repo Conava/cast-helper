@@ -8,9 +8,9 @@ import (
 	"encoding/json"
 	"fmt"
 	"log"
+	"math"
 	"net"
 	"net/http"
-	"net/url"
 	"os"
 	"path"
 	"path/filepath"
@@ -31,21 +31,25 @@ func isLink(s string) bool {
 
 // remoteType names a link's media type from its extension, else from the
 // server's answer; the receiver needs it to pick a player.
-func remoteType(ctx context.Context, link string) string {
-	if u, err := url.Parse(link); err == nil {
-		if t := typeByExt(u.Path); t != "" {
-			return t
-		}
+func remoteType(ctx context.Context, link string, o *origin) string {
+	if t := typeByExt(pathOf(link)); t != "" {
+		return t
 	}
 	ctx, cancel := context.WithTimeout(ctx, 5*time.Second)
 	defer cancel()
-	if req, err := http.NewRequestWithContext(ctx, http.MethodHead, link, nil); err == nil {
-		if resp, err := http.DefaultClient.Do(req); err == nil {
-			resp.Body.Close()
-			if t, _, _ := strings.Cut(resp.Header.Get("Content-Type"), ";"); t != "" && t != "application/octet-stream" {
-				return t
-			}
+	for _, method := range []string{http.MethodHead, http.MethodGet} { // some servers refuse HEAD
+		resp, err := openLink(ctx, answerTime, method, link, nil, o)
+		if err != nil {
+			break
 		}
+		resp.Body.Close()
+		if resp.StatusCode != http.StatusOK { // the type is that of an error page
+			continue
+		}
+		if t := sentType(resp.Header); !untyped(t) {
+			return t
+		}
+		break
 	}
 	return "video/mp4"
 }
@@ -64,7 +68,8 @@ func sidecarSubtitle(file string) string {
 type mediaInfo struct {
 	url, contentType, title string
 	subURL, subLang         string
-	artist, album, coverURL string // songs
+	artist, album, coverURL string  // songs
+	seconds                 float64 // the length of a local file, 0 when it isn't known
 }
 
 func loadRequest(m mediaInfo, id int64, start float64) map[string]any {
@@ -131,7 +136,7 @@ func (s *playerStatus) update(p []byte) (idle string, err error) {
 	case "MEDIA_STATUS":
 	default:
 		if msg.Type != "" {
-			log.Printf("receiver: %s", p)
+			log.Printf("receiver: %s", withoutLinks(p))
 		}
 		return "", nil
 	}
@@ -211,33 +216,167 @@ func typeByExt(file string) string {
 	return ""
 }
 
-// server serves only the files added to it, under a random path prefix, and
-// only to the TV.
+var (
+	serverHeaderTime = 10 * time.Second // to ask for something on a connection
+	unreachableAfter = 10 * time.Second // that the device asked for nothing at all
+)
+
+// server serves only the files and links added to it, under a random path
+// prefix, and only to the device.
 type server struct {
-	fetched atomic.Bool // the TV has asked for something
+	fetched atomic.Bool // the device has asked for something
 	ln      net.Listener
+	http    *http.Server
+	closed  atomic.Bool
 	prefix  string
-	tvIP    string
 	mu      sync.Mutex
 	routes  map[string]http.HandlerFunc
+	dlna    func(contentType string) string // what DLNA has to say about a type, nil for a Chromecast
+	broken  map[string]bool                 // names whose last answer broke off or failed
+	relays  chan struct{}                   // one for each request to the server of a link
+	wait    time.Duration                   // for the answer of such a server
+	stop    context.CancelFunc
+	sent    map[string]uint64 // bytes sent for a name, or whole
 }
 
-func newServer(addr, tvIP string) (*server, error) {
+func (s *server) note(name string, broken bool) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.broken[name] = broken
+}
+
+// brokeOff says whether the last answer for an address ended too early, through
+// no fault of the device.
+func (s *server) brokeOff(link string) bool {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return s.broken[path.Base(link)]
+}
+
+// wasSent says whether the device got what is at an address.
+func (s *server) wasSent(link string) bool {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return s.sent[path.Base(link)] == whole
+}
+
+const whole = math.MaxUint64
+
+// addSent counts an answer that was sent. Some devices look at a few bytes at the
+// start or the end long before they play a file, so only all of it together
+// counts. Called with mu held.
+func (s *server) addSent(name string, h http.Header) {
+	part, stated := h["Content-Range"]
+	if !stated {
+		s.sent[name] = whole
+	}
+	var first, last, size uint64
+	n, _ := fmt.Sscanf(strings.Join(part, ""), "bytes %d-%d/%d", &first, &last, &size)
+	if n < 3 || first > last || last >= size || s.sent[name] == whole {
+		return
+	}
+	if s.sent[name] += last - first + 1; s.sent[name] >= size {
+		s.sent[name] = whole
+	}
+}
+
+// forget is for something the device plays again.
+func (s *server) forget(link string) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	delete(s.sent, path.Base(link))
+	delete(s.broken, path.Base(link))
+}
+
+func newServer(addr, tvIP string, dlna func(contentType string) string) (*server, error) {
 	ln, err := net.Listen("tcp", addr)
 	if err != nil {
 		return nil, err
 	}
 	b := make([]byte, 16)
 	rand.Read(b)
-	s := &server{ln: ln, prefix: "/" + hex.EncodeToString(b) + "/", tvIP: tvIP, routes: map[string]http.HandlerFunc{}}
-	go http.Serve(ln, s)
+	ctx, stop := context.WithCancel(context.Background())
+	s := &server{ln: ln, prefix: "/" + hex.EncodeToString(b) + "/", routes: map[string]http.HandlerFunc{}, broken: map[string]bool{},
+		sent: map[string]uint64{}, dlna: dlna, relays: make(chan struct{}, maxRelays), wait: answerTime, stop: stop}
+	// No limit on an answer: a device that pauses stops reading.
+	s.http = &http.Server{Handler: s, ReadHeaderTimeout: serverHeaderTime, IdleTimeout: 2 * time.Minute, ErrorLog: log.New(serverLog{}, "", 0),
+		BaseContext: func(net.Listener) context.Context { return ctx }}
+	go s.http.Serve(deviceOnly{ln, tvIP})
 	return s, nil
 }
 
-func (s *server) close() { s.ln.Close() }
+// serverLog keeps what a device does wrong out of the log, but not a crash.
+type serverLog struct{}
+
+func (serverLog) Write(p []byte) (int, error) {
+	if bytes.Contains(p, []byte("panic serving")) {
+		log.Printf("%s", p)
+	} else {
+		debugf("%s", p)
+	}
+	return len(p), nil
+}
+
+// close ends the running answers and kept connections too, since a device could
+// go on reading a link that way. An answer doesn't always notice that its
+// connection is gone, so their context ends as well.
+func (s *server) close() {
+	if s.closed.Swap(true) {
+		return
+	}
+	s.stop()
+	s.http.Close()
+	s.ln.Close()
+	// The requests for links end at once now. Taking their places waits for that
+	// and leaves none for another one.
+	late := time.After(time.Second)
+	for range cap(s.relays) {
+		select {
+		case s.relays <- struct{}{}:
+		case <-late:
+			return
+		}
+	}
+}
+
+// deviceOnly hangs up on every other address before it can send anything.
+type deviceOnly struct {
+	net.Listener
+	ip string
+}
+
+func (l deviceOnly) Accept() (net.Conn, error) {
+	for {
+		c, err := l.Listener.Accept()
+		if err != nil {
+			return nil, err
+		}
+		host, _, _ := net.SplitHostPort(c.RemoteAddr().String())
+		if l.ip == "" || host == l.ip {
+			return c, nil
+		}
+		debugf("http: refused %s", host)
+		c.Close()
+	}
+}
 
 func (s *server) url(name string) string {
 	return "http://" + s.ln.Addr().String() + s.prefix + name
+}
+
+// describe sets the headers that depend on the type of an answer. DLNA wants
+// photos and covers sent another way than what is played.
+func (s *server) describe(w http.ResponseWriter, contentType string) {
+	hd := w.Header()
+	hd.Set("Content-Type", contentType)
+	if s.dlna == nil {
+		return
+	}
+	mode := "Streaming"
+	if strings.HasPrefix(contentType, "image/") {
+		mode = "Interactive"
+	}
+	hd["transferMode.dlna.org"], hd["contentFeatures.dlna.org"] = []string{mode}, []string{s.dlna(contentType)}
 }
 
 func (s *server) add(name, file, contentType string) string {
@@ -245,13 +384,14 @@ func (s *server) add(name, file, contentType string) string {
 	defer s.mu.Unlock()
 	s.routes[s.prefix+name] = func(w http.ResponseWriter, r *http.Request) {
 		f, err := os.Open(file)
+		s.note(name, err != nil)
 		if err != nil {
 			http.Error(w, "gone", http.StatusNotFound)
 			return
 		}
 		defer f.Close()
 		st, _ := f.Stat()
-		w.Header().Set("Content-Type", contentType)
+		s.describe(w, contentType)
 		http.ServeContent(w, r, name, st.ModTime(), f)
 	}
 	return s.url(name)
@@ -262,7 +402,7 @@ func (s *server) addBytes(name string, data []byte, contentType string) string {
 	defer s.mu.Unlock()
 	mod := time.Now()
 	s.routes[s.prefix+name] = func(w http.ResponseWriter, r *http.Request) {
-		w.Header().Set("Content-Type", contentType)
+		s.describe(w, contentType)
 		http.ServeContent(w, r, name, mod, bytes.NewReader(data))
 	}
 	return s.url(name)
@@ -270,10 +410,9 @@ func (s *server) addBytes(name string, data []byte, contentType string) string {
 
 func (s *server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	host, _, _ := net.SplitHostPort(r.RemoteAddr)
-	debugf("http %s %s %s range=%q", host, r.Method, path.Base(r.URL.Path), r.Header.Get("Range"))
-	if s.tvIP != "" && host != s.tvIP {
-		http.Error(w, "forbidden", http.StatusForbidden)
-		return
+	debugf("http %s %s %q range=%q", host, r.Method, path.Base(r.URL.Path), r.Header.Get("Range"))
+	if s.closed.Load() { // accepted while it closed
+		panic(http.ErrAbortHandler)
 	}
 	s.fetched.Store(true)
 	s.mu.Lock()
@@ -295,6 +434,13 @@ func (s *server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		w.WriteHeader(http.StatusNoContent)
 	case http.MethodGet, http.MethodHead:
 		h(w, r)
+		if r.Method == http.MethodGet && r.Context().Err() == nil {
+			s.mu.Lock()
+			if name := path.Base(r.URL.Path); !s.broken[name] {
+				s.addSent(name, hd)
+			}
+			s.mu.Unlock()
+		}
 	default:
 		http.Error(w, "method not allowed", http.StatusMethodNotAllowed)
 	}

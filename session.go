@@ -14,6 +14,7 @@ import (
 	"strconv"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 )
 
@@ -123,6 +124,7 @@ type session struct {
 
 	ctx    context.Context
 	cancel context.CancelFunc
+	told   atomic.Bool // to stop
 	done   chan struct{}
 
 	mu        sync.Mutex
@@ -165,7 +167,7 @@ func (s *session) setPhase(p string) {
 }
 
 // Stop ends the cast; run tells the TV and cleans up.
-func (s *session) Stop() { s.cancel() }
+func (s *session) Stop() { s.told.Store(true); s.cancel() }
 
 func (s *session) Wait(d time.Duration) {
 	select {
@@ -199,9 +201,9 @@ func (c cleanups) run() {
 // code for the plugin ("" when the user stopped it or the shared source went away).
 func (s *session) run() (code string, err error) {
 	defer close(s.done)
-	defer s.cancel() // also when the device ends the session
 	var undo cleanups
 	defer func() { undo.run() }()
+	defer s.cancel() // also when the device ends the session, and before the cleanup
 	stopped := func(c string, e error) (string, error) {
 		if s.ctx.Err() != nil {
 			return "", nil
@@ -219,7 +221,9 @@ func (s *session) run() (code string, err error) {
 			var m *missingError
 			errors.As(err, &m)
 			s.h.emit(map[string]any{"event": "warning", "code": "soundOnBoth", "feature": m.feature, "missing": m.missing})
+			s.mu.Lock() // a move reads the options
 			s.opts.Audio = "both"
+			s.mu.Unlock()
 		}
 	}
 	codecs, err := s.videoCodecs(s.ctx)
@@ -236,10 +240,12 @@ func (s *session) run() (code string, err error) {
 	s.fitToScreen(portal.width, portal.height, portal.sourceType)
 	if token != "" && token != s.opts.RestoreToken {
 		s.h.emit(map[string]any{"event": "restoreToken", "token": token})
-		s.h.mu.Lock()
-		s.h.restoreToken = token
-		s.h.mu.Unlock()
 	}
+	// Each token works once. A move restores this share, or asks the user
+	// again when the portal gave no token for it.
+	s.mu.Lock()
+	s.opts.RestoreToken = token
+	s.mu.Unlock()
 
 	cast, err := dialCast(net.JoinHostPort(s.dev.Host, strconv.Itoa(s.dev.Port)))
 	if err != nil {
@@ -254,13 +260,16 @@ func (s *session) run() (code string, err error) {
 	}
 
 	transport, sessionID, code, err := s.launch(cast)
-	if err != nil {
-		return stopped(code, err)
-	}
 	undo.add(func() {
+		if sessionID == "" {
+			return
+		}
 		cast.send(platformID, nsReceiver, map[string]any{"type": "STOP", "sessionId": sessionID, "requestId": 3})
 		time.Sleep(200 * time.Millisecond)
 	})
+	if err != nil {
+		return stopped(code, err)
+	}
 
 	audio, video, conn, err := s.negotiate(cast, transport, codecs)
 	if err != nil {
@@ -357,7 +366,7 @@ func (s *session) run() (code string, err error) {
 		go sendSound(apipe.Pull, audio.rtpNow, func(packet []byte, rtp uint32) { audio.enqueue(packet, true, rtp) })
 	}
 
-	stopMpris := startMirrorMpris(s.dev.Name, s.Stop)
+	stopMpris := s.startMpris()
 	undo.add(stopMpris)
 
 	// The driver can break after its test passed, by a suspend for example, so
@@ -493,7 +502,7 @@ func pickVAElements(codec string, nodes []string, has func(string) bool) (postpr
 func (s *session) launch(cast *castConn) (transport, sessionID, code string, err error) {
 	transport, sessionID, st, code, err := launchApp(s.ctx, cast, mirroringAppID, func() { s.setPhase("authorizing") })
 	if err != nil {
-		return "", "", code, err
+		return "", sessionID, code, err
 	}
 	s.updateVolume(st)
 	s.setPhase("starting")
@@ -501,7 +510,8 @@ func (s *session) launch(cast *castConn) (transport, sessionID, code string, err
 }
 
 // launchApp starts a receiver app and connects to it, waiting while the TV
-// asks the viewer to allow the cast.
+// asks the viewer to allow the cast. With an error, a session id means that the
+// app started after all and has to be closed.
 func launchApp(ctx context.Context, cast *castConn, appID string, onPending func()) (transport, sessionID string, st receiverStatus, code string, err error) {
 	cast.send(platformID, nsConnection, map[string]string{"type": "CONNECT"})
 	cast.send(platformID, nsReceiver, map[string]any{"type": "LAUNCH", "appId": appID, "requestId": 1})
@@ -518,6 +528,14 @@ func launchApp(ctx context.Context, cast *castConn, appID string, onPending func
 	if err != nil {
 		if strings.Contains(err.Error(), "timed out") {
 			return "", "", st, "authorizationTimeout", err
+		}
+		// The TV may still start it after a stop.
+		if ctx.Err() != nil {
+			started := func(p []byte) bool { return appSession(p, appID) != "" }
+			if raw, late := cast.await(context.Background(), nsReceiver, 2*time.Second, started); late == nil {
+				sessionID = appSession(raw, appID)
+			}
+			return "", sessionID, st, "", err
 		}
 		return "", "", st, "deviceLost", err
 	}

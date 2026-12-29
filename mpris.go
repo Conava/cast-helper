@@ -5,6 +5,7 @@ import (
 	"errors"
 	"log"
 	"math"
+	"sync/atomic"
 	"time"
 
 	"github.com/godbus/dbus/v5"
@@ -17,6 +18,8 @@ const (
 	mprisPath   = dbus.ObjectPath("/org/mpris/MediaPlayer2")
 	mprisRoot   = "org.mpris.MediaPlayer2"
 	mprisPlayer = "org.mpris.MediaPlayer2.Player"
+
+	propertiesInterface = "org.freedesktop.DBus.Properties"
 )
 
 // playerControls are what the MPRIS buttons do. A nil control is shown as
@@ -31,13 +34,36 @@ type playerControls struct {
 // media widgets.
 type Player struct {
 	conn  *dbus.Conn
-	props *prop.Properties
+	props *playerProperties
 	c     playerControls
 
 	// Where playback was at the last update, to notice jumps.
 	load, sessionID int64
 	at, rate        float64
 	since           time.Time
+}
+
+// playerProperties keeps the metadata itself. godbus changes a map it holds in
+// place, also while it still encodes an answer with it, which can end the
+// process, and it leaves entries that the new map doesn't have.
+type playerProperties struct {
+	*prop.Properties
+	metadata atomic.Pointer[map[string]dbus.Variant] // replaced, never changed
+}
+
+func (p *playerProperties) Get(iface, name string) (dbus.Variant, *dbus.Error) {
+	if iface == mprisPlayer && name == "Metadata" {
+		return dbus.MakeVariant(*p.metadata.Load()), nil
+	}
+	return p.Properties.Get(iface, name)
+}
+
+func (p *playerProperties) GetAll(iface string) (map[string]dbus.Variant, *dbus.Error) {
+	all, err := p.Properties.GetAll(iface)
+	if err == nil && iface == mprisPlayer {
+		all["Metadata"] = dbus.MakeVariant(*p.metadata.Load())
+	}
+	return all, err
 }
 
 type mprisRootMethods struct{}
@@ -142,7 +168,12 @@ func StartPlayer(conn *dbus.Conn, title string, c playerControls) (*Player, erro
 	if err != nil {
 		return nil, err
 	}
-	p.props = props
+	p.props = &playerProperties{Properties: props}
+	first := metadata(title, 0)
+	p.props.metadata.Store(&first)
+	if err := conn.Export(p.props, mprisPath, propertiesInterface); err != nil {
+		return nil, err
+	}
 	if err := conn.Export(mprisRootMethods{}, mprisPath, mprisRoot); err != nil {
 		return nil, err
 	}
@@ -179,7 +210,13 @@ func (p *Player) set(name string, v any) {
 	if cur, err := p.props.Get(mprisPlayer, name); err == nil && equalVariant(cur.Value(), v) {
 		return
 	}
-	p.props.SetMust(mprisPlayer, name, v)
+	md, ok := v.(map[string]dbus.Variant)
+	if !ok {
+		p.props.SetMust(mprisPlayer, name, v)
+		return
+	}
+	p.props.metadata.Store(&md)
+	p.conn.Emit(mprisPath, propertiesInterface+".PropertiesChanged", mprisPlayer, map[string]dbus.Variant{name: dbus.MakeVariant(md)}, []string{})
 }
 
 func equalVariant(a, b any) bool {
@@ -199,37 +236,40 @@ func equalVariant(a, b any) bool {
 	return a == b
 }
 
-// startMirrorMpris shows a mirroring cast until the returned function runs.
-// Failing to register only costs that display.
-func startMirrorMpris(device string, stop func()) func() {
+// startMpris shows a mirroring cast until the returned function runs.
+// Failing to register only costs that display. The stop button is for what is
+// cast at that time, which can be a moved cast already.
+func (s *session) startMpris() func() {
 	conn, err := dbus.ConnectSessionBus()
 	if err != nil {
 		log.Printf("mpris: %v", err)
 		return func() {}
 	}
-	if _, err := StartPlayer(conn, "Casting to "+device, playerControls{stop: stop}); err != nil {
+	if _, err := StartPlayer(conn, "Casting to "+s.dev.Name, playerControls{stop: s.h.stop}); err != nil {
 		log.Printf("mpris: %v", err)
 	}
 	return func() { conn.Close() }
 }
 
-// startMpris shows file playback with real controls.
+// startMpris shows file playback with real controls. They are for what is cast at
+// that time as well.
 func (m *mediaSession) startMpris() func() {
 	conn, err := dbus.ConnectSessionBus()
 	if err != nil {
 		log.Printf("mpris: %v", err)
 		return func() {}
 	}
+	send := func(cmd string, position float64) { m.h.handle(command{Cmd: cmd, Position: position}, nil) }
 	c := playerControls{
-		stop: m.Stop,
+		stop: m.h.stop,
 		playPause: func() {
 			m.mu.Lock()
 			paused := m.paused || m.st.PlayerState == "PAUSED"
 			m.mu.Unlock()
 			if paused {
-				m.control(command{Cmd: "resume"})
+				send("resume", 0)
 			} else {
-				m.control(command{Cmd: "pause"})
+				send("pause", 0)
 			}
 		},
 		// MPRIS has SetPosition ignore anything outside the track.
@@ -238,7 +278,7 @@ func (m *mediaSession) startMpris() func() {
 			length := m.st.Duration
 			m.mu.Unlock()
 			if s >= 0 && s <= length {
-				m.control(command{Cmd: "seek", Position: s})
+				send("seek", s)
 			}
 		},
 		// Past the end it acts like Next, as MPRIS asks.
@@ -249,14 +289,14 @@ func (m *mediaSession) startMpris() func() {
 			if length <= 0 {
 				return
 			}
-			if _, at := m.position(); at+s > length {
-				m.control(command{Cmd: "next"})
+			if at := m.position(); at+s > length {
+				send("next", 0)
 			} else {
-				m.control(command{Cmd: "seek", Position: max(at+s, 0)})
+				send("seek", max(at+s, 0))
 			}
 		},
-		next:     func() { m.control(command{Cmd: "next"}) },
-		previous: func() { m.control(command{Cmd: "previous"}) },
+		next:     func() { send("next", 0) },
+		previous: func() { send("previous", 0) },
 	}
 	m.mu.Lock()
 	title, several := m.items[m.index].title, len(m.items) > 1
@@ -288,7 +328,8 @@ func (p *Player) update(m *mediaSession) {
 	}
 	st := m.status()
 	m.mu.Lock()
-	photo := m.items[m.index].photo()
+	it := m.items[m.index]
+	photo, loading := it.photo(), it.status != "failed" && (st["playerState"] == "BUFFERING" || st["playerState"] == "")
 	load, sessionID, several := m.loadReq, m.st.SessionID, len(m.items) > 1
 	m.mu.Unlock()
 	status := "Playing"
@@ -296,7 +337,8 @@ func (p *Player) update(m *mediaSession) {
 	case photo && st["paused"] == true:
 		status = "Paused"
 	case photo && several && st["interval"] != 0:
-	case st["playerState"] == "PAUSED" || st["interval"] == 0 && st["playerState"] != "PLAYING" && several:
+	case loading && st["paused"] != true:
+	case loading, st["playerState"] == "PAUSED", st["interval"] == 0 && st["playerState"] != "PLAYING" && several:
 		status = "Paused"
 	}
 	p.set("PlaybackStatus", status)
@@ -325,7 +367,7 @@ func (p *Player) setPosition(m *mediaSession) float64 {
 	if p == nil {
 		return 0
 	}
-	_, at := m.position()
+	at := m.position()
 	m.mu.Lock()
 	if m.st.Duration > 0 {
 		at = min(at, m.st.Duration)

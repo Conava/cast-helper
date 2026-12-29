@@ -62,8 +62,8 @@ body:
     id: device
     attributes:
       label: Cast device
-      description: The TV, Chromecast or AirPlay receiver involved, with its model if you know it.
-      placeholder: e.g. Chromecast with Google TV, LG OLED C3, Apple TV 4K
+      description: The TV, Chromecast, AirPlay receiver, DLNA device or Sonos speaker involved, with its model if you know it.
+      placeholder: e.g. Chromecast with Google TV, LG OLED C3, Apple TV 4K, Sonos One
     validations:
       required: true
   - type: textarea

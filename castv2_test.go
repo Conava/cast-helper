@@ -11,6 +11,7 @@ import (
 	"io"
 	"math/big"
 	"net"
+	"syscall"
 	"testing"
 	"time"
 )
@@ -93,6 +94,54 @@ func TestSilentReceiverEndsTheCastAsLost(t *testing.T) {
 		}
 	case <-time.After(3 * time.Second):
 		t.Error("the channel of a silent receiver stayed open")
+	}
+}
+
+// vanish is a pulled plug: the kernel drops all that comes in without an acknowledgement.
+func vanish(t *testing.T, tv *castConn) {
+	raw, err := tv.conn.(*tls.Conn).NetConn().(*net.TCPConn).SyscallConn()
+	if err != nil {
+		t.Error(err)
+		return
+	}
+	raw.Control(func(fd uintptr) {
+		err = syscall.AttachLsf(int(fd), []syscall.SockFilter{*syscall.LsfStmt(syscall.BPF_RET|syscall.BPF_K, 0)})
+	})
+	if err != nil {
+		t.Error(err)
+	}
+}
+
+func TestAReceiverThatVanishesBeforeItsFirstHeartbeatIsLost(t *testing.T) {
+	for name, wait := range map[string]func(*castConn) string{
+		"while the app starts": func(cast *castConn) string {
+			_, _, _, code, _ := launchApp(t.Context(), cast, defaultMediaAppID, func() {})
+			return code
+		},
+		"while it plays": func(cast *castConn) string {
+			ended, reason := newSession(newHelper(), device{}, castOptions{}).watchReceiver(cast, "s1")
+			<-ended
+			return *reason
+		},
+	} {
+		t.Run(name, func(t *testing.T) {
+			quickHeartbeat(t)
+			cast, err := dialCast(castTV(t, func(tv *castConn, _ func() (string, error)) { vanish(t, tv) }))
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer cast.Close()
+			code := make(chan string, 1)
+			go func() { code <- wait(cast) }()
+			select {
+			case got := <-code:
+				if got != "deviceLost" {
+					t.Errorf("code %q, want deviceLost", got)
+				}
+			case <-time.After(10 * time.Second):
+				t.Error("the channel of a receiver that is gone stayed open")
+			}
+		})
 	}
 }
 

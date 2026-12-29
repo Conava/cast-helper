@@ -1,6 +1,6 @@
-// Command cast-helper casts the screen and media to Chromecast and AirPlay
-// devices. Clients send one JSON command per line and get one JSON event per
-// line; PROTOCOL.md lists them.
+// Command cast-helper casts the screen to Chromecast and AirPlay devices, and
+// media to Chromecast, DLNA and Sonos devices. Clients send one JSON command per
+// line and get one JSON event per line; PROTOCOL.md lists them.
 //
 //	cast-helper          talks over stdin and stdout, exits when stdin closes
 //	cast-helper serve    the shared helper, on a socket in $XDG_RUNTIME_DIR
@@ -10,6 +10,7 @@ package main
 
 import (
 	"bufio"
+	"bytes"
 	"cmp"
 	"context"
 	"encoding/json"
@@ -17,6 +18,8 @@ import (
 	"fmt"
 	"io"
 	"log"
+	"maps"
+	"math"
 	"net"
 	"os"
 	"os/signal"
@@ -30,16 +33,22 @@ import (
 )
 
 // device is one TV or speaker. One that speaks Chromecast and AirPlay is a
-// single device: it keeps its Chromecast id and lists both protocols.
+// single device: it keeps its Chromecast id and lists both protocols. So is one
+// with AirPlay and DLNA, with its AirPlay id.
 type device struct {
 	ID          string   `json:"id"`
 	Name        string   `json:"name"`
 	Model       string   `json:"model"`
-	Protocol    string   `json:"protocol"` // the main one: chromecast when there is one
+	Protocol    string   `json:"protocol"` // what plays files: chromecast when there is one
 	Protocols   []string `json:"protocols"`
 	Host        string   `json:"-"`
 	Port        int      `json:"-"` // Cast control port
 	AirplayPort int      `json:"-"`
+	Speakers    int      `json:"speakers,omitempty"` // 9: in a Sonos group
+
+	upnp *upnpDevice // DLNA renderers and Sonos speakers
+	also []string    // the ids of its other entries, such as DLNA for a TV with AirPlay
+	seen time.Time   // when it was first listed
 }
 
 func (d device) has(protocol string) bool { return slices.Contains(d.Protocols, protocol) }
@@ -51,7 +60,7 @@ type command struct {
 	Level    float64 `json:"level"`
 	Path     string  `json:"path"`
 	URL      string  `json:"url"`
-	Port     int     `json:"port"` // file server port, 0 for any
+	Port     int     `json:"port"` // file server port, 0 tries 47830 first
 	Pin      string  `json:"pin"`  // AirPlay pairing PIN or password
 	Position float64 `json:"position"`
 	Size     int     `json:"size"` // thumbnail width
@@ -77,17 +86,18 @@ type commandItem struct {
 	queueSource
 }
 
-// source is the path or link of a play command or queue item.
+// source is the path or link of a play command or queue item. Its errors don't
+// repeat what it got, which can be a link with a login.
 func source(path, link string) (string, error) {
 	if link != "" {
 		link = strings.TrimSpace(link)
 		if !isLink(link) {
-			return "", fmt.Errorf("not an http(s) link: %q", link)
+			return "", errors.New("not an http(s) link")
 		}
 		return link, nil
 	}
 	if !filepath.IsAbs(path) {
-		return "", fmt.Errorf("not an absolute path: %q", path)
+		return "", errors.New("not an absolute path")
 	}
 	return path, nil
 }
@@ -126,28 +136,51 @@ type activeSession interface {
 	SetVolume(level float64)
 }
 
-// pendingSession holds the slot while the device is looked up.
+// pendingSession holds the slot while the device is looked up and the cast
+// before it still cleans up. It is over once it has lost the slot.
 type pendingSession struct {
-	h     *helper
-	id    string
-	since time.Time
+	id     string
+	since  time.Time
+	create func(device) activeSession // may run more than once, so it has no effects
+	moved  activeSession              // never runs: what a moved cast will look like
+	early  []command                  // for the queue, once it runs
+}
+
+// maxEarly bounds the commands a waiting cast keeps, more than anyone sends in
+// a few seconds.
+const maxEarly = 100
+
+func (p *pendingSession) keepLocked(c command) {
+	if len(p.early) >= maxEarly { // a move can bring more
+		log.Printf("dropped %s: too many commands before the cast began", c.Cmd)
+		return
+	}
+	p.early = append(p.early, c)
 }
 
 func (p *pendingSession) deviceID() string { return p.id }
 func (p *pendingSession) status() map[string]any {
-	return map[string]any{"device": p.id, "phase": "starting", "since": p.since.Unix()}
+	st := map[string]any{"device": p.id, "phase": "starting", "since": p.since.Unix()}
+	if p.moved != nil {
+		// Clients follow the queue and its index through a move.
+		st = p.moved.status()
+		if st["name"] == "" {
+			delete(st, "name") // not found yet
+		}
+	}
+	return st
 }
 func (p *pendingSession) run() (string, error) { return "", nil }
+func (p *pendingSession) Stop()                {}
 func (p *pendingSession) Wait(time.Duration)   {}
 func (p *pendingSession) SetVolume(float64)    {}
-func (p *pendingSession) Stop() {
-	p.h.mu.Lock()
-	if p.h.sess == p {
-		p.h.sess = nil
-	}
-	p.h.mu.Unlock()
-	p.h.emitState()
-	p.h.checkIdle()
+
+// runningCast is a cast from its start until everything it used is free again.
+// That can be after it left the slot, because stopping takes a while.
+type runningCast struct {
+	activeSession
+	owner owner
+	over  chan struct{}
 }
 
 type helper struct {
@@ -159,18 +192,26 @@ type helper struct {
 	// Held from taking a state snapshot until every client has it, so that an
 	// older one can't arrive last. Taken before mu.
 	stateMu sync.Mutex
+	sent    []byte // the last one, guarded by stateMu
 
 	mu           sync.Mutex
 	devices      map[string]device
+	found        map[string][]device // the parts of devices, by how they were found
+	pairs        []tvPair            // the newest at the end
 	noCast       []string
 	stopDiscover context.CancelFunc
-	listShown    bool // some client shows the device list
-	lookups      int  // starts waiting for their device
+	searchAgain  chan struct{}  // makes the search for renderers ask again at once
+	portFree     chan struct{}  // closed once that search has given back its port
+	searches     sync.WaitGroup // until both halves of each search have returned
+	listShown    bool           // some client shows the device list
+	lookups      int            // starts waiting for their device
+	lookupSteps  int            // how often each looks for it, 200 ms apart
 	sess         activeSession
-	owner        owner // the client that started sess
-	// The portal's restore tokens are single use: the newest one is kept for
-	// moving a cast, which opens a new portal session.
-	restoreToken string
+	owner        owner                  // the client that started sess
+	running      *runningCast           // the only one that may use a device, a port or doubletake
+	cleaning     map[activeSession]bool // casts that ran and can still have files to remove
+	quitting     bool
+	turn         int // counts starts, moves and stops, so that a move that waited sees a later one
 }
 
 // owner names the client that started a session, so every client can say
@@ -181,7 +222,7 @@ type owner struct {
 }
 
 func newHelper() *helper {
-	return &helper{clients: map[*client]bool{}, devices: map[string]device{}, idle: make(chan struct{}, 1)}
+	return &helper{clients: map[*client]bool{}, devices: map[string]device{}, cleaning: map[activeSession]bool{}, lookupSteps: 30, idle: make(chan struct{}, 1)}
 }
 
 func main() {
@@ -243,20 +284,21 @@ func (h *helper) serveClient(c *client, r io.Reader) {
 	h.clients[c] = true
 	h.cmu.Unlock()
 	c.send(h.stateEvent())
+	h.sent = nil // the others may not have this one yet
 	h.stateMu.Unlock()
 	sc := bufio.NewScanner(r)
 	sc.Buffer(make([]byte, 64<<10), maxCommand)
 	for sc.Scan() {
 		var cmd command
 		if err := json.Unmarshal(sc.Bytes(), &cmd); err != nil {
-			log.Printf("bad command %.*q: %.*v", maxLogged, sc.Bytes(), maxLogged, err)
+			log.Printf("bad command %q: %.*v", loggedCommand(sc.Bytes()), maxLogged, err)
 			continue
 		}
 		// Bug reports include this log: pair carries a PIN, start the portal's restore token.
 		if cmd.Cmd == "pair" || cmd.Cmd == "start" {
 			debugf("command from %s: %s", cmp.Or(c.owner.ID, "client"), cmd.Cmd)
-		} else {
-			debugf("command from %s: %.*s", cmp.Or(c.owner.ID, "client"), maxLogged, sc.Bytes())
+		} else if debug.Load() {
+			log.Printf("command from %s: %s", cmp.Or(c.owner.ID, "client"), loggedCommand(sc.Bytes()))
 		}
 		h.handle(cmd, c)
 	}
@@ -276,7 +318,7 @@ const version = "0.4.0"
 
 // protocolVersion goes up when commands or events are added. Changes are
 // additive, so a client needs a helper with at least its own number.
-const protocolVersion = 8
+const protocolVersion = 9
 
 func (h *helper) handle(c command, from *client) {
 	switch c.Cmd {
@@ -290,14 +332,7 @@ func (h *helper) handle(c command, from *client) {
 	case "discover":
 		h.setDiscovery(from, c.On)
 	case "start":
-		// Chromecast unless the device only speaks AirPlay, or the user chose
-		// AirPlay for mirroring it.
-		h.start(c.Device, from, func(d device) activeSession {
-			if d.has("airplay") && (c.Protocol == "airplay" || !d.has("chromecast")) {
-				return newAirplaySession(h, d, c.castOptions)
-			}
-			return newSession(h, d, c.castOptions)
-		})
+		h.start(c.Device, from, func(d device) activeSession { return h.mirror(d, c.castOptions) })
 	case "pair":
 		h.mu.Lock()
 		a, _ := h.sess.(*airplaySession)
@@ -327,26 +362,28 @@ func (h *helper) handle(c command, from *client) {
 			ConvertVideos: orTrue(c.ConvertVideos), Port: c.Port}
 		h.start(c.Device, from, func(d device) activeSession { return newMediaSession(h, d, srcs, c.Index, opts) })
 	case "move":
-		go h.move(c.Device)
+		h.move(c.Device, from)
 	case "thumbnail":
 		go h.thumbnail(c.Path, c.Size, from)
 	case "pause", "resume", "seek", "subtitles", "next", "previous", "jump", "slideshow", "edit", "repeat":
 		if c.Cmd == "edit" {
 			c.sources = queueSources(c.Items)
 		}
-		h.mu.Lock()
-		m, _ := h.sess.(*mediaSession)
+		h.mu.Lock() // or a move could leave it behind
+		slow := false
+		switch s := h.sess.(type) {
+		case *pendingSession:
+			s.keepLocked(c)
+		case *mediaSession:
+			s.control(c)
+			slow = s.dev.upnp != nil
+		}
 		h.mu.Unlock()
-		if m != nil {
-			m.control(c)
+		if slow {
+			h.emitState() // where it leads to, before the device has followed
 		}
 	case "stop":
-		h.mu.Lock()
-		s := h.sess
-		h.mu.Unlock()
-		if s != nil {
-			s.Stop()
-		}
+		h.stop()
 	case "volume":
 		h.mu.Lock()
 		s := h.sess
@@ -435,11 +472,28 @@ func need(feature string) error {
 	return err
 }
 
-// emitState pushes the full state; clients keep no state of their own.
+// emitState pushes the full state when it changed; clients keep no state of their
+// own.
 func (h *helper) emitState() {
 	h.stateMu.Lock()
 	defer h.stateMu.Unlock()
-	h.emit(h.stateEvent())
+	state, err := json.Marshal(h.stateEvent())
+	if err != nil {
+		log.Printf("encode state: %v", err)
+		return
+	}
+	if !bytes.Equal(state, h.sent) {
+		h.sent = state
+		h.emit(json.RawMessage(state))
+	}
+}
+
+// repeatState has the next state sent even if nothing changed. Clients can show
+// at once what they asked for, and have to hear when the device refused it.
+func (h *helper) repeatState() {
+	h.stateMu.Lock()
+	h.sent = nil
+	h.stateMu.Unlock()
 }
 
 func (h *helper) stateEvent() map[string]any {
@@ -483,21 +537,22 @@ func (h *helper) setDiscovery(from *client, on bool) {
 }
 
 func (h *helper) updateDiscoveryLocked() {
-	wanted := h.listShown || h.lookups > 0
+	wanted := (h.listShown || h.lookups > 0) && !h.quitting
 	if wanted && h.stopDiscover == nil {
 		ctx, cancel := context.WithCancel(context.Background())
 		h.stopDiscover = cancel
-		go func() {
-			err := discover(ctx, func(devs []device, noCast []string) {
-				h.mu.Lock()
-				h.noCast = noCast
-				h.devices = map[string]device{}
-				for _, d := range devs {
-					h.devices[d.ID] = d
-				}
-				h.mu.Unlock()
-				h.emitState()
-			})
+		settings, again := ssdp, make(chan struct{}, 1)
+		lastPort, portFree := h.portFree, make(chan struct{})
+		h.searchAgain, h.portFree = again, portFree
+		h.searches.Go(func() {
+			defer close(portFree)
+			if lastPort != nil {
+				<-lastPort // only the port: the other half can take seconds to look for missing packages
+			}
+			searchRenderers(ctx, settings, again, func(devs []device) { h.setFound(ctx, "upnp", devs, nil) })
+		})
+		h.searches.Go(func() {
+			err := discover(ctx, func(devs []device, noCast []string) { h.setFound(ctx, "mdns", devs, noCast) })
 			if err != nil && ctx.Err() == nil {
 				if missing := need("discovery"); missing != nil {
 					h.emitError("missingDependency", missing)
@@ -505,33 +560,33 @@ func (h *helper) updateDiscoveryLocked() {
 					h.emitError("avahi", err)
 				}
 			}
-		}()
+		})
 	}
 	if !wanted && h.stopDiscover != nil {
 		h.stopDiscover()
 		h.stopDiscover = nil
-		h.noCast = nil
-		// Keep the device being cast to; forget the rest.
-		for id := range h.devices {
-			if h.sess == nil || h.sess.deviceID() != id {
-				delete(h.devices, id)
-			}
-		}
+		// Keeps the device being cast to until the cast ends.
+		h.noCast, h.found = nil, nil
+		h.mergeFoundLocked()
 		go h.emitState()
 	}
 }
 
 // lookup finds a device, browsing for a few seconds if it isn't known yet
-// (the Control Center tile starts a cast without showing the list).
-func (h *helper) lookup(id string) (device, bool) {
+// (the Control Center tile starts a cast without showing the list). With only
+// one half of a TV known that doesn't suit the cast, it waits for the other.
+func (h *helper) lookup(id string, suits func(device) bool) (device, bool) {
+	enough := func(d device) bool { return !h.mayGrow(d) || suits(d) }
 	h.mu.Lock()
-	d, ok := h.devices[id]
-	if ok {
+	d, ok := byID(h.devices, id)
+	if ok && enough(d) {
 		h.mu.Unlock()
 		return d, true
 	}
 	h.lookups++
+	searching := h.stopDiscover != nil
 	h.updateDiscoveryLocked()
+	again := h.searchAgain
 	h.mu.Unlock()
 	defer func() {
 		h.mu.Lock()
@@ -539,137 +594,325 @@ func (h *helper) lookup(id string) (device, bool) {
 		h.updateDiscoveryLocked()
 		h.mu.Unlock()
 	}()
-	for range 30 {
+	for i := range h.lookupSteps {
+		// A round of the search is longer than this wait, so don't leave it at that.
+		if i == h.lookupSteps/2 || i == 0 && searching {
+			select {
+			case again <- struct{}{}:
+			default:
+			}
+		}
 		time.Sleep(200 * time.Millisecond)
 		h.mu.Lock()
-		d, ok = h.devices[id]
+		d, ok = byID(h.devices, id)
 		h.mu.Unlock()
-		if ok {
-			return d, true
+		if ok && enough(d) {
+			break
 		}
 	}
-	return device{}, false
+	return d, ok
 }
 
-// start casts to a device for a client; a moved cast keeps its owner and has
-// no client.
+// mayGrow says whether waiting for the other half of a device is worth it. One
+// that was listed for as long as a lookup takes has none.
+func (h *helper) mayGrow(d device) bool {
+	return d.isHalf() && (len(d.also) > 0 || time.Since(d.seen) < time.Duration(h.lookupSteps)*200*time.Millisecond)
+}
+
+// isHalf says whether AirPlay or DLNA may still be found on the same TV.
+func (d device) isHalf() bool {
+	return !d.has("chromecast") && d.Protocol != "sonos" && (d.upnp == nil) != (d.AirplayPort == 0)
+}
+
+// suited says whether what create makes can run on a device.
+func suited(create func(device) activeSession) func(device) bool {
+	media := sync.OnceValue(func() bool { _, ok := create(device{}).(*mediaSession); return ok })
+	return func(d device) bool {
+		if media() {
+			return d.upnp != nil || d.has("chromecast")
+		}
+		_, refused := create(d).(*refusedMirror)
+		return !refused
+	}
+}
+
+// stopWait is how long the next cast waits for a stopped one, and quitting too.
+// Connecting to a Chromecast that is gone takes 5 seconds to fail.
+var stopWait = 6 * time.Second
+
+// ending says whether a session is over and only still cleans up.
+func ending(s activeSession) bool {
+	e, ok := s.(interface{ ending() bool })
+	return ok && e.ending()
+}
+
+func (m *mediaSession) ending() bool   { return m.ctx.Err() != nil }
+func (s *session) ending() bool        { return s.ctx.Err() != nil }
+func (a *airplaySession) ending() bool { return a.ctx.Err() != nil }
+
+// toldToStop says whether Stop was called, unlike for one that ended by itself.
+func toldToStop(s activeSession) bool {
+	e, ok := s.(interface{ toldToStop() bool })
+	return ok && e.toldToStop()
+}
+
+func (m *mediaSession) toldToStop() bool   { return m.told.Load() }
+func (s *session) toldToStop() bool        { return s.told.Load() }
+func (a *airplaySession) toldToStop() bool { return a.told.Load() }
+
+// movable is a session that can go on elsewhere: again returns what creates
+// the same cast on another device, playback at the same item and time. Called
+// with the helper's mu held.
+type movable interface {
+	again() func(device) activeSession
+}
+
+func (p *pendingSession) again() func(device) activeSession { return p.create }
+
+func (m *mediaSession) again() func(device) activeSession {
+	m.mu.Lock() // once for all of it, or an edit could come in between
+	index, opts, srcs := m.index, m.opts, m.sourcesLocked()
+	opts.StartAt = m.positionLocked() // also of an item that still waits to be moved there
+	opts.Paused = m.staysPaused()
+	if m.seeking != 0 && m.items[index] == m.loaded {
+		opts.StartAt = m.seekTo
+	}
+	m.mu.Unlock()
+	return func(d device) activeSession { return newMediaSession(m.h, d, srcs, index, opts) }
+}
+
+func (s *session) again() func(device) activeSession {
+	s.mu.Lock()
+	opts := s.opts
+	s.mu.Unlock()
+	return func(d device) activeSession { return s.h.mirror(d, opts) }
+}
+
+func (a *airplaySession) again() func(device) activeSession {
+	return func(d device) activeSession { return a.h.mirror(d, a.opts) }
+}
+
+// mirror creates a mirroring cast: over Chromecast, unless the device has only
+// AirPlay for it or the user chose that for one with both.
+func (h *helper) mirror(d device, opts castOptions) activeSession {
+	switch {
+	case d.has("airplay") && (opts.Protocol == "airplay" || !d.has("chromecast")):
+		return newAirplaySession(h, d, opts)
+	case d.upnp != nil:
+		return &refusedMirror{d}
+	}
+	return newSession(h, d, opts)
+}
+
+// start casts to a device for a client.
 func (h *helper) start(id string, from *client, create func(device) activeSession) {
 	h.mu.Lock()
-	by := h.owner
-	if from != nil {
-		by = from.owner
+	var busy error
+	switch {
+	case h.quitting:
+		busy = errors.New("the helper is quitting")
+	case h.sess != nil && !ending(h.sess):
+		busy = fmt.Errorf("already casting to %s", h.sess.deviceID())
 	}
-	if h.sess != nil {
-		busy := fmt.Errorf("already casting to %s", h.sess.deviceID())
+	if busy != nil {
 		h.mu.Unlock()
 		from.send(errorEvent("busy", busy))
 		return
 	}
-	// Reserve the slot so a second start can't race this one.
-	placeholder := &pendingSession{h: h, id: id, since: time.Now()}
-	h.sess, h.owner = placeholder, by
+	h.turn++
+	h.owner = from.owner
+	p := h.reserveLocked(id, create)
 	h.mu.Unlock()
 	h.emitState()
+	go h.begin(p, from)
+}
 
-	go func() {
-		d, ok := h.lookup(id)
-		h.mu.Lock()
-		cancelled := h.sess != placeholder
+// reserveLocked takes the slot, so that no other start can.
+func (h *helper) reserveLocked(id string, create func(device) activeSession) *pendingSession {
+	p := &pendingSession{id: id, since: time.Now(), create: create}
+	h.sess = p
+	return p
+}
+
+// begin runs the cast that p holds the slot for, once its device is known and
+// the last cast is over.
+func (h *helper) begin(p *pendingSession, from *client) {
+	tooLong := time.After(stopWait)
+	d, found := h.lookup(p.id, suited(p.create))
+	h.mu.Lock()
+	last := h.running
+	h.mu.Unlock()
+	if last != nil {
+		select {
+		case <-last.over:
+		case <-tooLong:
+		}
+	}
+	h.mu.Lock()
+	switch last := h.running; {
+	case h.sess != p: // stopped or moved
 		h.mu.Unlock()
-		if cancelled {
-			return
-		}
-		if !ok {
-			h.endSession(placeholder, "deviceNotFound", fmt.Errorf("%s did not show up on the network", id))
-			return
-		}
-		s := create(d)
-		h.mu.Lock()
-		if h.sess != placeholder { // stopped while looking up
-			h.mu.Unlock()
-			return
-		}
-		h.sess = s
+		return
+	case !found:
 		h.mu.Unlock()
-		code, err := s.run()
-		h.endSession(s, code, err)
-	}()
+		h.endSession(p, "deviceNotFound", fmt.Errorf("%s did not show up on the network", p.id))
+		return
+	case last != nil:
+		h.sess, h.owner = last.activeSession, last.owner
+		h.mu.Unlock()
+		from.send(errorEvent("busy", fmt.Errorf("the cast to %s is still ending", last.deviceID())))
+		h.emitState()
+		return
+	}
+	s := p.create(d)
+	if m, ok := s.(*mediaSession); ok {
+		for _, c := range p.early {
+			m.control(c)
+		}
+	}
+	h.sess, h.running = s, &runningCast{s, h.owner, make(chan struct{})}
+	h.cleaning[s] = true
+	h.mu.Unlock()
+	h.emitState()
+	code, err := s.run()
+	h.endSession(s, code, err)
+	s.Wait(math.MaxInt64) // for as long as a slow disk takes
+	h.mu.Lock()
+	delete(h.cleaning, s)
+	h.mu.Unlock()
 }
 
 func (h *helper) endSession(s activeSession, code string, err error) {
 	h.mu.Lock()
-	if h.sess == s {
+	shown := h.sess == s
+	if shown {
 		h.sess = nil
 	}
+	if h.running != nil && h.running.activeSession == s {
+		close(h.running.over)
+		h.running = nil
+	}
+	// Also with the list closed: the device would keep its address for good.
+	h.mergeFoundLocked()
 	h.mu.Unlock()
-	if code != "" {
+	switch {
+	case code == "":
+	case shown && !toldToStop(s):
 		h.emitError(code, err)
+	default: // clients would take it for an error of the next cast
+		log.Printf("a cast that was stopped or replaced ended with %s: %v", code, err)
 	}
 	h.emitState()
 	h.checkIdle()
 }
 
-// move ends what is casting and starts the same on another device: a
-// mirroring cast with the same options, playback at the same item and time.
-func (h *helper) move(id string) {
+// stop ends what is casting, or what waits to.
+func (h *helper) stop() {
+	// Under the lock, so that a move can't replace the cast in between.
 	h.mu.Lock()
-	s := h.sess
-	token := h.restoreToken
+	h.turn++
+	p, waiting := h.sess.(*pendingSession)
+	if waiting {
+		h.sess = nil
+	} else if h.sess != nil {
+		h.sess.Stop()
+	}
 	h.mu.Unlock()
-	if s == nil || s.deviceID() == id {
-		return
+	if waiting {
+		h.endSession(p, "", nil)
 	}
-	mirror := func(opts castOptions) func(device) activeSession {
-		return func(d device) activeSession {
-			if d.has("airplay") && !d.has("chromecast") {
-				return newAirplaySession(h, d, opts)
-			}
-			return newSession(h, d, opts)
-		}
-	}
-	var create func(device) activeSession
-	switch s := s.(type) {
-	case *session:
-		opts := s.opts
-		if token != "" {
-			opts.RestoreToken = token
-		}
-		create = mirror(opts)
-	case *airplaySession:
-		create = mirror(s.opts)
-	case *mediaSession:
-		index, at := s.position()
-		opts := s.opts
-		opts.StartAt = at
-		srcs := s.sources()
-		create = func(d device) activeSession { return newMediaSession(h, d, srcs, index, opts) }
-	default:
-		return
-	}
-	s.Stop()
-	s.Wait(5 * time.Second)
-	for range 50 { // until run has handed the slot back
-		h.mu.Lock()
-		free := h.sess != s
+}
+
+// move ends what is casting and starts the same on another device.
+func (h *helper) move(id string, from *client) {
+	h.mu.Lock()
+	h.turn++
+	h.moveAndUnlock(id, from)
+}
+
+func (h *helper) moveAndUnlock(id string, from *client) {
+	s := h.sess
+	to, known := byID(h.devices, id)
+	m, ok := s.(movable)
+	if !ok || s.deviceID() == id || to.goesBy(s.deviceID()) || toldToStop(s) || h.quitting {
 		h.mu.Unlock()
-		if free {
-			break
-		}
-		time.Sleep(20 * time.Millisecond)
+		return
 	}
-	h.start(id, nil, create)
+	to.ID = id
+	// The id says it even when no search has found the device yet.
+	renderer := strings.HasPrefix(id, "dlna:")
+	if !known && (renderer || strings.HasPrefix(id, "sonos:")) {
+		to.upnp = &upnpDevice{}
+	}
+	if m, plays := s.(*mediaSession); plays {
+		m.Stop() // from here on, it carries out no command that the next one does
+	}
+	create := m.again()
+	moved := create(to)
+	if _, refused := moved.(*refusedMirror); refused {
+		turn := h.turn
+		h.mu.Unlock()
+		if !known && renderer || known && h.mayGrow(to) {
+			go h.moveOverAirplay(id, from, create, turn)
+			return
+		}
+		h.emitError("launchRefused", errNoMirror) // keep the running one
+		return
+	}
+	p := h.reserveLocked(id, create)
+	p.moved = moved
+	s.Stop()
+	switch s := s.(type) { // what it didn't get to
+	case *pendingSession:
+		p.early = s.early
+	case *mediaSession:
+		p.early = s.unread()
+	}
+	h.mu.Unlock()
+	h.emitState()
+	go h.begin(p, from)
+}
+
+// moveOverAirplay moves a mirroring cast to a renderer that may have AirPlay,
+// which no search has found yet. The cast goes on until then.
+func (h *helper) moveOverAirplay(id string, from *client, create func(device) activeSession, turn int) {
+	h.mu.Lock()
+	h.lookups++ // until the move has begun, so that it doesn't search again
+	h.mu.Unlock()
+	defer func() {
+		h.mu.Lock()
+		h.lookups--
+		h.updateDiscoveryLocked()
+		h.mu.Unlock()
+	}()
+	d, found := h.lookup(id, suited(create))
+	h.mu.Lock()
+	switch {
+	case h.turn != turn || h.sess == nil: // it no longer counts
+		h.mu.Unlock()
+	case found && d.has("airplay"):
+		h.moveAndUnlock(id, from) // clients wait for the id they sent
+	default:
+		h.mu.Unlock()
+		h.emitError("launchRefused", errNoMirror)
+	}
 }
 
 func (h *helper) shutdown() {
 	h.mu.Lock()
-	s := h.sess
+	h.quitting = true
 	if h.stopDiscover != nil {
 		h.stopDiscover()
+		h.stopDiscover = nil
 	}
 	h.mu.Unlock()
-	if s != nil {
-		s.Stop()
-		s.Wait(5 * time.Second)
+	h.stop()
+	h.mu.Lock()
+	cleaning := slices.Collect(maps.Keys(h.cleaning))
+	h.mu.Unlock()
+	end := time.Now().Add(stopWait)
+	for _, s := range cleaning {
+		s.Wait(time.Until(end))
 	}
 }
 

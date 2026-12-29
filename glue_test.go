@@ -14,7 +14,7 @@ func TestMergeDevicesKeepsGroupsApartFromTheirSpeaker(t *testing.T) {
 	air := Device{ID: "airplay:aa", Name: "Kitchen", Protocol: "airplay", Addr: "10.0.0.5", Port: 7000}
 
 	wantSpeaker := device{ID: speaker.ID, Name: "Kitchen", Model: "Nest Audio", Protocol: "chromecast",
-		Protocols: []string{"airplay", "chromecast"}, Host: "10.0.0.5", Port: 8009, AirplayPort: 7000}
+		Protocols: []string{"airplay", "chromecast"}, Host: "10.0.0.5", Port: 8009, AirplayPort: 7000, also: []string{air.ID}}
 	wantGroup := device{ID: group.ID, Name: "Downstairs", Model: "Google Cast Group", Protocol: "chromecast",
 		Protocols: []string{"chromecast"}, Host: "10.0.0.5", Port: 32187}
 	wantAir := device{ID: air.ID, Name: "Kitchen", Protocol: "airplay",

@@ -2,7 +2,7 @@
 
 Whether cast-helper works depends on the GPU and its driver, the cast device and the distribution.
 I can only test a small part of that myself, with an AMD system and the few distributions I can reasonably test by hand.
-Testers with other hardware or software are more than welcome: an Intel or NVIDIA GPU, another TV brand, an Apple TV, Debian, Fedora, NixOS or alike.
+Testers with other hardware or software are more than welcome: an Intel or NVIDIA GPU, another TV brand, an Apple TV, a Sonos speaker, a DLNA device, Debian, Fedora, NixOS or alike.
 Please report anything that doesn't work on your machine, and try the fix branches created when you report hardware-specific issues.
 
 ## Before you start
@@ -41,7 +41,7 @@ The log is in `~/.cache/dms/cast/serve.log`.
 - Protocol: changes only add commands, events or fields. Nothing gets changed or removed unless discussed before. Document them in [PROTOCOL.md](PROTOCOL.md) and raise `protocolVersion` in `main.go`.
 - Dependencies: a new system package goes into the table in `deps.go`, with its name for every distribution family, and into the install commands in the README.
 - Docs: when installation, dependencies or features change, update the README in the same PR.
-- Commits: `cast-helper: use VA-API low-power encoders`, lowercase after the prefix. CI and repository changes use `ci:` or `repo:`.
+- Commits: [Conventional Commits](https://www.conventionalcommits.org), `kind(area): what and why`, for example `fix(photos): advance slideshows made of links, which stuck on the first photo`. Someone who has never seen the code should understand what changed. A breaking change gets a `!` before the colon and a `BREAKING CHANGE:` footer that explains it.
 - Cast plugin: if the plugin needs a matching change, open that PR in dux-plugins and link the two PRs.
 
 ## Reporting bugs

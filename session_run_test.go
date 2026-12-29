@@ -16,6 +16,8 @@ import (
 	"net"
 	"os"
 	"slices"
+	"strconv"
+	"sync/atomic"
 	"testing"
 	"time"
 )
@@ -24,6 +26,9 @@ import (
 type mirrorTV struct {
 	port int
 	cast chan *castConn // the connection of each cast that got its answer
+
+	refuses atomic.Bool   // to start the app
+	closed  chan struct{} // each connection that ends
 }
 
 func startMirrorTV(t *testing.T) *mirrorTV {
@@ -46,7 +51,7 @@ func startMirrorTV(t *testing.T) *mirrorTV {
 		t.Fatal(err)
 	}
 	t.Cleanup(func() { ln.Close(); udp.Close() })
-	tv := &mirrorTV{port: ln.Addr().(*net.TCPAddr).Port, cast: make(chan *castConn, 10)}
+	tv := &mirrorTV{port: ln.Addr().(*net.TCPAddr).Port, cast: make(chan *castConn, 10), closed: make(chan struct{}, 100)}
 	go func() {
 		for {
 			conn, err := ln.Accept()
@@ -60,7 +65,7 @@ func startMirrorTV(t *testing.T) *mirrorTV {
 }
 
 func (tv *mirrorTV) serve(conn net.Conn, udpPort int) {
-	defer conn.Close()
+	defer func() { conn.Close(); tv.closed <- struct{}{} }()
 	c := &castConn{conn: conn}
 	r := bufio.NewReader(conn)
 	for {
@@ -75,6 +80,10 @@ func (tv *mirrorTV) serve(conn net.Conn, udpPort int) {
 		m, _ := parseCastMessage(body)
 		switch typeOf(m.payload) {
 		case "LAUNCH":
+			if tv.refuses.Load() {
+				c.send(senderID, nsReceiver, map[string]any{"type": "LAUNCH_ERROR"})
+				continue
+			}
 			c.send(senderID, nsReceiver, map[string]any{"type": "RECEIVER_STATUS", "status": map[string]any{
 				"applications": []any{map[string]any{"appId": mirroringAppID, "transportId": "t", "sessionId": "s"}}}})
 		case "GET_CAPABILITIES":
@@ -94,14 +103,16 @@ func castEvents(t *testing.T, tv *mirrorTV) (*helper, chan map[string]any) {
 		t.Skip(err)
 	}
 	h, events := newHelper(), make(chan map[string]any, 1000)
+	var tvs []device
+	for _, id := range []string{"tv", "tv2"} {
+		tvs = append(tvs, device{ID: id, Name: id, Host: "127.0.0.1", Port: tv.port})
+	}
+	h.setFound(t.Context(), "mdns", tvs, nil)
 	h.clients[newClient(writerFunc(func(p []byte) {
 		var e map[string]any
 		json.Unmarshal(p, &e)
 		events <- e
 	}), nil)] = true
-	for _, id := range []string{"tv", "tv2"} {
-		h.devices[id] = device{ID: id, Name: id, Host: "127.0.0.1", Port: tv.port}
-	}
 	return h, events
 }
 
@@ -147,9 +158,9 @@ func TestSwitchDeviceWhileEncodersAreTested(t *testing.T) {
 	})
 	t.Cleanup(func() { close(giveUp) })
 
-	h.start("tv", nil, func(d device) activeSession { return newSession(h, d, castOptions{}) })
+	h.start("tv", &client{w: io.Discard}, func(d device) activeSession { return newSession(h, d, castOptions{}) })
 	<-testing
-	h.move("tv2")
+	h.move("tv2", nil)
 	codes := awaitState(t, events, func(cast map[string]any) bool { return cast["device"] == "tv2" })
 	<-testing
 	h.handle(command{Cmd: "stop"}, nil)
@@ -229,7 +240,7 @@ func TestHowACastEnds(t *testing.T) {
 				}
 				return p, err
 			})
-			h.start("tv", nil, func(d device) activeSession {
+			h.start("tv", &client{w: io.Discard}, func(d device) activeSession {
 				return newSession(h, d, castOptions{Audio: "local", Codec: "h264", Width: 320, Height: 180})
 			})
 			var codes []string
@@ -249,4 +260,113 @@ func TestHowACastEnds(t *testing.T) {
 	if n := gstUsers.Load(); n != 0 {
 		t.Errorf("%d pipelines still running", n)
 	}
+}
+
+func TestAMirrorRightAfterAStopWaitsForTheLastOne(t *testing.T) {
+	h, events := castEvents(t, &mirrorTV{})
+	fakeEncoders(t, "", "nvh264enc")
+	// A test that ignores the stop holds up the end of its cast.
+	testing := make(chan chan struct{}, 10)
+	set(t, &testEncode, func(context.Context, string, time.Duration) error {
+		finish := make(chan struct{})
+		testing <- finish
+		<-finish
+		return errors.New("no picture")
+	})
+	start := command{Cmd: "start", Device: "tv", castOptions: castOptions{Codec: "h264"}}
+	h.handle(start, &client{w: io.Discard})
+	first := <-testing
+	for range 2 {
+		h.handle(command{Cmd: "stop"}, nil)
+		h.handle(start, &client{w: io.Discard})
+	}
+	if early(func() bool { return len(testing) > 0 }) {
+		t.Error("the second cast began while the first one was still stopping")
+	}
+	close(first)
+	eventually(t, "the second cast", func() bool { return len(testing) > 0 })
+	h.handle(command{Cmd: "stop"}, nil)
+	close(<-testing)
+	for len(events) > 0 {
+		if e := <-events; e["event"] == "error" {
+			t.Errorf("%v", e)
+		}
+	}
+	h.shutdown()
+}
+
+// refusedCast is one that the TV refuses.
+func refusedCast(t *testing.T, opts castOptions, portalToken string) (*mirrorTV, *session, func() string) {
+	tv := startMirrorTV(t)
+	tv.refuses.Store(true)
+	s, run := mirrorOn(t, tv.port, opts, portalToken)
+	return tv, s, run
+}
+
+// mirrorOn is a mirroring cast to a TV, up to the end of its cleanup.
+func mirrorOn(t *testing.T, port int, opts castOptions, portalToken string) (*session, func() string) {
+	h, _ := castEvents(t, &mirrorTV{port: port})
+	fakeEncoders(t, "", "nvh264enc")
+	null, err := os.Open(os.DevNull)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { null.Close() })
+	portal, _ := startFakePortal(t, null, null)
+	if portalToken != "" {
+		portal.token.Store(portalToken)
+	}
+	t.Setenv("DBUS_SESSION_BUS_ADDRESS", portal.address)
+	opts.Audio, opts.Codec = "local", "h264"
+	s := newSession(h, device{ID: "tv", Host: "127.0.0.1", Port: port}, opts)
+	return s, func() string { code, _ := s.run(); return code }
+}
+
+// The next start waits for the cleanup of a cast that is over, so it has to
+// see that from its beginning.
+func TestAMirrorIsOverBeforeItCleansUp(t *testing.T) {
+	tv, s, run := refusedCast(t, castOptions{}, "")
+	cancel := s.cancel
+	s.cancel = func() {
+		if early(func() bool { return len(tv.closed) > 0 }) {
+			t.Error("the connection was closed first")
+		}
+		cancel()
+	}
+	if code := run(); code != "launchRefused" || !ending(s) || toldToStop(s) {
+		t.Errorf("%q, ending: %v, told to stop: %v", code, ending(s), toldToStop(s))
+	}
+}
+
+// Every token works once, and belongs to what the user picked that time.
+func TestAMovedMirrorRestoresItsOwnShare(t *testing.T) {
+	for _, token := range []string{"new", ""} {
+		t.Run("the portal gives "+strconv.Quote(token), func(t *testing.T) {
+			_, s, run := refusedCast(t, castOptions{RestoreToken: "used"}, token)
+			moved := func() string { return s.again()(device{ID: "tv2"}).(*session).opts.RestoreToken }
+			if got := moved(); got != "used" {
+				t.Errorf("moved with %q before the portal answered", got)
+			}
+			run()
+			if got := moved(); got != token {
+				t.Errorf("moved with %q", got)
+			}
+		})
+	}
+}
+
+func TestAMirrorStoppedWhileTheAppStarts(t *testing.T) {
+	tv := newFakeTV(t)
+	tv.mu.Lock()
+	tv.delay = 300 * time.Millisecond
+	tv.mu.Unlock()
+	s, run := mirrorOn(t, tv.port, castOptions{}, "")
+	ended := make(chan string, 1)
+	go func() { ended <- run() }()
+	eventually(t, "the launch", func() bool { l, _ := tv.log(); return len(l) == 1 })
+	s.Stop()
+	if code := <-ended; code != "" {
+		t.Errorf("ended with %q", code)
+	}
+	eventually(t, "the app is closed", func() bool { tv.mu.Lock(); defer tv.mu.Unlock(); return slices.Equal(tv.stops, []string{"s1"}) })
 }

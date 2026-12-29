@@ -19,6 +19,7 @@ import (
 	"strconv"
 	"strings"
 	"sync"
+	"syscall"
 	"testing"
 	"time"
 )
@@ -26,9 +27,9 @@ import (
 func TestLookAhead(t *testing.T) {
 	m := newMediaSession(nil, device{}, []queueSource{{Source: "/a.jpg"}, {Source: "/b.jpg"}, {Source: "/c.mp4"}, {Source: "/d.jpg"}, {Source: "/e.mp4"}}, 0, queueOptions{})
 	order := func() (got []int) {
-		for i := m.nextToPrepare(); i >= 0; i = m.nextToPrepare() {
-			got = append(got, i)
-			m.items[i].status = "ready"
+		for it := m.nextToPrepare(); it != nil; it = m.nextToPrepare() {
+			got = append(got, slices.Index(m.items, it))
+			it.status = "ready"
 		}
 		return got
 	}
@@ -51,6 +52,40 @@ func TestLookAhead(t *testing.T) {
 	m.items[0].status = "waiting"
 	if got := order(); len(got) != 1 || got[0] != 0 {
 		t.Errorf("loop from 4: %v", got)
+	}
+}
+
+// A conversion that has begun only gives way to something that is needed sooner.
+func TestWhenPreparingAnItemIsGivenUp(t *testing.T) {
+	for name, c := range map[string]struct {
+		index, preparing int // -1: an item that was removed
+		waiting          []int
+		want             bool
+	}{
+		"the current item":                           {0, 0, []int{1, 2, 3}, false},
+		"the next one, with the current one shown":   {0, 1, []int{3}, false},
+		"the next one, but the current one waits":    {0, 1, []int{0}, true},
+		"further away, and nothing waits":            {0, 3, nil, false},
+		"further away, and only others there wait":   {0, 3, []int{2, 4}, false},
+		"further away, and the next one waits":       {0, 3, []int{1}, true},
+		"one behind, and the current one waits":      {4, 3, []int{4}, true},
+		"one that was removed, and nothing waits":    {0, -1, nil, true},
+		"one that was removed, and another one does": {0, -1, []int{1}, true},
+	} {
+		m := newMediaSession(nil, device{}, asSources("/a.mp4", "/b.mp4", "/c.mp4", "/d.mp4", "/e.mp4"), c.index, queueOptions{})
+		for i, it := range m.items {
+			if it.status = "ready"; slices.Contains(c.waiting, i) {
+				it.status = "waiting"
+			}
+		}
+		it := newQueueItem(queueSource{Source: "/a.mp4"})
+		if c.preparing >= 0 {
+			it = m.items[c.preparing]
+		}
+		it.status = "preparing"
+		if got := m.holdsUp(it); got != c.want {
+			t.Errorf("%s: given up %v", name, got)
+		}
 	}
 }
 
@@ -78,6 +113,7 @@ func TestEdit(t *testing.T) {
 	if m.edit(srcs("b.jpg", "d.jpg"), 0) {
 		t.Error("drop: wants another item shown")
 	}
+	m.prune()
 	if c.files != nil || c.status != "waiting" || m.items[1].status != "waiting" || m.indexOf(c) != -1 {
 		t.Errorf("drop: c %s %v, d %s", c.status, c.files, m.items[1].status)
 	}
@@ -136,6 +172,17 @@ func TestRepeat(t *testing.T) {
 	}
 }
 
+func TestAnItemAnEditShowsHasAllItsRepeats(t *testing.T) {
+	m := newMediaSession(nil, device{}, asSources("/a.mp3", "/b.mp3"), 0, queueOptions{Repeat: "item", Times: 2})
+	m.afterEnd() // a has played twice
+	if m.edit(asSources("/a.mp3", "/c.mp3"), 0); m.itemLeft != 1 {
+		t.Errorf("the item that goes on has %d repeats left, want 1", m.itemLeft)
+	}
+	if m.edit(asSources("/c.mp3"), 0); m.itemLeft != 2 {
+		t.Errorf("the new one has %d, want 2", m.itemLeft)
+	}
+}
+
 // fakeTV is a receiver that launches any app, plays whatever is loaded and
 // records both.
 type fakeTV struct {
@@ -145,7 +192,31 @@ type fakeTV struct {
 	delay    time.Duration // how long a LAUNCH takes
 	launches []string
 	stops    []string // session ids of the apps told to stop
+	silenced int      // how often the media was stopped, not the app
 	loads    []string // file names of what was loaded
+	starts   []float64
+	held     []bool // whether each was to wait for PLAY
+	fails    string // the file name that doesn't load
+	tracks   int    // how often the subtitles were switched
+	silent   bool   // doesn't say what becomes of a load
+	deaf     string // the type of request it doesn't answer
+	refuses  string // the type of request it refuses
+	send     func(status map[string]any)
+	answer   func() // the last load, when that is silent
+}
+
+// finish ends what was loaded last.
+func (f *fakeTV) finish() {
+	f.mu.Lock()
+	send := f.send
+	f.mu.Unlock()
+	send(map[string]any{"playerState": "IDLE", "idleReason": "FINISHED"})
+}
+
+func (f *fakeTV) edited() int {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	return f.tracks
 }
 
 func (f *fakeTV) log() (launches, loads []string) {
@@ -189,7 +260,7 @@ func newFakeTV(t *testing.T) *fakeTV {
 func (f *fakeTV) serve(c net.Conn) {
 	defer c.Close()
 	r := bufio.NewReader(c)
-	app, media, photo := "web-0", 0, false
+	app, media, photo, state, at := "web-0", 0, false, "", 0.0
 	for {
 		var n uint32
 		if binary.Read(r, binary.BigEndian, &n) != nil {
@@ -202,16 +273,36 @@ func (f *fakeTV) serve(c net.Conn) {
 		m, _ := parseCastMessage(body)
 		var req struct {
 			Type      string
-			RequestID int64  `json:"requestId"`
-			AppID     string `json:"appId"`
-			SessionID string `json:"sessionId"`
+			RequestID int64   `json:"requestId"`
+			AppID     string  `json:"appId"`
+			SessionID string  `json:"sessionId"`
+			Start     float64 `json:"currentTime"`
+			Autoplay  bool
 			Media     struct {
 				ContentID string `json:"contentId"`
 			}
 		}
 		json.Unmarshal(m.payload, &req)
+		f.mu.Lock()
+		deaf, refuses := f.deaf == req.Type && req.Type != "", f.refuses == req.Type && req.Type != ""
+		f.mu.Unlock()
+		if deaf {
+			continue
+		}
+		if refuses {
+			c.Write(castFrame(app, nsMedia, map[string]any{"type": "INVALID_PLAYER_STATE", "requestId": req.RequestID}))
+			continue
+		}
 		switch req.Type {
 		case "STOP":
+			if m.ns == nsMedia {
+				f.mu.Lock()
+				f.silenced++
+				f.mu.Unlock()
+				c.Write(castFrame(app, nsMedia, map[string]any{"type": "MEDIA_STATUS", "requestId": req.RequestID, "status": []any{map[string]any{
+					"mediaSessionId": media, "playerState": "IDLE", "idleReason": "CANCELLED"}}}))
+				continue
+			}
 			f.mu.Lock()
 			f.stops = append(f.stops, req.SessionID)
 			f.mu.Unlock()
@@ -225,19 +316,47 @@ func (f *fakeTV) serve(c net.Conn) {
 			time.Sleep(delay)
 			c.Write(castFrame(platformID, nsReceiver, map[string]any{"type": "RECEIVER_STATUS", "status": map[string]any{
 				"applications": []any{map[string]any{"appId": req.AppID, "transportId": app, "sessionId": "s" + id}}}}))
+		case "EDIT_TRACKS_INFO":
+			f.mu.Lock()
+			f.tracks++
+			f.mu.Unlock()
 		case "getMdxSessionStatus":
 			c.Write(castFrame(app, nsYouTube, map[string]any{"type": "mdxSessionStatus", "data": map[string]any{"screenId": "screen"}}))
 		case "LOAD", "PAUSE", "PLAY", "SEEK":
 			if photo && (req.Type == "PAUSE" || req.Type == "PLAY") {
 				continue
 			}
-			state, at := "PLAYING", 0.0
+			if req.Type != "SEEK" {
+				state = "PLAYING"
+			}
 			if req.Type == "LOAD" {
 				media++
 				photo = strings.HasSuffix(req.Media.ContentID, ".jpg")
+				name, media := req.Media.ContentID[strings.LastIndex(req.Media.ContentID, "/")+1:], media
+				at = req.Start
+				if !req.Autoplay {
+					state = "PAUSED"
+				}
 				f.mu.Lock()
-				f.loads = append(f.loads, req.Media.ContentID[strings.LastIndex(req.Media.ContentID, "/")+1:])
+				f.held = append(f.held, !req.Autoplay)
+				f.loads, f.starts = append(f.loads, name), append(f.starts, req.Start)
+				f.send = func(status map[string]any) {
+					status["mediaSessionId"] = media
+					c.Write(castFrame(app, nsMedia, map[string]any{"type": "MEDIA_STATUS", "requestId": 0, "status": []any{status}}))
+				}
+				f.answer = func() {
+					c.Write(castFrame(app, nsMedia, map[string]any{"type": "MEDIA_STATUS", "requestId": req.RequestID, "status": []any{map[string]any{
+						"mediaSessionId": media, "playerState": "PLAYING"}}}))
+				}
+				fails, silent := f.fails == name, f.silent
 				f.mu.Unlock()
+				if silent {
+					continue
+				}
+				if fails {
+					c.Write(castFrame(app, nsMedia, map[string]any{"type": "LOAD_FAILED", "requestId": req.RequestID}))
+					continue
+				}
 			}
 			if req.Type == "PAUSE" {
 				state = "PAUSED"
@@ -691,6 +810,205 @@ func TestEditStartsTheSlideshowTimer(t *testing.T) {
 		c.waitLoads(t, 2)
 		if waited := time.Since(edited); waited > 1500*time.Millisecond {
 			t.Errorf("next photo %v after the edit: the timer started over", waited)
+		}
+	})
+}
+
+// The title is shown, logged and sent to the device, so it must not hold a
+// login, a token or a signature.
+func TestTitlesOfLinks(t *testing.T) {
+	for link, want := range map[string]string{
+		"https://h.example/music/Song%20One.mp3?token=SECRET":         "Song One.mp3",
+		"https://h.example:4533/film.MKV#SECRET":                      "film.MKV",
+		"https://user:SECRET@h.example:4533/":                         "h.example",
+		"https://h.example/rest/stream/eyJhbGciSECRET":                "h.example",
+		"https://h.example/a;token=SECRET.mp3":                        "h.example",
+		"https://h.example/song.mp3%3Ftoken=SECRET.mp3":               "h.example",
+		"https://h.example/a%26k=SECRET.mp3":                          "h.example",
+		"https://h.example/a%0A%1b%5B2Jb%E2%80%AE.mp3":                "a [2Jb.mp3",
+		"https://h.example/Simon%20%26%20Garfunkel%20-%20Cecilia.mp3": "Simon & Garfunkel - Cecilia.mp3",
+		"https://h.example/What%3F.mp3":                               "What?.mp3",
+		"https://h.example/E=mc2;%20live.mp3":                         "E=mc2; live.mp3",
+		"https://h.example/..mp3":                                     "..mp3",
+		"https://h.example/v1.SECRET":                                 "h.example",
+		"https://h.example/Song 100%.mp3?token=SECRET":                "Link",
+		"https:///stream?token=SECRET":                                "Link",
+		"http://user:SECRET#1@h.example/x.mp3":                        "Link",
+		"http://user:1234#SECRET@h.example/x.mp3":                     "user",
+	} {
+		if got := newQueueItem(queueSource{Source: link}).title; got != want {
+			t.Errorf("%s is called %q, want %q", link, got, want)
+		}
+	}
+	for source, want := range map[string]string{"/music/100%.mp3": "100%.mp3", "/a/http:/b?c.mp3": "b?c.mp3"} {
+		if got := newQueueItem(queueSource{Source: source}).title; got != want {
+			t.Errorf("%s is called %q, want %q", source, got, want)
+		}
+	}
+}
+
+func TestStopWhileConnecting(t *testing.T) {
+	isolate(t)
+	tv := newFakeTV(t)
+	// The way to the TV that passes nothing on yet.
+	ln, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { ln.Close() })
+	connecting, goOn := make(chan struct{}), make(chan struct{})
+	go func() {
+		c, err := ln.Accept()
+		if err != nil {
+			return
+		}
+		defer c.Close()
+		close(connecting)
+		<-goOn
+		on, err := net.Dial("tcp", "127.0.0.1:"+strconv.Itoa(tv.port))
+		if err != nil {
+			return
+		}
+		defer on.Close()
+		go io.Copy(on, c)
+		io.Copy(c, on)
+	}()
+	c := startCastOn(t, &fakeTV{port: ln.Addr().(*net.TCPAddr).Port}, queueOptions{}, 0, linkA)
+	<-connecting
+	c.Stop()
+	close(goOn)
+	<-c.ended
+	if launches, _ := tv.log(); len(launches) > 0 {
+		t.Errorf("launched %v after the stop", launches)
+	}
+}
+
+// stuckFile makes a file that can't be opened until release, as on a disk that
+// doesn't answer.
+func stuckFile(t *testing.T, name string) (file string, release func()) {
+	t.Helper()
+	file = filepath.Join(t.TempDir(), name)
+	if err := syscall.Mkfifo(file, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	release = sync.OnceFunc(func() {
+		waiting, err := os.OpenFile(file, os.O_RDWR, 0)
+		if err != nil {
+			t.Error(err)
+			return
+		}
+		os.Remove(file)
+		os.WriteFile(file, []byte("not really media"), 0o600)
+		waiting.Close()
+	})
+	t.Cleanup(release)
+	return file, release
+}
+
+func TestStopDoesntWaitForTheDiskOfTheNextItem(t *testing.T) {
+	stop := func(t *testing.T, m *mediaSession, release func(), stopped func() bool) {
+		t.Helper()
+		done, err := newCacheFile("song.mp3")
+		if err != nil {
+			t.Fatal(err)
+		}
+		m.mu.Lock()
+		m.items[1].files = append(m.items[1].files, done)
+		m.mu.Unlock()
+		port := m.server().ln.Addr().String()
+		m.Stop()
+		eventually(t, "the device is stopped", stopped)
+		eventually(t, "its port is free", func() bool {
+			ln, err := net.Listen("tcp", port)
+			if err == nil {
+				ln.Close()
+			}
+			return err == nil
+		})
+		select {
+		case <-m.done:
+			t.Error("it is over while a file is still being prepared")
+		default:
+		}
+		if _, err := os.Stat(done); err != nil {
+			t.Errorf("removed while it can still be written: %v", err)
+		}
+		release()
+		m.Wait(30 * time.Second)
+		if _, err := os.Stat(done); err == nil {
+			t.Error("a temporary file is left")
+		}
+	}
+	t.Run("Chromecast", func(t *testing.T) {
+		isolate(t)
+		next, release := stuckFile(t, "b.mp3")
+		c := startCast(t, queueOptions{}, 0, mediaFile(t, "a.mp3"), next)
+		c.playing(t)
+		c.wait(t, "next item", func() bool { return c.status()["queue"].([]map[string]any)[1]["status"] == "preparing" })
+		stop(t, c.mediaSession, release, func() bool { c.tv.mu.Lock(); defer c.tv.mu.Unlock(); return len(c.tv.stops) == 1 })
+	})
+	t.Run("DLNA", func(t *testing.T) {
+		next, release := stuckFile(t, "b.mp3")
+		f := newFakeRenderer(t, "Study", false)
+		c := castTo(t, f, queueOptions{}, 0, song(t, "a.mp3"), queueSource{Source: next})
+		c.playing(t, 0)
+		c.wait(t, "next item", func(st map[string]any) bool { return st["queue"].([]map[string]any)[1]["status"] == "preparing" })
+		before := count(f.did(), "Stop")
+		stop(t, c.mediaSession, release, func() bool { return count(f.did(), "Stop") > before })
+	})
+}
+
+func TestWhatComesAfterACastWithAStuckDisk(t *testing.T) {
+	play := func(t *testing.T) (h *helper, c *client, events *testEvents, tv, tv2 *fakeTV, release func()) {
+		isolate(t)
+		tv, tv2 = newFakeTV(t), newFakeTV(t)
+		dev := func(id string, tv *fakeTV) device {
+			return device{ID: id, Host: "127.0.0.1", Port: tv.port, Protocols: []string{"chromecast"}}
+		}
+		next, release := stuckFile(t, "b.mp3")
+		h, c, events = castClient(t, dev("tv", tv), dev("tv2", tv2))
+		h.handle(command{Cmd: "queue", Device: "tv", Items: []commandItem{{URL: linkA}, {Path: next}}, Port: 47833}, c)
+		events.has(t, `"status":"preparing"`)
+		events.has(t, `"playerState":"PLAYING"`)
+		return h, c, events, tv, tv2, release
+	}
+	// It would lose the queue, if it gave up on the cast before.
+	t.Run("a move works", func(t *testing.T) {
+		h, c, events, _, tv2, release := play(t)
+		h.handle(command{Cmd: "move", Device: "tv2"}, c)
+		eventually(t, "it goes on", func() bool { _, loads := tv2.log(); return slices.Equal(loads, []string{"a.mp4"}) })
+		if codes := events.errors(); len(codes) > 0 {
+			t.Errorf("errors %v", codes)
+		}
+		release()
+	})
+	t.Run("quitting removes the files", func(t *testing.T) {
+		h, c, _, tv, _, release := play(t)
+		first := h.current().(*mediaSession)
+		h.handle(command{Cmd: "stop"}, c)
+		eventually(t, "the TV is free", func() bool { h.mu.Lock(); defer h.mu.Unlock(); return h.running == nil })
+		if tv.mu.Lock(); len(tv.stops) != 1 {
+			t.Errorf("closed the apps %v", tv.stops)
+		}
+		tv.mu.Unlock()
+		quit := make(chan struct{})
+		go func() { h.shutdown(); close(quit) }()
+		if early(func() bool {
+			select {
+			case <-quit:
+				return true
+			default:
+				return false
+			}
+		}) {
+			t.Error("quit before the files could be removed")
+		}
+		release()
+		<-quit
+		select {
+		case <-first.done:
+		default:
+			t.Error("quit without removing them")
 		}
 	})
 }

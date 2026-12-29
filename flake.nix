@@ -1,5 +1,5 @@
 {
-  description = "cast-helper: cast Linux desktop to Chromecast and AirPlay devices";
+  description = "cast-helper: cast Linux desktop to Chromecast and AirPlay devices, and media to DLNA and Sonos devices";
 
   inputs.nixpkgs.url = "github:NixOS/nixpkgs/nixos-unstable";
 

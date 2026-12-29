@@ -10,10 +10,7 @@ import (
 	"slices"
 	"strconv"
 	"strings"
-	"time"
 	"unsafe"
-
-	"github.com/ebitengine/purego"
 )
 
 // Songs go to the device with their title, artist, album and cover, so it
@@ -38,43 +35,25 @@ var loadTags = loadOnce(func() error {
 	if err := loadDiscoverer(); err != nil {
 		return err
 	}
-	for name, fns := range map[string]map[string]any{
+	return loadSymbols(map[string]map[string]any{
 		"libgstpbutils-1.0.so.0": {"gst_discoverer_info_get_tags": &discovererInfoTags},
 		"libgstreamer-1.0.so.0": {
 			"gst_tag_list_get_string": &tagListGetString, "gst_tag_list_get_sample": &tagListGetSample,
 			"gst_sample_get_caps": &gstSampleGetCaps,
 		},
 		"libglib-2.0.so.0": {"g_free": &gFree},
-	} {
-		lib, err := purego.Dlopen(name, purego.RTLD_NOW|purego.RTLD_GLOBAL)
-		if err != nil {
-			return err
-		}
-		for sym, fn := range fns {
-			purego.RegisterLibFunc(fn, lib, sym)
-		}
-	}
-	return nil
+	})
 })
 
 // probeSong reads a song's tags and cover; a missing tag is just empty.
-func probeSong(file string) songInfo {
-	var s songInfo
-	if loadTags() != nil {
-		return s
+func probeSong(file string) (s songInfo) {
+	if loadTags() == nil {
+		probeFile(file, func(info uintptr) { s = tagsOf(info) })
 	}
-	defer useGst()()
-	var gerr *gError
-	d := discovererNew(uint64(10*time.Second), unsafe.Pointer(&gerr))
-	if d == 0 {
-		return s
-	}
-	defer gObjectUnref(d)
-	info := discovererDiscoverURI(d, (&url.URL{Scheme: "file", Path: file}).String(), unsafe.Pointer(&gerr))
-	if info == 0 {
-		return s
-	}
-	defer gObjectUnref(info)
+	return s
+}
+
+func tagsOf(info uintptr) (s songInfo) {
 	tags := discovererInfoTags(info)
 	if tags == 0 {
 		return s
