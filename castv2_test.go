@@ -8,6 +8,7 @@ import (
 	"crypto/tls"
 	"crypto/x509"
 	"encoding/binary"
+	"errors"
 	"io"
 	"math/big"
 	"net"
@@ -112,7 +113,27 @@ func vanish(t *testing.T, tv *castConn) {
 	}
 }
 
+// needSocketFilters skips where attaching a socket filter, as vanish does, is
+// not permitted. Call it from the test's own goroutine: a Skip on the TV's
+// goroutine would not stop the test.
+func needSocketFilters(t *testing.T) {
+	t.Helper()
+	fd, err := syscall.Socket(syscall.AF_INET, syscall.SOCK_STREAM|syscall.SOCK_CLOEXEC, 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer syscall.Close(fd)
+	err = syscall.AttachLsf(fd, []syscall.SockFilter{*syscall.LsfStmt(syscall.BPF_RET|syscall.BPF_K, 0xffff)})
+	if errors.Is(err, syscall.EPERM) {
+		t.Skip("needs the privilege to attach a socket filter")
+	}
+	if err != nil {
+		t.Fatal(err)
+	}
+}
+
 func TestAReceiverThatVanishesBeforeItsFirstHeartbeatIsLost(t *testing.T) {
+	needSocketFilters(t)
 	for name, wait := range map[string]func(*castConn) string{
 		"while the app starts": func(cast *castConn) string {
 			_, _, _, code, _ := launchApp(t.Context(), cast, defaultMediaAppID, func() {})
